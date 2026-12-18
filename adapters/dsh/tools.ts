@@ -141,7 +141,11 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
         content: { type: "string" },
         keywords: { type: "string" },
         origin: { type: "string", enum: ["user", "agent"] },
-        pinned: { type: "boolean" },
+        pinned: {
+          type: "boolean",
+          description:
+            "Default false (omit or set false for ordinary memories). Set true ONLY for strong user preferences or explicit must-follow requirements/redlines.",
+        },
         reason: { type: "string" },
         force: { type: "boolean" },
       },
@@ -164,7 +168,11 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
         content: { type: "string" },
         keywords: { type: "string" },
         origin: { type: "string", enum: ["user", "agent"] },
-        pinned: { type: "boolean" },
+        pinned: {
+          type: "boolean",
+          description:
+            "Default false (omit unless changing). Set true ONLY for strong user preferences or explicit must-follow requirements/redlines.",
+        },
         reason: { type: "string" },
         replaces: { type: "array", items: { type: "string" } },
         expected_updated_at: {

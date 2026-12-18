@@ -92,7 +92,7 @@ export const DEFAULT_LITEMEM_DSH_CONFIG: LiteMemDshConfig = {
   httpTimeoutMs: 5000,
   skipSubagentSessions: true,
   readOnlyDirectories: getDefaultReadOnlyDirectories(),
-  bootstrapMaxTokens: 1200,
+  bootstrapMaxTokens: 5000,
   bootstrapTitleMapLimit: 18,
   recallLimit: 5,
   readWatcherStepInterval: 4,
@@ -182,6 +182,7 @@ export function resolveAdapterConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): LiteMemDshConfig {
   const envUrl = env["LITEMEM_URL"]?.trim();
+  const envBootstrapMaxTokens = parsePositiveIntOption(env["LITEMEM_BOOTSTRAP_MAX_TOKENS"]);
   const envSidecarMode = parseSidecarModeEnv(env["LITEMEM_SIDECAR_MODE"]);
   const envShadowProvider = env["LITEMEM_SHADOW_PROVIDER"]?.trim();
   const envShadowModel = env["LITEMEM_SHADOW_MODEL"]?.trim();
@@ -211,6 +212,7 @@ export function resolveAdapterConfig(
   const merged: LiteMemDshConfig = {
     ...DEFAULT_LITEMEM_DSH_CONFIG,
     ...(envUrl ? { baseUrl: envUrl } : {}),
+    ...(envBootstrapMaxTokens !== undefined ? { bootstrapMaxTokens: envBootstrapMaxTokens } : {}),
     ...(envSidecarMode ? { sidecarMode: envSidecarMode } : {}),
     ...(envShadowProvider ? { shadowProvider: envShadowProvider } : {}),
     ...(envShadowModel ? { shadowModel: envShadowModel } : {}),

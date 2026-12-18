@@ -19,6 +19,7 @@ import {
   SHADOW_COMPACTION_SYSTEM_PROMPT,
   SHADOW_FOUR_TOOL_SCHEMAS,
   SHADOW_SYSTEM_PROMPT,
+  UNIFIED_FIVE_TOOL_SCHEMAS,
   buildShadowExtractInstruction,
   buildWriteExtractorPrompt,
   formatMainDeltaForShadow,
@@ -2290,6 +2291,42 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
         /known pre-existing failing tests/i,
         `${label} must mention known pre-existing failing tests under experience workflows`,
       );
+
+      // Explicit pinned policy in BOTH Fork and Parallel Shadow prompts
+      assert.match(
+        prompt,
+        /`pinned`: default `false`/i,
+        `${label} must specify pinned defaults to false`,
+      );
+      assert.match(
+        prompt,
+        /Set `pinned: true` ONLY when the user expresses a strong, unmistakable preference or an explicit must-follow requirement\/redline/i,
+        `${label} must restrict pinned: true to strong user preferences or explicit must-follow requirements/redlines`,
+      );
+    }
+
+    // Tool schemas (both unified 5-tool and shadow 4-tool) also document the pinned policy
+    for (const [label, schemas] of [
+      ["UNIFIED_FIVE_TOOL_SCHEMAS", UNIFIED_FIVE_TOOL_SCHEMAS],
+      ["SHADOW_FOUR_TOOL_SCHEMAS", SHADOW_FOUR_TOOL_SCHEMAS],
+    ] as const) {
+      for (const toolName of ["memory_create", "memory_update"] as const) {
+        const schema = schemas.find((s) => s.name === toolName);
+        assert.ok(schema, `${label} missing ${toolName}`);
+        const pinnedProp = (
+          schema.parameters["properties"] as Record<string, { description?: string }>
+        )["pinned"];
+        assert.match(
+          pinnedProp?.description ?? "",
+          /Default false/i,
+          `${label}.${toolName}.pinned must state default false`,
+        );
+        assert.match(
+          pinnedProp?.description ?? "",
+          /Set true ONLY for strong user preferences or explicit must-follow requirements\/redlines/i,
+          `${label}.${toolName}.pinned must restrict true to strong preferences or explicit requirements`,
+        );
+      }
     }
 
     // Parallel Shadow compaction summarizer stays aligned with the exact same balanced criteria

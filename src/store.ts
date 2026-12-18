@@ -1501,9 +1501,14 @@ export class MemoryStore {
 
   /**
    * POST /v1/bootstrap
-   * Returns active preferences for global + current_scope ordered by:
-   *   pinned DESC, scope priority (current_scope before global), origin='user' priority, updated_at DESC
-   * packed within max_tokens, plus 15-20 single-line title map items of core experience/fact in current scope.
+   * Returns active preferences for global + current_scope ordered strictly by:
+   *   pinned DESC, scope priority (current_scope before global), origin='user' priority,
+   *   last_confirmed_at DESC, updated_at DESC
+   * packed in strict priority order (no low-priority short-item jumping) within max_tokens.
+   * Overflowed preferences downgrade into single-line `[preference]` entries in `title_map`
+   * (prioritized ahead of workspace experience/fact entries inside the dynamic `reservedForMap`
+   * budget) and remain EXCLUDED from `included_ids` so `/v1/recall` & Read Watcher can still
+   * surface their full bodies when relevant.
    */
   bootstrap(params: BootstrapParams = {}): BootstrapResponse {
     const scope = normalizeScope(params.scope);
@@ -1524,6 +1529,7 @@ export class MemoryStore {
                WHERE status = 'active' AND kind = 'preference' AND scope = 'global'
                ORDER BY pinned DESC,
                         CASE WHEN origin = 'user' THEN 0 ELSE 1 END ASC,
+                        last_confirmed_at DESC,
                         updated_at DESC`,
             )
             .all()
@@ -1534,6 +1540,7 @@ export class MemoryStore {
                ORDER BY pinned DESC,
                         CASE WHEN scope = ? THEN 0 ELSE 1 END ASC,
                         CASE WHEN origin = 'user' THEN 0 ELSE 1 END ASC,
+                        last_confirmed_at DESC,
                         updated_at DESC`,
             )
             .all(scope, scope)
@@ -1560,55 +1567,128 @@ export class MemoryStore {
           }>)
         : [];
 
-    // First compute title map entries and their exact token footprint (capped to reserved budget)
-    const reservedForMap = Math.min(
-      this.config.bootstrap.titleMapReservedTokens,
-      Math.floor(maxTokens * 0.3),
-    );
-    const titleMap: TitleMapItem[] = [];
-    let mapTokens = 0;
-
-    for (const row of mapRows) {
-      const sessionSuffix = row.source_session ? ` [session=${row.source_session}]` : "";
-      const line = row.applies_when
-        ? `[${row.kind}] ${row.title} (${row.applies_when})${sessionSuffix}`
-        : `[${row.kind}] ${row.title}${sessionSuffix}`;
-      const lineTokens = estimateTokens(line);
-      if (titleMap.length > 0 && mapTokens + lineTokens > reservedForMap) {
-        break;
-      }
-      if (mapTokens + lineTokens > maxTokens) {
-        break;
-      }
-      titleMap.push({
-        id: row.id,
-        kind: row.kind as MemoryKind,
-        scope: row.scope,
-        title: row.title,
-        applies_when: row.applies_when,
-        source_session: row.source_session,
-        updated_at: Number(row.updated_at),
-      });
-      mapTokens += lineTokens;
-    }
-
-    const prefBudget = Math.max(0, maxTokens - mapTokens);
-    const preferences: MemoryRecord[] = [];
-    let prefTokens = 0;
-    let truncated = false;
-
-    for (const row of prefRows) {
-      const mem = rowToMemory(row);
+    const estimatePreferenceTokens = (mem: MemoryRecord): number => {
       const rendered = mem.applies_when
         ? `${mem.title}\nWhen: ${mem.applies_when}\n${mem.content}`
         : `${mem.title}\n${mem.content}`;
-      const tokens = estimateTokens(rendered);
+      return estimateTokens(rendered);
+    };
+
+    const estimateTitleMapLineTokens = (item: {
+      kind: string;
+      title: string;
+      applies_when: string;
+      source_session: string;
+    }): number => {
+      const sessionSuffix = item.source_session ? ` [session=${item.source_session}]` : "";
+      const line = item.applies_when
+        ? `[${item.kind}] ${item.title} (${item.applies_when})${sessionSuffix}`
+        : `[${item.kind}] ${item.title}${sessionSuffix}`;
+      return estimateTokens(line);
+    };
+
+    const reservedForMap =
+      titleMapLimit > 0
+        ? Math.min(this.config.bootstrap.titleMapReservedTokens, Math.floor(maxTokens * 0.3))
+        : 0;
+
+    // Measure baseline workspace title_map token footprint so preferences can use all unused
+    // budget when there is no overflow, while reserving `reservedForMap` when preferences overflow.
+    let baselineWorkspaceMapTokens = 0;
+    let baselineWorkspaceMapCount = 0;
+    for (const row of mapRows) {
+      const lineTokens = estimateTitleMapLineTokens(row);
+      if (
+        baselineWorkspaceMapCount > 0 &&
+        baselineWorkspaceMapTokens + lineTokens > reservedForMap
+      ) {
+        break;
+      }
+      if (baselineWorkspaceMapTokens + lineTokens > maxTokens) {
+        break;
+      }
+      baselineWorkspaceMapTokens += lineTokens;
+      baselineWorkspaceMapCount++;
+    }
+
+    const prefItems = prefRows.map((row) => {
+      const mem = rowToMemory(row);
+      return { mem, tokens: estimatePreferenceTokens(mem) };
+    });
+    let totalPrefTokens = 0;
+    for (const item of prefItems) {
+      totalPrefTokens += item.tokens;
+    }
+
+    const allPrefsFitWithWorkspaceMap =
+      totalPrefTokens <= Math.max(0, maxTokens - baselineWorkspaceMapTokens);
+    const prefBudget = allPrefsFitWithWorkspaceMap
+      ? Math.max(0, maxTokens - baselineWorkspaceMapTokens)
+      : Math.max(0, maxTokens - reservedForMap);
+
+    // Pack full-body preferences strictly in priority order (no cross-priority jumping).
+    const preferences: MemoryRecord[] = [];
+    const overflowedPrefs: MemoryRecord[] = [];
+    let prefTokens = 0;
+    let truncated = false;
+
+    for (let i = 0; i < prefItems.length; i++) {
+      const { mem, tokens } = prefItems[i]!;
       if (prefTokens + tokens > prefBudget) {
         truncated = true;
-        continue;
+        for (let j = i; j < prefItems.length; j++) {
+          overflowedPrefs.push(prefItems[j]!.mem);
+        }
+        break;
       }
       preferences.push(mem);
       prefTokens += tokens;
+    }
+
+    // Build title_map: prioritize overflowed preferences ahead of routine workspace experience/fact
+    // entries within the dynamic `reservedForMap` budget, always respecting `titleMapLimit` and `maxTokens`.
+    const titleMap: TitleMapItem[] = [];
+    let mapTokens = 0;
+
+    if (titleMapLimit > 0) {
+      const remainingBudget = Math.max(0, maxTokens - prefTokens);
+      const mapCandidates: TitleMapItem[] = [
+        ...overflowedPrefs.map((mem) => ({
+          id: mem.id,
+          kind: mem.kind,
+          scope: mem.scope,
+          title: mem.title,
+          applies_when: mem.applies_when,
+          source_session: mem.source_session,
+          updated_at: mem.updated_at,
+        })),
+        ...mapRows.map((row) => ({
+          id: row.id,
+          kind: row.kind as MemoryKind,
+          scope: row.scope,
+          title: row.title,
+          applies_when: row.applies_when,
+          source_session: row.source_session,
+          updated_at: Number(row.updated_at),
+        })),
+      ];
+
+      for (const candidate of mapCandidates) {
+        if (titleMap.length >= titleMapLimit) {
+          break;
+        }
+        const lineTokens = estimateTitleMapLineTokens(candidate);
+        if (titleMap.length > 0 && mapTokens + lineTokens > reservedForMap) {
+          truncated = true;
+          break;
+        }
+        if (mapTokens + lineTokens > remainingBudget) {
+          truncated = true;
+          break;
+        }
+        titleMap.push(candidate);
+        mapTokens += lineTokens;
+      }
     }
 
     return {

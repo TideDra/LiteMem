@@ -26,7 +26,9 @@ import {
   parseSelectedIdsJson,
   renderBootstrapBlock,
   renderMemoryVerbatim,
+  resolveAdapterConfig,
   runForkLlmLoop,
+  UNIFIED_FIVE_TOOL_SCHEMAS,
   type DshAgentLike,
   type DshContextLike,
   type DshEpochHeader,
@@ -522,15 +524,54 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
     assert.ok(bootRendered?.includes("source_session=sess-origin-42"));
 
     // Live already_surfaced extraction derives strictly from <litemem-memory id="..."> tags:
-    // rendered bootstrap preferences and recall items ARE surfaced, while title_map bullets are NOT.
+    // rendered bootstrap preferences and recall items ARE surfaced, while title_map bullets
+    // (including overflowed `[preference]` entries) are NOT.
+    const overflowPrefId = "pref_overflow_002";
+    const bootWithOverflowPref = renderBootstrapBlock(
+      {
+        scope: baseRecord.scope,
+        preferences: [prefRec],
+        title_map: [
+          {
+            id: overflowPrefId,
+            kind: "preference",
+            scope: baseRecord.scope,
+            title: "Overflowed preference downgraded to title_map",
+            applies_when: "running evals",
+            source_session: "sess-origin-42",
+            updated_at: fixedNow,
+          },
+          {
+            id: baseRecord.id,
+            kind: baseRecord.kind,
+            scope: baseRecord.scope,
+            title: baseRecord.title,
+            applies_when: baseRecord.applies_when,
+            source_session: "sess-origin-42",
+            updated_at: fixedNow,
+          },
+        ],
+        included_ids: [prefRec.id],
+        title_map_ids: [overflowPrefId, baseRecord.id],
+        estimated_tokens: 140,
+        truncated: true,
+      },
+      fixedNow,
+    );
+    assert.ok(bootWithOverflowPref?.includes(`- [preference] (${overflowPrefId},`));
+
     const preCompactMessages: DshMessage[] = [
-      createAdapterUserMessage(bootRendered!, "instructions"),
+      createAdapterUserMessage(bootWithOverflowPref!, "instructions"),
       createAdapterUserMessage(`<litemem-recall source="recall">\n${oldText}\n</litemem-recall>`, "recall"),
     ];
     assert.deepEqual(extractAlreadySurfacedIds(preCompactMessages).sort(), [
       "mem_003",
       "pref_001",
     ]);
+    assert.ok(
+      !extractAlreadySurfacedIds(preCompactMessages).includes(overflowPrefId),
+      "overflowed preference title_map bullet entry must NOT be marked as already surfaced",
+    );
     assert.ok(
       !extractAlreadySurfacedIds(preCompactMessages).includes(baseRecord.id),
       "title_map bullet entry must NOT be marked as already surfaced",
@@ -962,6 +1003,23 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
       origin: "user",
     });
 
+    assert.equal(DEFAULT_LITEMEM_DSH_CONFIG.bootstrapMaxTokens, 5000);
+    assert.equal(resolveAdapterConfig({}, {}).bootstrapMaxTokens, 5000);
+    assert.equal(
+      resolveAdapterConfig({}, { LITEMEM_BOOTSTRAP_MAX_TOKENS: "3600" }).bootstrapMaxTokens,
+      3600,
+    );
+    assert.equal(
+      resolveAdapterConfig(
+        { bootstrapMaxTokens: 2200 },
+        { LITEMEM_BOOTSTRAP_MAX_TOKENS: "3600" },
+      ).bootstrapMaxTokens,
+      2200,
+    );
+    assert.equal(
+      resolveAdapterConfig({}, { LITEMEM_BOOTSTRAP_MAX_TOKENS: "not-a-number" }).bootstrapMaxTokens,
+      5000,
+    );
     assert.equal(DEFAULT_LITEMEM_DSH_CONFIG.writeThrottleUserTurns, 5);
     assert.equal(DEFAULT_LITEMEM_DSH_CONFIG.idleFlushMs, 3_600_000);
 
@@ -1232,6 +1290,25 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
     assert.match(writePrompt, /one cohesive topic per memory/u);
     assert.match(writePrompt, /preserving all still-valid, non-conflicting details/u);
     assert.match(writePrompt, /expected_updated_at/u);
+    // Explicit pinned policy: default false; true ONLY for strong user preferences or explicit must-follow requirements/redlines
+    assert.match(writePrompt, /`pinned`: default `false`/u);
+    assert.match(
+      writePrompt,
+      /Set `pinned: true` ONLY when the user expresses a strong, unmistakable preference or an explicit must-follow requirement\/redline/u,
+    );
+    for (const toolName of ["memory_create", "memory_update"] as const) {
+      const schema = UNIFIED_FIVE_TOOL_SCHEMAS.find((s) => s.name === toolName);
+      assert.ok(schema, `Missing schema for ${toolName}`);
+      const pinnedProp = (
+        schema.parameters["properties"] as Record<string, { description?: string }>
+      )["pinned"];
+      assert.ok(pinnedProp?.description, `${toolName}.pinned must include policy description`);
+      assert.match(pinnedProp.description, /Default false/i);
+      assert.match(
+        pinnedProp.description,
+        /Set true ONLY for strong user preferences or explicit must-follow requirements\/redlines/i,
+      );
+    }
 
     assert.match(formatForkRoundBudgetNotice(1, 5) ?? "", /Round 1\/5 completed; 4 rounds remaining/u);
     assert.match(formatForkRoundBudgetNotice(3, 5) ?? "", /2 rounds remaining/u);

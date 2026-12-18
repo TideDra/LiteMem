@@ -632,8 +632,8 @@ describe("ParallelShadowSession Dynamic Context Budgeting & Two-Tier Self-Compac
 
     const llm: DshLlmLike = {
       async resolveModelInfo() {
-        // Effective budget = 8_500 -> trigger = 6_375, target = 4_250
-        return { context: { contextWindow: 10_500 }, defaultMaxTokens: 2_000 };
+        // Effective budget = 9_000 -> trigger = 6_750, target = 4_500
+        return { context: { contextWindow: 11_000 }, defaultMaxTokens: 2_000 };
       },
       async *stream(opts) {
         if (opts.purpose === SHADOW_COMPACTION_PURPOSE) {
@@ -986,7 +986,7 @@ describe("ParallelShadowSession Dynamic Context Budgeting & Two-Tier Self-Compac
     };
 
     const shadow = new ParallelShadowSession("isolated-trim-s1", {
-      maxContextTokens: 6_000, // targetBudget = 3_000
+      maxContextTokens: 6_400, // targetBudget = 3_200
     });
     // Advance live Shadow to generation 1 so a gen-0 frozen snapshot runs in isolated one-shot mode
     shadow.onCompactionEnd();

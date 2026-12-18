@@ -395,7 +395,7 @@ export interface LiteMemDshConfig {
    * Overridable via config or `LITEMEM_READ_ONLY_DIRS` (path-delimiter-separated; empty string disables).
    */
   readOnlyDirectories: readonly string[];
-  /** Bootstrap token budget. Default: 1200 */
+  /** Bootstrap token budget (env: `LITEMEM_BOOTSTRAP_MAX_TOKENS`). Default: 5000 */
   bootstrapMaxTokens: number;
   /** Bootstrap title map limit. Default: 18 */
   bootstrapTitleMapLimit: number;

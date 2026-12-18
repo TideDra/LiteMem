@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { resolveConfig } from "../src/config.ts";
 import { blobToFloat32, normalizeVector, type EmbeddingProvider } from "../src/embedding.ts";
 import { computeContentHash } from "../src/id.ts";
 import { LiteMemError, MemoryStore } from "../src/store.ts";
@@ -1746,6 +1747,248 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
       assert.equal(crossRepoNoiseAtN10.results.length, 0);
     } finally {
       store.close();
+    }
+  });
+
+  it("raises default bootstrap budget to 5000 tokens, enforces strict priority without jumping, and downgrades overflow preferences to title_map unsurfaced for recall", async () => {
+    // 1. Default config & env override precedence
+    const defaultCfg = resolveConfig({}, {});
+    assert.equal(defaultCfg.bootstrap.defaultMaxTokens, 5000);
+    assert.equal(defaultCfg.bootstrap.titleMapReservedTokens, 1000);
+
+    const envCfg = resolveConfig({}, { LITEMEM_BOOTSTRAP_MAX_TOKENS: "3400" });
+    assert.equal(envCfg.bootstrap.defaultMaxTokens, 3400);
+
+    const overrideCfg = resolveConfig(
+      { bootstrap: { defaultMaxTokens: 2100, titleMapReservedTokens: 420 } },
+      { LITEMEM_BOOTSTRAP_MAX_TOKENS: "3400" },
+    );
+    assert.equal(overrideCfg.bootstrap.defaultMaxTokens, 2100);
+    assert.equal(overrideCfg.bootstrap.titleMapReservedTokens, 420);
+
+    // 2. Strict 5-key priority ordering:
+    //    pinned DESC > current_repo > global > origin='user' > last_confirmed_at DESC > updated_at DESC
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+
+    try {
+      const pPinnedOld = await store.create({
+        kind: "preference",
+        scope: "global",
+        origin: "agent",
+        pinned: true,
+        title: "Pinned safety redline",
+        content: "Never push directly to production without explicit sign-off.",
+        force: true,
+      });
+      const pRepoUserConfirmedNew = await store.create({
+        kind: "preference",
+        scope: "repo:alpha",
+        origin: "user",
+        title: "Repo user recently confirmed",
+        content: "Prefer strict TypeScript checks in alpha.",
+        force: true,
+      });
+      const pRepoUserConfirmedMidUpdatedNew = await store.create({
+        kind: "preference",
+        scope: "repo:alpha",
+        origin: "user",
+        title: "Repo user mid confirmed newer updated",
+        content: "Use vitest single-thread flags for deterministic runs.",
+        force: true,
+      });
+      const pRepoUserConfirmedMidUpdatedOld = await store.create({
+        kind: "preference",
+        scope: "repo:alpha",
+        origin: "user",
+        title: "Repo user mid confirmed older updated",
+        content: "Keep alpha fixtures self-contained.",
+        force: true,
+      });
+      const pRepoAgent = await store.create({
+        kind: "preference",
+        scope: "repo:alpha",
+        origin: "agent",
+        title: "Repo agent convention",
+        content: "Format alpha logs as JSON lines.",
+        force: true,
+      });
+      const pGlobalUser = await store.create({
+        kind: "preference",
+        scope: "global",
+        origin: "user",
+        title: "Global user habit",
+        content: "Keep summaries concise and actionable.",
+        force: true,
+      });
+      const pGlobalAgent = await store.create({
+        kind: "preference",
+        scope: "global",
+        origin: "agent",
+        title: "Global agent note",
+        content: "Check git status before committing.",
+        force: true,
+      });
+
+      // Set exact deterministic timestamps to verify last_confirmed_at DESC beats updated_at DESC,
+      // and updated_at DESC breaks equal last_confirmed_at ties.
+      const setTimes = store.db.prepare(
+        "UPDATE memories SET last_confirmed_at = ?, updated_at = ? WHERE id = ?",
+      );
+      setTimes.run(1000, 1000, pPinnedOld.memory!.id);
+      setTimes.run(5000, 2000, pRepoUserConfirmedNew.memory!.id); // higher last_confirmed_at, lower updated_at
+      setTimes.run(4000, 9000, pRepoUserConfirmedMidUpdatedNew.memory!.id); // lower last_confirmed_at, higher updated_at
+      setTimes.run(4000, 3000, pRepoUserConfirmedMidUpdatedOld.memory!.id); // same last_confirmed_at, lower updated_at
+      setTimes.run(8000, 8000, pRepoAgent.memory!.id);
+      setTimes.run(9000, 9000, pGlobalUser.memory!.id);
+      setTimes.run(9500, 9500, pGlobalAgent.memory!.id);
+
+      const fullBoot = store.bootstrap({ scope: "repo:alpha" });
+      assert.equal(fullBoot.truncated, false);
+      assert.deepEqual(
+        fullBoot.preferences.map((p) => p.id),
+        [
+          pPinnedOld.memory!.id,
+          pRepoUserConfirmedNew.memory!.id,
+          pRepoUserConfirmedMidUpdatedNew.memory!.id,
+          pRepoUserConfirmedMidUpdatedOld.memory!.id,
+          pRepoAgent.memory!.id,
+          pGlobalUser.memory!.id,
+          pGlobalAgent.memory!.id,
+        ],
+      );
+      assert.ok(fullBoot.estimated_tokens <= 5000);
+    } finally {
+      store.close();
+    }
+
+    // 3. No cross-priority jumping + overflow downgrade into title_map (excluded from included_ids, recallable)
+    const overflowStore = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+
+    try {
+      const p1Pinned = await overflowStore.create({
+        kind: "preference",
+        scope: "repo:alpha",
+        origin: "user",
+        pinned: true,
+        title: "Pinned deployment redline",
+        content:
+          "Never run destructive database migrations against production clusters without a verified backup snapshot and rollback script.",
+        force: true,
+      });
+      const p2HighLong = await overflowStore.create({
+        kind: "preference",
+        scope: "repo:alpha",
+        origin: "user",
+        title: "Alpha quantum_scheduler concurrency rule",
+        applies_when: "tuning quantum_scheduler workers",
+        keywords: "quantum_scheduler concurrency workers alpha",
+        content:
+          "Always cap quantum_scheduler background worker pools at four threads per NUMA node, verify zero lock contention under synthetic load, and emit structured latency histograms before merging any scheduler changes into the release branch.",
+        force: true,
+      });
+      const p3LowTiny = await overflowStore.create({
+        kind: "preference",
+        scope: "global",
+        origin: "agent",
+        title: "Short global note",
+        content: "Use UTC.",
+        force: true,
+      });
+      const expWorkspace = await overflowStore.create({
+        kind: "experience",
+        scope: "repo:alpha",
+        title: "Routine alpha build cache tip",
+        applies_when: "cleaning build artifacts",
+        content: "Clear .cache when stale.",
+        force: true,
+      });
+
+      // Choose max_tokens=110 -> reservedForMap=Math.min(1000, floor(110*0.3))=33 -> prefBudget=77.
+      // p1Pinned (~37 tokens) fits; p2HighLong (~70 tokens) overflows (37+70 > 77) -> MUST break!
+      // p3LowTiny (~7 tokens) would fit in 77-37=40, so strict no-jumping MUST exclude p3LowTiny from preferences!
+      const bootOverflow = overflowStore.bootstrap({
+        scope: "repo:alpha",
+        max_tokens: 110,
+      });
+
+      assert.equal(bootOverflow.truncated, true);
+      assert.ok(
+        bootOverflow.estimated_tokens <= 110,
+        `estimated_tokens (${bootOverflow.estimated_tokens}) must stay <= max_tokens (110)`,
+      );
+      assert.deepEqual(
+        bootOverflow.preferences.map((p) => p.id),
+        [p1Pinned.memory!.id],
+        "Low-priority short preference p3LowTiny MUST NOT jump ahead of dropped higher-priority p2HighLong",
+      );
+      assert.deepEqual(
+        bootOverflow.included_ids,
+        [p1Pinned.memory!.id],
+        "Overflowed preferences in title_map MUST NOT appear in included_ids",
+      );
+
+      // Overflowed preferences must appear first in title_map with kind="preference" (ahead of workspace experience)
+      assert.ok(bootOverflow.title_map.length >= 2);
+      assert.equal(bootOverflow.title_map[0]!.id, p2HighLong.memory!.id);
+      assert.equal(bootOverflow.title_map[0]!.kind, "preference");
+      assert.equal(bootOverflow.title_map[1]!.id, p3LowTiny.memory!.id);
+      assert.equal(bootOverflow.title_map[1]!.kind, "preference");
+      assert.deepEqual(
+        bootOverflow.title_map_ids,
+        bootOverflow.title_map.map((t) => t.id),
+      );
+      assert.ok(bootOverflow.title_map_ids.includes(p2HighLong.memory!.id));
+      assert.ok(bootOverflow.title_map_ids.includes(p3LowTiny.memory!.id));
+      assert.ok(!bootOverflow.included_ids.includes(p2HighLong.memory!.id));
+      assert.ok(!bootOverflow.included_ids.includes(p3LowTiny.memory!.id));
+
+      // Because p2HighLong is NOT in included_ids, /v1/recall can still surface its full body!
+      const recalled = await overflowStore.recall({
+        query: "quantum_scheduler concurrency workers",
+        scope: "repo:alpha",
+        exclude_ids: bootOverflow.included_ids,
+      });
+      assert.ok(
+        recalled.results.some((r) => r.memory.id === p2HighLong.memory!.id),
+        "Overflowed preference in title_map must remain recallable via /v1/recall",
+      );
+
+      // Tight title_map_limit=1 prioritizes highest-priority overflowed preference ahead of routine workspace experience
+      const bootMapLimitOne = overflowStore.bootstrap({
+        scope: "repo:alpha",
+        max_tokens: 110,
+        title_map_limit: 1,
+      });
+      assert.equal(bootMapLimitOne.truncated, true);
+      assert.equal(bootMapLimitOne.title_map.length, 1);
+      assert.equal(bootMapLimitOne.title_map[0]!.id, p2HighLong.memory!.id);
+      assert.ok(!bootMapLimitOne.title_map_ids.includes(expWorkspace.memory!.id));
+      assert.ok(bootMapLimitOne.estimated_tokens <= 110);
+
+      // title_map_limit=0 respects limit and keeps estimated_tokens <= max_tokens
+      const bootNoMap = overflowStore.bootstrap({
+        scope: "repo:alpha",
+        max_tokens: 60,
+        title_map_limit: 0,
+      });
+      assert.equal(bootNoMap.truncated, true);
+      assert.equal(bootNoMap.title_map.length, 0);
+      assert.deepEqual(bootNoMap.title_map_ids, []);
+      assert.ok(bootNoMap.estimated_tokens <= 60);
+
+      // Minimum clamped max_tokens=50 still preserves estimated_tokens <= 50
+      const bootMin = overflowStore.bootstrap({
+        scope: "repo:alpha",
+        max_tokens: 50,
+      });
+      assert.equal(bootMin.truncated, true);
+      assert.ok(bootMin.estimated_tokens <= 50);
+    } finally {
+      overflowStore.close();
     }
   });
 });

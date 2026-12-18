@@ -108,10 +108,10 @@ export function resolveConfig(
     },
     bootstrap: {
       defaultMaxTokens:
-        overrides.bootstrap?.defaultMaxTokens ?? parsePositiveInt(env.LITEMEM_BOOTSTRAP_MAX_TOKENS, 1500),
+        overrides.bootstrap?.defaultMaxTokens ?? parsePositiveInt(env.LITEMEM_BOOTSTRAP_MAX_TOKENS, 5000),
       defaultTitleMapLimit:
         overrides.bootstrap?.defaultTitleMapLimit ?? parsePositiveInt(env.LITEMEM_BOOTSTRAP_TITLE_MAP_LIMIT, 20),
-      titleMapReservedTokens: overrides.bootstrap?.titleMapReservedTokens ?? 260,
+      titleMapReservedTokens: overrides.bootstrap?.titleMapReservedTokens ?? 1000,
     },
   };
 }

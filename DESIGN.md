@@ -73,7 +73,7 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
 3. **`POST /mcp`**（Streamable HTTP MCP，同时提供 `litemem mcp-stdio` 桥接）：
    - 供 Claude Code / Codex CLI 等外部 MCP 客户端零代码直连，薄封装上述 4 个标准 CRUD 工具（`memory_search`、`memory_create`、`memory_update`、`memory_delete`，含 `expected_updated_at` CAS 语义）。
 4. **`POST /v1/bootstrap`**：
-   - 返回 `global + current_scope` 的全部活跃 `preference`（按 `pinned DESC, scope优先, origin='user'优先, updated_at DESC` 在 `max_tokens` 内装入）+ 当前 repo 最核心的 15–20 条 `experience`/`fact` **单行标题地图**（~200 tokens，含 `source_session`）+ `included_ids`。
+   - 默认预算 `5000` tokens（可通过 `LITEMEM_BOOTSTRAP_MAX_TOKENS` 覆写；`titleMapReservedTokens` 默认 `1000`，动态受限于 `Math.floor(maxTokens * 0.3)`）：返回 `global + current_scope` 的活跃 `preference`，严格按 `pinned DESC, current_repo > global, origin='user' > 'agent', last_confirmed_at DESC, updated_at DESC` 顺序装入正文（任一偏好超出剩余预算即 `break`，禁止低优先级短条目跨级插队）；溢出的高/中/低优先级偏好按同优先级自动降级为 `[preference]` 单行条目并优先装入 `title_map`（共享 `reservedForMap` 预算，优先于常规工作区 `experience`/`fact` 标题图；严格保持 `estimated_tokens <= max_tokens` 且 `truncated = true`），同时仅计入 `title_map_ids` 而**绝不计入 `included_ids`**，确保后续 `/v1/recall` 与 Read Watcher 在相关主题出现时仍可按需召回其完整正文。
 5. **`POST /v1/recall`**：
    - 每条用户新消息提交时的快速混合 RAG；不靠硬编码闲聊词表，而是靠**检索质量门槛**（双路共识命中：默认本地/全局向量阈值 `0.44`、单路强向量 `0.64`，对多词查询中仅命中单个通用词/片段或无标题/关键词重叠的弱词法命中进一步收紧双路向量下限至 `0.54` 以防单仓库样板词饱和；以及高权重标题关键词 BM25 命中）自然过滤无信息短消息与无关同仓库噪声，同时排除 `exclude_ids`。当 `scope` 为 `repo:*` 时，`preference` 严格隔离在 `global + current_repo`，`experience`/`fact` 允许跨 repo 软降权召回（`×0.8`）并额外施加**更严格的跨 repo 噪声门槛**（更高向量阈值 `0.50`/`0.72` 与更高标题关键词覆盖率 `>=2` 词 & `0.65`，始终保持 `crossRepo >= local` 单调不变量），确保只有高置信跨项目技术结论/里程碑浮出且不污染无关项目；`scope="global"` 保持跨项目全局召回不变。
 6. **`POST /v1/watch-candidates`**：
@@ -120,7 +120,7 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
    - 严格按 `turnEpoch` 仅在同 Turn 下一 `pre-step` 消费注入，过时静默丢弃。
 
 ### 4.3 写路径（单一写入者 Fork Write Extractor）
-所有写入由 **Fork / Parallel Shadow Write Extractor**（增量消息游标 + Single-flight Latest-wins 合并 + 服务端独占 Writer Lease 串行化 + `expected_updated_at` 乐观锁 CAS）统一执行；Fork 与 Parallel Shadow（含滚动压缩摘要）提取提示词保持一致：排除易从当前仓库源码读取的常规代码结构、无复用价值的琐碎/例行补丁日志（如机械的 `"Outcome: fixed/edited X in file Y"` 变更流水）、测试/验证未通过的未验证修复与猜测根因、临时进度与密钥；明确允许并捕获**有实质影响的单 PR/Bugfix 成果**（重要架构/契约变更、非显而易见的不变量、硬核根因教训、值得跨会话回忆的已验证行为变更）、**独立可复用的仓库构建/测试/工具链工作流与环境坑**（包管理器、精准测试命令参数、已知既有失败用例，单独提炼为 `experience` 而非埋进 PR 摘要），以及**跨会话/跨项目持久化架构决策、带关键指标与产物/报告路径的已验证实验结论与开发里程碑**：
+所有写入由 **Fork / Parallel Shadow Write Extractor**（增量消息游标 + Single-flight Latest-wins 合并 + 服务端独占 Writer Lease 串行化 + `expected_updated_at` 乐观锁 CAS）统一执行；Fork 与 Parallel Shadow（含滚动压缩摘要）提取提示词保持一致：明确 `pinned` 策略——默认 `false`（普通偏好/经验/事实省略或设为 `false`），**仅当用户表达明确强烈的偏好或硬性必遵红线/要求**（如 `"never..."`、`"always..."`、硬工作流/安全规则）时才设为 `true`；排除易从当前仓库源码读取的常规代码结构、无复用价值的琐碎/例行补丁日志（如机械的 `"Outcome: fixed/edited X in file Y"` 变更流水）、测试/验证未通过的未验证修复与猜测根因、临时进度与密钥；明确允许并捕获**有实质影响的单 PR/Bugfix 成果**（重要架构/契约变更、非显而易见的不变量、硬核根因教训、值得跨会话回忆的已验证行为变更）、**独立可复用的仓库构建/测试/工具链工作流与环境坑**（包管理器、精准测试命令参数、已知既有失败用例，单独提炼为 `experience` 而非埋进 PR 摘要），以及**跨会话/跨项目持久化架构决策、带关键指标与产物/报告路径的已验证实验结论与开发里程碑**：
 - 启动 Fork LLM 循环前先通过 `/v1/writer-lease/acquire` 获取全局独占 Writer Lease（运行期通过 `X-LiteMem-Writer-Lease` 头与心跳自动续租，`finally` 必释放；等待期间响应调用方 `AbortSignal` 零写入退出，等待超时保留冻结快照与脏标记待重试）；更新/删除携带 `expected_updated_at`，遇 `409 CONFLICT` 时基于返回的 `current` 合并重试。
 - 覆盖 4 个触发入口：
 1. **显式触发**：主 Agent 调用 `trigger_memory_update()` → 立即 Fork 查重写入并返回真实执行摘要，同时推进游标；
