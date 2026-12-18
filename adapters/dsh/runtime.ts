@@ -1,0 +1,2104 @@
+import fs from "node:fs";
+import os from "node:os";
+import path, { delimiter } from "node:path";
+import { LiteMemClient } from "./client.ts";
+import {
+  extractAssistantToolCallIds,
+  extractCompletePairedPrefix,
+  isInsideForkLlmCall,
+} from "./fork-runner.ts";
+import { runForkReadWatcher } from "./read-watcher.ts";
+import {
+  createAdapterUserMessage,
+  extractAlreadySurfacedIds,
+  extractHumanPromptText,
+  isHumanUserMessage,
+  messageText,
+  renderBootstrapBlock,
+  renderRecallBlock,
+} from "./render.ts";
+import {
+  getDefaultReadOnlyDirectories,
+  isReadOnlyDirectory,
+  resolveRepoScope,
+} from "./scope.ts";
+import {
+  clampCompactionRatios,
+  DEFAULT_SHADOW_COMPACTION_TARGET_RATIO,
+  DEFAULT_SHADOW_COMPACTION_TRIGGER_RATIO,
+  ParallelShadowSession,
+  resolveSidecarRoute,
+} from "./shadow-session.ts";
+import { buildUnifiedDshTools, evaluateToolAccess } from "./tools.ts";
+import {
+  LITEMEM_MESSAGE_SOURCE_KIND,
+  LITEMEM_SESSION_ACTIVITY_PATH,
+  LITEMEM_SESSION_ACTIVITY_STREAM_PATH,
+  LITEMEM_TOOL_NAMES,
+  type BootstrapResponse,
+  type DshAgentLike,
+  type DshConnectionLike,
+  type DshContextLike,
+  type DshGenerateOptions,
+  type DshLlmLike,
+  type DshMessage,
+  type DshPreStepDecision,
+  type DshPreStepPayload,
+  type DshPreToolDecision,
+  type DshSessionEvent,
+  type DshSessionLike,
+  type DshToolExecution,
+  type DshToolRunContext,
+  type DshToolSchema,
+  type ForkRequestSnapshot,
+  type LiteMemDshConfig,
+  type PartialLiteMemDshConfig,
+  type ReadWatcherResult,
+  type SearchParams,
+  type SearchResponse,
+  type SessionMemoryActivityResponse,
+  type SessionRevisionItem,
+  type SidecarMode,
+  type TurnMemoryActivity,
+  type TurnReadActivityItem,
+  type TurnWriteActivityItem,
+  type WriteExtractionSummary,
+} from "./types.ts";
+import { SessionWriteExtractor } from "./write-extractor.ts";
+
+export { resolveSidecarRoute };
+
+/**
+ * Optionally resolve DSH's real WeakSet-backed `isAgentLoopRequest` marker when
+ * loaded inside a real DSH host runtime (audit D2). Remains null in standalone mode.
+ */
+let dshNativeIsAgentLoopRequest: ((request: unknown) => boolean) | null = null;
+try {
+  const modName = "@deepseek-ai/dsh-llm";
+  const mod = (await import(modName)) as { isAgentLoopRequest?: (request: unknown) => boolean };
+  if (typeof mod?.isAgentLoopRequest === "function") {
+    dshNativeIsAgentLoopRequest = mod.isAgentLoopRequest;
+  }
+} catch {
+  // Standalone Node 26 environment without @deepseek-ai/dsh-llm installed.
+}
+
+export const DEFAULT_LITEMEM_DSH_CONFIG: LiteMemDshConfig = {
+  baseUrl: "http://127.0.0.1:1940",
+  httpTimeoutMs: 5000,
+  skipSubagentSessions: true,
+  readOnlyDirectories: getDefaultReadOnlyDirectories(),
+  bootstrapMaxTokens: 1200,
+  bootstrapTitleMapLimit: 18,
+  recallLimit: 5,
+  readWatcherStepInterval: 4,
+  readWatcherMaxRounds: 3,
+  readWatcherMaxSelected: 3,
+  readWatcherTimeoutMs: 25_000,
+  writeExtractorMaxRounds: 5,
+  writeExtractorTimeoutMs: 45_000,
+  writerLeaseTtlMs: 60_000,
+  writerLeaseWaitMs: 30_000,
+  writeThrottleUserTurns: 5,
+  idleFlushMs: 3_600_000,
+  forkReasoningPolicy: "inherit_main_effort",
+  sidecarMode: "auto",
+  parallelShadowModelPatterns: ["gemini"],
+  shadowCompactionTriggerRatio: DEFAULT_SHADOW_COMPACTION_TRIGGER_RATIO,
+  shadowCompactionTargetRatio: DEFAULT_SHADOW_COMPACTION_TARGET_RATIO,
+  now: () => Date.now(),
+};
+
+function parseSidecarModeEnv(raw: string | undefined): SidecarMode | undefined {
+  const trimmed = raw?.trim().toLowerCase();
+  if (trimmed === "auto" || trimmed === "fork" || trimmed === "parallel_shadow") {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function parsePositiveIntOption(raw: string | number | undefined): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : undefined;
+  }
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = Number(raw.trim());
+    return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : undefined;
+  }
+  return undefined;
+}
+
+function parseRatioOption(raw: string | number | undefined): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) ? raw : undefined;
+  }
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = Number(raw.trim());
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
+function parseReadOnlyDirsEnv(raw: string | undefined): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return [];
+  return trimmed
+    .split(delimiter)
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+function resolveDefaultActivityStorePath(
+  inputPath: string | null | undefined,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  if (inputPath !== undefined) {
+    if (inputPath === null) return null;
+    const trimmed = inputPath.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  const envActivity = env["LITEMEM_ACTIVITY_STORE_PATH"];
+  if (envActivity !== undefined) {
+    const trimmed = envActivity.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  const envDb = env["LITEMEM_DB_PATH"]?.trim();
+  if (envDb && envDb !== ":memory:" && !envDb.startsWith("file:")) {
+    return path.join(path.dirname(path.resolve(envDb)), "dsh-turn-activity.json");
+  }
+  if (Boolean(env["NODE_TEST_CONTEXT"]) || process.execArgv.includes("--test")) {
+    return null;
+  }
+  return path.join(os.homedir(), ".litemem", "dsh-turn-activity.json");
+}
+
+export function resolveAdapterConfig(
+  input: PartialLiteMemDshConfig = {},
+  env: NodeJS.ProcessEnv = process.env,
+): LiteMemDshConfig {
+  const envUrl = env["LITEMEM_URL"]?.trim();
+  const envSidecarMode = parseSidecarModeEnv(env["LITEMEM_SIDECAR_MODE"]);
+  const envShadowProvider = env["LITEMEM_SHADOW_PROVIDER"]?.trim();
+  const envShadowModel = env["LITEMEM_SHADOW_MODEL"]?.trim();
+  const envShadowReasoningEffort = env["LITEMEM_SHADOW_REASONING_EFFORT"]?.trim();
+  const envShadowMaxContextTokens = parsePositiveIntOption(
+    env["LITEMEM_SHADOW_MAX_CONTEXT_TOKENS"],
+  );
+  const envShadowTriggerRatio = parseRatioOption(env["LITEMEM_SHADOW_COMPACTION_TRIGGER_RATIO"]);
+  const envShadowTargetRatio = parseRatioOption(env["LITEMEM_SHADOW_COMPACTION_TARGET_RATIO"]);
+  const envReadOnlyDirs = parseReadOnlyDirsEnv(env["LITEMEM_READ_ONLY_DIRS"]);
+
+  const resolvedReadOnlyDirectories =
+    input.readOnlyDirectories !== undefined
+      ? [...input.readOnlyDirectories]
+      : (envReadOnlyDirs ?? getDefaultReadOnlyDirectories(env));
+
+  const resolvedMaxContextTokens =
+    input.shadowMaxContextTokens !== undefined
+      ? parsePositiveIntOption(input.shadowMaxContextTokens)
+      : envShadowMaxContextTokens;
+  const clampedRatios = clampCompactionRatios(
+    input.shadowCompactionTriggerRatio ?? envShadowTriggerRatio,
+    input.shadowCompactionTargetRatio ?? envShadowTargetRatio,
+  );
+  const resolvedActivityStorePath = resolveDefaultActivityStorePath(input.activityStorePath, env);
+
+  const merged: LiteMemDshConfig = {
+    ...DEFAULT_LITEMEM_DSH_CONFIG,
+    ...(envUrl ? { baseUrl: envUrl } : {}),
+    ...(envSidecarMode ? { sidecarMode: envSidecarMode } : {}),
+    ...(envShadowProvider ? { shadowProvider: envShadowProvider } : {}),
+    ...(envShadowModel ? { shadowModel: envShadowModel } : {}),
+    ...(envShadowReasoningEffort ? { shadowReasoningEffort: envShadowReasoningEffort } : {}),
+    ...input,
+    readOnlyDirectories: resolvedReadOnlyDirectories,
+    shadowCompactionTriggerRatio: clampedRatios.triggerRatio,
+    shadowCompactionTargetRatio: clampedRatios.targetRatio,
+    activityStorePath: resolvedActivityStorePath,
+    // Always enforce Step 0 KV-Cache probe finding for Fork mode: never downgrade fork reasoning effort.
+    forkReasoningPolicy: "inherit_main_effort",
+  };
+
+  if (resolvedMaxContextTokens !== undefined) {
+    merged.shadowMaxContextTokens = resolvedMaxContextTokens;
+  } else {
+    delete merged.shadowMaxContextTokens;
+  }
+
+  return merged;
+}
+
+interface MutableTurnActivityRecord {
+  turn: number;
+  reads: TurnReadActivityItem[];
+  writes: TurnWriteActivityItem[];
+  updatedAt: number;
+}
+
+interface SessionActivityRecord {
+  turns: Map<number, MutableTurnActivityRecord>;
+  updatedAt: number;
+  hydrated: boolean;
+}
+
+interface PersistedSessionTurnWrites {
+  turn: number;
+  updatedAt: number;
+  writes: TurnWriteActivityItem[];
+}
+
+interface PersistedActivityStoreFile {
+  version: 1;
+  sessions: Record<
+    string,
+    {
+      updatedAt: number;
+      turns: PersistedSessionTurnWrites[];
+    }
+  >;
+}
+
+interface SessionActivitySseEvent {
+  readonly type: "activity";
+  readonly sessionId: string;
+  readonly turn: number;
+  readonly updatedAt: number;
+}
+
+const MAX_TRACKED_ACTIVITY_SESSIONS = 64;
+const MAX_TRACKED_ACTIVITY_TURNS = 200;
+const MAX_TRACKED_ITEMS_PER_TURN = 50;
+const SSE_KEEPALIVE_MS = 25_000;
+const TEXT_ENCODER = new TextEncoder();
+let persistWriteSeq = 0;
+
+function readPersistedActivityFile(filePath: string): PersistedActivityStoreFile | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, "utf8").trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedActivityStoreFile>;
+    if (parsed?.version !== 1 || !parsed.sessions || typeof parsed.sessions !== "object") {
+      return null;
+    }
+    return { version: 1, sessions: parsed.sessions };
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedActivityFile(filePath: string, data: PersistedActivityStoreFile): void {
+  try {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.${++persistWriteSeq}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data), "utf8");
+    fs.renameSync(tmpPath, filePath);
+  } catch {
+    // Strictly best-effort: unwritable or read-only filesystems must never break runtime.
+  }
+}
+
+function jsonHttpResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  });
+}
+
+function summarizeSearchQuery(params: SearchParams): string | undefined {
+  if (typeof params.query === "string" && params.query.trim().length > 0) {
+    return params.query.trim();
+  }
+  if (Array.isArray(params.queries)) {
+    const parts = params.queries
+      .filter((q): q is string => typeof q === "string" && q.trim().length > 0)
+      .map((q) => q.trim());
+    if (parts.length > 0) return parts.join(" · ");
+  }
+  return undefined;
+}
+
+function bootstrapToReadItems(resp: BootstrapResponse, nowMs: number): TurnReadActivityItem[] {
+  const items: TurnReadActivityItem[] = [];
+  for (const pref of resp.preferences) {
+    items.push({
+      source: "bootstrap",
+      id: pref.id,
+      kind: pref.kind,
+      scope: pref.scope,
+      title: pref.title,
+      ...(pref.applies_when.trim().length > 0 ? { appliesWhen: pref.applies_when } : {}),
+      content: pref.content,
+      isTitleMap: false,
+      timestamp: nowMs,
+    });
+  }
+  for (const entry of resp.title_map) {
+    items.push({
+      source: "bootstrap",
+      id: entry.id,
+      kind: entry.kind,
+      scope: entry.scope,
+      title: entry.title,
+      ...(entry.applies_when.trim().length > 0 ? { appliesWhen: entry.applies_when } : {}),
+      isTitleMap: true,
+      timestamp: nowMs,
+    });
+  }
+  return items;
+}
+
+interface SessionRuntimeState {
+  readonly sessionId: string;
+  agent?: DshAgentLike;
+  session: DshSessionLike;
+  scope: string;
+  readonly readOnly: boolean;
+  turnEpoch: number;
+  lastSeenTurnNumber: number | null;
+  turnAbortController: AbortController;
+  activeWatcherAbortController: AbortController | null;
+  stepsSinceLastWatch: number;
+  recentSuccessfulTools: Set<string>;
+  callIdToToolName: Map<string, string>;
+  pendingToolBatchCallIds: Set<string>;
+  deferredWatcherTrigger: { failedTool?: { name: string; errorSummary: string } } | null;
+  countedUserMessageIds: Set<string>;
+  pendingBootstrapText: string | null;
+  pendingBootstrapReadItems: TurnReadActivityItem[] | null;
+  pendingWatcherInjection: ReadWatcherResult | null;
+  lastMainRequestSnapshot: ForkRequestSnapshot | null;
+  inFlightWatchers: Set<Promise<void>>;
+  shadowSession: ParallelShadowSession;
+  writeExtractor: SessionWriteExtractor;
+  disposed: boolean;
+}
+
+function hasAllUnifiedLiteMemTools(tools: readonly DshToolSchema[] | undefined): boolean {
+  if (!Array.isArray(tools) || tools.length < LITEMEM_TOOL_NAMES.length) return false;
+  const names = new Set(tools.map((t) => t?.name));
+  for (const required of LITEMEM_TOOL_NAMES) {
+    if (!names.has(required)) return false;
+  }
+  return true;
+}
+
+function extractToolErrorSummary(eventData: Record<string, unknown> | undefined): string {
+  const errObj =
+    eventData?.["error"] && typeof eventData["error"] === "object"
+      ? (eventData["error"] as Record<string, unknown>)
+      : null;
+  if (typeof errObj?.["reason"] === "string" && errObj["reason"].trim().length > 0) {
+    return errObj["reason"].trim();
+  }
+  if (typeof errObj?.["code"] === "string" && errObj["code"].trim().length > 0) {
+    return errObj["code"].trim();
+  }
+  const msg = eventData?.["message"] as DshMessage | undefined;
+  if (msg) {
+    const text = messageText(msg).trim();
+    if (text.length > 0) return text.slice(0, 240);
+  }
+  return "tool execution failed";
+}
+
+function projectToolSchemas(ctx: DshContextLike): DshToolSchema[] {
+  const all = ctx.tools?.getAll?.() ?? [];
+  return all.map((t) => ({
+    name: t.name,
+    description: t.description,
+    parameters: t.parameters,
+    ...(t.deferLoading ? { deferLoading: true as const } : {}),
+  }));
+}
+
+/**
+ * Core LiteMem DSH Adapter Runtime.
+ * Implements DESIGN.md §4 (Unified 5 tools + Single-Writer interception + 3-layer Read Path +
+ * Fork Read Watcher + Fork Write Extractor) while strictly obeying Step 0 KV-Cache probe rules.
+ */
+export class LiteMemDshAdapter {
+  readonly config: LiteMemDshConfig;
+  readonly client: LiteMemClient;
+  private readonly ctx: DshContextLike;
+  private readonly sessions = new Map<string, SessionRuntimeState>();
+  private readonly sessionActivity = new Map<string, SessionActivityRecord>();
+  private readonly activitySseSubscribers = new Map<
+    string,
+    Set<(event: SessionActivitySseEvent) => void>
+  >();
+  private readonly activeSseCleanups = new Set<() => void>();
+  private readonly disposers: Array<() => void> = [];
+  private mounted = false;
+
+  constructor(ctx: DshContextLike, input: PartialLiteMemDshConfig = {}, client?: LiteMemClient) {
+    this.ctx = ctx;
+    this.config = resolveAdapterConfig(input);
+    this.client =
+      client ??
+      new LiteMemClient({
+        baseUrl: this.config.baseUrl,
+        timeoutMs: this.config.httpTimeoutMs,
+      });
+  }
+
+  private log(message: string): void {
+    this.ctx.logger?.debug?.(`[litemem:dsh] ${message}`);
+  }
+
+  private shouldSkipSession(session: DshSessionLike | undefined): boolean {
+    if (!session) return true;
+    return this.config.skipSubagentSessions && session.header?.origin === "subagent";
+  }
+
+  private isReadOnlySession(session: DshSessionLike | undefined): boolean {
+    if (!session) return false;
+    return isReadOnlyDirectory(session.header?.cwd, this.config.readOnlyDirectories);
+  }
+
+  /** Inspect per-session state (for diagnostics & isolated verification). */
+  getSessionState(sessionId: string): {
+    scope: string;
+    readOnly: boolean;
+    turnEpoch: number;
+    stepsSinceLastWatch: number;
+    recentSuccessfulTools: string[];
+    hasPendingBootstrap: boolean;
+    hasPendingWatcherInjection: boolean;
+    hasMainRequestSnapshot: boolean;
+    shadowSession: ReturnType<ParallelShadowSession["getState"]>;
+    writeExtractor: ReturnType<SessionWriteExtractor["getState"]>;
+  } | null {
+    const st = this.sessions.get(sessionId);
+    if (!st) return null;
+    return {
+      scope: st.scope,
+      readOnly: st.readOnly,
+      turnEpoch: st.turnEpoch,
+      stepsSinceLastWatch: st.stepsSinceLastWatch,
+      recentSuccessfulTools: [...st.recentSuccessfulTools],
+      hasPendingBootstrap: st.pendingBootstrapText !== null,
+      hasPendingWatcherInjection: st.pendingWatcherInjection !== null,
+      hasMainRequestSnapshot: st.lastMainRequestSnapshot !== null,
+      shadowSession: st.shadowSession.getState(),
+      writeExtractor: st.writeExtractor.getState(),
+    };
+  }
+
+  /** Access the per-session ParallelShadowSession (for diagnostics & tests). */
+  getShadowSession(sessionId: string): ParallelShadowSession | null {
+    return this.sessions.get(sessionId)?.shadowSession ?? null;
+  }
+
+  /**
+   * Lazily hydrate out-of-band persisted per-turn write attributions for `sessionId`
+   * after a DSH Host restart or LRU eviction, without duplicating any writes already
+   * in memory. Hydration state lives strictly on the bounded resident LRU record so
+   * evicted sessions always re-hydrate cleanly on next access with bounded memory.
+   */
+  private hydratePersistedSessionActivity(sessionId: string): void {
+    const storePath = this.config.activityStorePath;
+    if (!storePath || !sessionId) return;
+
+    const existing = this.sessionActivity.get(sessionId);
+    if (existing?.hydrated) {
+      // Refresh LRU position on cache hit
+      this.sessionActivity.delete(sessionId);
+      this.sessionActivity.set(sessionId, existing);
+      return;
+    }
+
+    const file = readPersistedActivityFile(storePath);
+    const saved = file?.sessions?.[sessionId];
+    if (!saved || !Array.isArray(saved.turns)) {
+      if (existing) {
+        existing.hydrated = true;
+      }
+      return;
+    }
+
+    for (const savedTurn of saved.turns) {
+      if (
+        !savedTurn ||
+        typeof savedTurn.turn !== "number" ||
+        savedTurn.turn < 1 ||
+        !Array.isArray(savedTurn.writes) ||
+        savedTurn.writes.length === 0
+      ) {
+        continue;
+      }
+      const turnRec = this.ensureTurnActivity(
+        sessionId,
+        savedTurn.turn,
+        typeof savedTurn.updatedAt === "number" ? savedTurn.updatedAt : saved.updatedAt || 0,
+      );
+      for (const w of savedTurn.writes) {
+        if (!w || typeof w.id !== "string" || typeof w.action !== "string") continue;
+        const alreadyPresent = turnRec.writes.some((existingWrite) =>
+          typeof existingWrite.revisionId === "number" && typeof w.revisionId === "number"
+            ? existingWrite.revisionId === w.revisionId
+            : existingWrite.action === w.action &&
+              existingWrite.id === w.id &&
+              existingWrite.timestamp === w.timestamp,
+        );
+        if (!alreadyPresent) {
+          if (turnRec.writes.length >= MAX_TRACKED_ITEMS_PER_TURN) {
+            turnRec.writes.shift();
+          }
+          turnRec.writes.push({ ...w });
+        }
+      }
+    }
+
+    const hydratedRec = this.sessionActivity.get(sessionId);
+    if (hydratedRec) {
+      hydratedRec.hydrated = true;
+    }
+  }
+
+  /**
+   * Persist out-of-band per-turn write attributions (`sessionId -> turn -> writes[]`
+   * with exact `revisionId` and `triggerReason`) so DSH Host restarts preserve exact
+   * per-turn write attribution with zero LLM message mutation.
+   */
+  private persistSessionTurnWrites(sessionId: string): void {
+    const storePath = this.config.activityStorePath;
+    if (!storePath || !sessionId) return;
+    const rec = this.sessionActivity.get(sessionId);
+    if (!rec) return;
+
+    const persistedTurns: PersistedSessionTurnWrites[] = [];
+    for (const turnNum of [...rec.turns.keys()].sort((a, b) => a - b)) {
+      const t = rec.turns.get(turnNum);
+      if (!t || t.writes.length === 0) continue;
+      persistedTurns.push({
+        turn: t.turn,
+        updatedAt: t.updatedAt,
+        writes: t.writes.map((w) => ({ ...w })),
+      });
+    }
+    if (persistedTurns.length === 0) return;
+
+    const current: PersistedActivityStoreFile = readPersistedActivityFile(storePath) ?? {
+      version: 1,
+      sessions: {},
+    };
+    current.sessions[sessionId] = {
+      updatedAt: rec.updatedAt,
+      turns: persistedTurns.slice(-MAX_TRACKED_ACTIVITY_TURNS),
+    };
+
+    // Enforce bounded session count on disk (keep newest MAX_TRACKED_ACTIVITY_SESSIONS)
+    const entries = Object.entries(current.sessions);
+    if (entries.length > MAX_TRACKED_ACTIVITY_SESSIONS) {
+      entries.sort((a, b) => (b[1]?.updatedAt ?? 0) - (a[1]?.updatedAt ?? 0));
+      current.sessions = Object.fromEntries(entries.slice(0, MAX_TRACKED_ACTIVITY_SESSIONS));
+    }
+
+    writePersistedActivityFile(storePath, current);
+  }
+
+  private emitSessionActivityEvent(sessionId: string, turn: number, updatedAt: number): void {
+    const listeners = this.activitySseSubscribers.get(sessionId);
+    if (!listeners || listeners.size === 0) return;
+    const event: SessionActivitySseEvent = {
+      type: "activity",
+      sessionId,
+      turn,
+      updatedAt,
+    };
+    for (const listener of [...listeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Ignore broken listener; stream cleanup will detach it.
+      }
+    }
+  }
+
+  /**
+   * Read per-turn memory read/write activity for a DSH session, merging exact
+   * live/persisted per-turn attributions with point-in-time LiteMem
+   * `GET /v1/revisions?source_session=<id>` matched strictly by exact `revision_id`
+   * (zero FIFO or `action:id` guessing).
+   */
+  async getSessionActivity(
+    sessionId: string,
+    options: { includeRevisionsFallback?: boolean; limit?: number; signal?: AbortSignal } = {},
+  ): Promise<SessionMemoryActivityResponse> {
+    const trimmed = typeof sessionId === "string" ? sessionId.trim() : "";
+    const now = this.config.now();
+    if (trimmed.length > 0) {
+      this.hydratePersistedSessionActivity(trimmed);
+    }
+    const record = trimmed.length > 0 ? this.sessionActivity.get(trimmed) : undefined;
+    const includeFallback = options.includeRevisionsFallback !== false;
+
+    const clonedTurns: Array<{
+      turn: number;
+      reads: TurnReadActivityItem[];
+      writes: TurnWriteActivityItem[];
+      updatedAt: number;
+    }> = [];
+    if (record) {
+      const sortedTurnKeys = [...record.turns.keys()].sort((a, b) => a - b);
+      for (const turnNum of sortedTurnKeys) {
+        const entry = record.turns.get(turnNum);
+        if (!entry) continue;
+        clonedTurns.push({
+          turn: entry.turn,
+          reads: entry.reads.map((r) => ({ ...r })),
+          writes: entry.writes.map((w) => ({ ...w })),
+          updatedAt: entry.updatedAt,
+        });
+      }
+    }
+
+    const unattributedWrites: TurnWriteActivityItem[] = [];
+
+    if (includeFallback && trimmed.length > 0) {
+      let revisions: SessionRevisionItem[] = [];
+      try {
+        const revRes = await this.client.listSessionRevisions(
+          { source_session: trimmed, limit: options.limit ?? 200 },
+          options.signal,
+        );
+        if (Array.isArray(revRes?.items)) {
+          revisions = revRes.items;
+        }
+      } catch (err) {
+        this.log(
+          `listSessionRevisions fallback skipped: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      if (revisions.length > 0) {
+        // Strict exact revisionId matching ONLY (zero FIFO or action:id guessing).
+        const liveByRevisionId = new Map<
+          number,
+          { turnObj: (typeof clonedTurns)[number]; index: number }
+        >();
+        for (const turnObj of clonedTurns) {
+          for (let i = 0; i < turnObj.writes.length; i++) {
+            const w = turnObj.writes[i]!;
+            if (typeof w.revisionId === "number") {
+              liveByRevisionId.set(w.revisionId, { turnObj, index: i });
+            }
+          }
+        }
+
+        const enrichMatched = (
+          matched: { turnObj: (typeof clonedTurns)[number]; index: number },
+          rev: SessionRevisionItem,
+        ): void => {
+          const current = matched.turnObj.writes[matched.index]!;
+          matched.turnObj.writes[matched.index] = {
+            ...current,
+            revisionId: rev.revision_id,
+            ...(current.kind === undefined && rev.kind !== null ? { kind: rev.kind } : {}),
+            ...(current.scope === undefined && rev.scope !== null ? { scope: rev.scope } : {}),
+            ...(current.title === undefined && rev.title !== null ? { title: rev.title } : {}),
+            ...(current.content === undefined && rev.content !== null ? { content: rev.content } : {}),
+            ...(current.reason === undefined && rev.reason !== null ? { reason: rev.reason } : {}),
+          };
+        };
+
+        for (const rev of revisions) {
+          const exactMatch = liveByRevisionId.get(rev.revision_id);
+          if (exactMatch) {
+            enrichMatched(exactMatch, rev);
+            continue;
+          }
+
+          unattributedWrites.push({
+            triggerReason: "revision",
+            action: rev.action,
+            id: rev.memory_id,
+            revisionId: rev.revision_id,
+            ...(rev.kind !== null ? { kind: rev.kind } : {}),
+            ...(rev.scope !== null ? { scope: rev.scope } : {}),
+            ...(rev.title !== null ? { title: rev.title } : {}),
+            ...(rev.content !== null ? { content: rev.content } : {}),
+            ...(rev.reason !== null ? { reason: rev.reason } : {}),
+            timestamp: rev.created_at,
+          });
+        }
+      }
+    }
+
+    let latestUpdatedAt = record?.updatedAt ?? 0;
+    for (const w of unattributedWrites) {
+      if (w.timestamp > latestUpdatedAt) latestUpdatedAt = w.timestamp;
+    }
+
+    const turns: TurnMemoryActivity[] = clonedTurns.filter(
+      (t) => t.reads.length > 0 || t.writes.length > 0,
+    );
+
+    return {
+      ok: true,
+      sessionId: trimmed,
+      turns,
+      unattributedWrites,
+      updatedAt: latestUpdatedAt > 0 ? latestUpdatedAt : now,
+    };
+  }
+
+  private handleSessionActivityStreamRequest(request: Request): Response {
+    const url = new URL(request.url, "http://localhost");
+    const sessionId = url.searchParams.get("sessionId")?.trim() ?? "";
+    if (sessionId.length === 0) {
+      return jsonHttpResponse(400, {
+        ok: false,
+        error: "sessionId query parameter is required",
+      });
+    }
+
+    let cleanup: () => void = () => {};
+
+    const stream = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        let closed = false;
+        let keepaliveTimer: ReturnType<typeof setInterval> | null = null;
+
+        const enqueueChunk = (chunk: string): boolean => {
+          if (closed) return false;
+          try {
+            controller.enqueue(TEXT_ENCODER.encode(chunk));
+            return true;
+          } catch {
+            cleanup();
+            return false;
+          }
+        };
+
+        const listener = (ev: SessionActivitySseEvent): void => {
+          enqueueChunk(`event: activity\ndata: ${JSON.stringify(ev)}\n\n`);
+        };
+
+        cleanup = () => {
+          if (closed) return;
+          closed = true;
+          if (keepaliveTimer !== null) {
+            clearInterval(keepaliveTimer);
+            keepaliveTimer = null;
+          }
+          request.signal?.removeEventListener("abort", cleanup);
+          this.activeSseCleanups.delete(cleanup);
+          const set = this.activitySseSubscribers.get(sessionId);
+          if (set) {
+            set.delete(listener);
+            if (set.size === 0) {
+              this.activitySseSubscribers.delete(sessionId);
+            }
+          }
+          try {
+            controller.close();
+          } catch {
+            // Stream may already be closed/cancelled.
+          }
+        };
+
+        if (request.signal?.aborted) {
+          cleanup();
+          return;
+        }
+
+        let set = this.activitySseSubscribers.get(sessionId);
+        if (!set) {
+          set = new Set();
+          this.activitySseSubscribers.set(sessionId, set);
+        }
+        set.add(listener);
+        this.activeSseCleanups.add(cleanup);
+        request.signal?.addEventListener("abort", cleanup, { once: true });
+
+        if (!enqueueChunk(`event: ready\ndata: ${JSON.stringify({ sessionId })}\n\n`)) {
+          return;
+        }
+
+        keepaliveTimer = setInterval(() => {
+          enqueueChunk(": ping\n\n");
+        }, SSE_KEEPALIVE_MS);
+        keepaliveTimer.unref?.();
+      },
+      cancel: () => {
+        cleanup();
+      },
+    });
+
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-store",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+      },
+    });
+  }
+
+  private async handleSessionActivityRequest(request: Request): Promise<Response> {
+    try {
+      const url = new URL(request.url, "http://localhost");
+      const sessionId = url.searchParams.get("sessionId")?.trim() ?? "";
+      if (sessionId.length === 0) {
+        return jsonHttpResponse(400, {
+          ok: false,
+          error: "sessionId query parameter is required",
+        });
+      }
+      const rawLimit = url.searchParams.get("limit");
+      let limit = 200;
+      if (rawLimit !== null && rawLimit.trim().length > 0) {
+        const parsed = Number(rawLimit.trim());
+        if (!Number.isInteger(parsed) || parsed < 1) {
+          return jsonHttpResponse(400, {
+            ok: false,
+            error: "limit must be a positive integer",
+          });
+        }
+        limit = Math.min(500, parsed);
+      }
+      const payload = await this.getSessionActivity(sessionId, {
+        includeRevisionsFallback: true,
+        limit,
+        signal: request.signal,
+      });
+      return jsonHttpResponse(200, payload);
+    } catch (err) {
+      return jsonHttpResponse(500, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  private registerHostActivityRoute(): void {
+    let routeDisposed = false;
+    const currentDisposers: Array<() => void> = [];
+
+    const cleanupRoutes = (): void => {
+      while (currentDisposers.length > 0) {
+        const fn = currentDisposers.pop();
+        try {
+          fn?.();
+        } catch {
+          // Ignore route teardown errors.
+        }
+      }
+      for (const closeStream of [...this.activeSseCleanups]) {
+        try {
+          closeStream();
+        } catch {
+          // Ignore stream teardown errors.
+        }
+      }
+      this.activeSseCleanups.clear();
+      this.activitySseSubscribers.clear();
+    };
+
+    const bindConnection = (conn: DshConnectionLike | undefined): (() => void) | undefined => {
+      if (routeDisposed) return undefined;
+      if (!conn?.fetch || typeof conn.fetch.register !== "function") return undefined;
+      cleanupRoutes();
+
+      const disposeActivity = conn.fetch.register({
+        path: LITEMEM_SESSION_ACTIVITY_PATH,
+        methods: ["GET"],
+        requestBody: "buffered",
+        fetch: (request: Request) => this.handleSessionActivityRequest(request),
+      });
+      if (typeof disposeActivity === "function") {
+        currentDisposers.push(() => {
+          void disposeActivity();
+        });
+      }
+
+      const disposeStream = conn.fetch.register({
+        path: LITEMEM_SESSION_ACTIVITY_STREAM_PATH,
+        methods: ["GET"],
+        requestBody: "buffered",
+        fetch: (request: Request) => this.handleSessionActivityStreamRequest(request),
+      });
+      if (typeof disposeStream === "function") {
+        currentDisposers.push(() => {
+          void disposeStream();
+        });
+      }
+
+      return cleanupRoutes;
+    };
+
+    if (typeof this.ctx.inject === "function") {
+      try {
+        const fork = this.ctx.inject(["connection"], (scope) => {
+          const conn =
+            (scope.connection as DshConnectionLike | undefined) ??
+            (scope.get?.("connection") as DshConnectionLike | undefined);
+          return bindConnection(conn);
+        });
+        this.disposers.push(() => {
+          routeDisposed = true;
+          cleanupRoutes();
+          try {
+            fork?.dispose?.();
+          } catch {
+            // Ignore Cordis scope disposal errors.
+          }
+        });
+        return;
+      } catch (err) {
+        this.log(
+          `optional connection inject skipped: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const directConn =
+      this.ctx.connection ?? (this.ctx.get?.("connection") as DshConnectionLike | undefined);
+    bindConnection(directConn);
+    this.disposers.push(() => {
+      routeDisposed = true;
+      cleanupRoutes();
+    });
+  }
+
+  private activeTurnNumber(st: SessionRuntimeState): number {
+    if (st.lastSeenTurnNumber !== null && st.lastSeenTurnNumber > 0) {
+      return st.lastSeenTurnNumber;
+    }
+    return Math.max(1, st.turnEpoch);
+  }
+
+  private ensureTurnActivity(
+    sessionId: string,
+    turn: number,
+    nowMs: number,
+  ): MutableTurnActivityRecord {
+    const safeTurn = Math.max(1, Math.floor(turn));
+    let sessionRec = this.sessionActivity.get(sessionId);
+    if (sessionRec) {
+      // Refresh LRU position
+      this.sessionActivity.delete(sessionId);
+      this.sessionActivity.set(sessionId, sessionRec);
+    } else {
+      sessionRec = {
+        turns: new Map<number, MutableTurnActivityRecord>(),
+        updatedAt: nowMs,
+        hydrated: false,
+      };
+      this.sessionActivity.set(sessionId, sessionRec);
+      while (this.sessionActivity.size > MAX_TRACKED_ACTIVITY_SESSIONS) {
+        const oldestKey = this.sessionActivity.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.sessionActivity.delete(oldestKey);
+      }
+    }
+    sessionRec.updatedAt = Math.max(sessionRec.updatedAt, nowMs);
+
+    let turnRec = sessionRec.turns.get(safeTurn);
+    if (!turnRec) {
+      turnRec = { turn: safeTurn, reads: [], writes: [], updatedAt: nowMs };
+      sessionRec.turns.set(safeTurn, turnRec);
+      while (sessionRec.turns.size > MAX_TRACKED_ACTIVITY_TURNS) {
+        const oldestTurn = sessionRec.turns.keys().next().value;
+        if (oldestTurn === undefined) break;
+        sessionRec.turns.delete(oldestTurn);
+      }
+    } else {
+      turnRec.updatedAt = Math.max(turnRec.updatedAt, nowMs);
+    }
+    return turnRec;
+  }
+
+  private recordTurnReads(
+    sessionId: string,
+    turn: number,
+    items: readonly TurnReadActivityItem[],
+  ): void {
+    if (!sessionId || items.length === 0) return;
+    const nowMs = this.config.now();
+    const turnRec = this.ensureTurnActivity(sessionId, turn, nowMs);
+    for (const item of items) {
+      const existingIdx = turnRec.reads.findIndex(
+        (r) =>
+          r.source === item.source &&
+          r.id === item.id &&
+          Boolean(r.isTitleMap) === Boolean(item.isTitleMap),
+      );
+      if (existingIdx !== -1) {
+        turnRec.reads[existingIdx] = {
+          ...turnRec.reads[existingIdx]!,
+          ...item,
+        };
+      } else {
+        if (turnRec.reads.length >= MAX_TRACKED_ITEMS_PER_TURN) {
+          turnRec.reads.shift();
+        }
+        turnRec.reads.push(item);
+      }
+    }
+    this.emitSessionActivityEvent(sessionId, turnRec.turn, nowMs);
+  }
+
+  private recordTurnWrites(
+    sessionId: string,
+    turn: number,
+    items: readonly TurnWriteActivityItem[],
+  ): void {
+    if (!sessionId || items.length === 0) return;
+    this.hydratePersistedSessionActivity(sessionId);
+    const nowMs = this.config.now();
+    const turnRec = this.ensureTurnActivity(sessionId, turn, nowMs);
+    for (const item of items) {
+      if (turnRec.writes.length >= MAX_TRACKED_ITEMS_PER_TURN) {
+        turnRec.writes.shift();
+      }
+      turnRec.writes.push(item);
+    }
+    this.persistSessionTurnWrites(sessionId);
+    this.emitSessionActivityEvent(sessionId, turnRec.turn, nowMs);
+  }
+
+  /** Mount tools and DSH lifecycle hooks onto the Cordis context. */
+  mount(): () => void {
+    if (this.mounted) return () => this.dispose();
+    this.mounted = true;
+
+    // 1. Register unified 5 tools globally (DESIGN.md §4.1)
+    if (this.ctx.tools) {
+      const tools = buildUnifiedDshTools({
+        client: this.client,
+        resolveScope: (exec: DshToolRunContext) => {
+          const sid = exec.agent?.session?.id;
+          if (sid && this.sessions.has(sid)) {
+            return this.sessions.get(sid)!.scope;
+          }
+          return resolveRepoScope(exec.agent?.session?.header?.cwd, {
+            readOnlyDirectories: this.config.readOnlyDirectories,
+          });
+        },
+        onTriggerMemoryUpdate: async (exec) => {
+          const agent = exec.agent;
+          if (!agent?.session) {
+            return {
+              status: "skipped",
+              reason: "explicit_tool",
+              createdIds: [],
+              updatedIds: [],
+              supersededIds: [],
+              deletedIds: [],
+              toolCallsExecuted: 0,
+              cursorAdvancedTo: 0,
+              summary: "No active session available for memory update.",
+            };
+          }
+          if (this.shouldSkipSession(agent.session)) {
+            return {
+              status: "skipped",
+              reason: "explicit_tool",
+              createdIds: [],
+              updatedIds: [],
+              supersededIds: [],
+              deletedIds: [],
+              toolCallsExecuted: 0,
+              cursorAdvancedTo: 0,
+              summary:
+                "Subagent sessions do not trigger memory updates; report durable findings back to the main agent.",
+            };
+          }
+          if (this.isReadOnlySession(agent.session)) {
+            return {
+              status: "skipped",
+              reason: "explicit_tool",
+              createdIds: [],
+              updatedIds: [],
+              supersededIds: [],
+              deletedIds: [],
+              toolCallsExecuted: 0,
+              cursorAdvancedTo: 0,
+              summary:
+                "Read-only temporary session: memory updates are disabled in temporary workspaces.",
+            };
+          }
+          const st = this.ensureSessionState(agent.session, agent);
+          return st.writeExtractor.triggerExplicit(exec.signal, this.activeTurnNumber(st));
+        },
+        onMemorySearchResult: (
+          exec: DshToolRunContext,
+          searchParams: SearchParams,
+          result: SearchResponse,
+        ) => {
+          const session = exec.agent?.session;
+          if (!session || this.shouldSkipSession(session)) return;
+          if (!Array.isArray(result?.results) || result.results.length === 0) return;
+          const st = this.sessions.get(session.id) ?? this.ensureSessionState(session, exec.agent);
+          const nowMs = this.config.now();
+          const query = summarizeSearchQuery(searchParams);
+          this.recordTurnReads(
+            st.sessionId,
+            this.activeTurnNumber(st),
+            result.results.map((r) => ({
+              source: "memory_search" as const,
+              id: r.memory.id,
+              kind: r.memory.kind,
+              scope: r.memory.scope,
+              title: r.memory.title,
+              ...(r.memory.applies_when.trim().length > 0
+                ? { appliesWhen: r.memory.applies_when }
+                : {}),
+              content: r.memory.content,
+              score: r.score,
+              ...(query !== undefined ? { query } : {}),
+              timestamp: nowMs,
+            })),
+          );
+        },
+      });
+      for (const tool of tools) {
+        const unregister = this.ctx.tools.register(tool);
+        if (typeof unregister === "function") this.disposers.push(unregister);
+      }
+    }
+
+    // 2. Strict Single-Writer hard interception on Main Agent & Subagent tool calls
+    const offPreExec = this.ctx.on(
+      "tools/pre-execute",
+      async (exec: DshToolExecution, next: () => Promise<DshPreToolDecision>) => {
+        const decision = evaluateToolAccess("main", exec.name);
+        if (!decision.allowed) {
+          return { kind: "deny" as const, reason: decision.reason! };
+        }
+        if (
+          exec.name === "trigger_memory_update" &&
+          exec.agent?.session &&
+          this.shouldSkipSession(exec.agent.session)
+        ) {
+          return {
+            kind: "deny" as const,
+            reason:
+              "Subagent sessions do not trigger memory updates; report durable findings back to the main agent so it can persist them.",
+          };
+        }
+        if (
+          exec.name === "trigger_memory_update" &&
+          exec.agent?.session &&
+          this.isReadOnlySession(exec.agent.session)
+        ) {
+          return {
+            kind: "deny" as const,
+            reason:
+              "Read-only temporary session: memory writes and trigger_memory_update are disabled in temporary workspaces (memory_search remains available).",
+          };
+        }
+        return next();
+      },
+    );
+    if (typeof offPreExec === "function") this.disposers.push(offPreExec);
+
+    // 3. Read-only tap on `llm/stream` with strict POSITIVE main-loop identification (audit D2)
+    const offLlmStream = this.ctx.on(
+      "llm/stream",
+      (options: DshGenerateOptions, next: () => AsyncIterable<unknown>) => {
+        if (options && options.sessionId) {
+          const st = this.sessions.get(options.sessionId);
+          if (st && this.isPositiveMainLoopRequest(options, st)) {
+            st.lastMainRequestSnapshot = {
+              provider: options.provider,
+              model: options.model,
+              ...(options.reasoningEffort !== undefined
+                ? { reasoningEffort: options.reasoningEffort }
+                : {}),
+              tools: options.tools ? [...options.tools] : [],
+              ...(options.toolHistory !== undefined ? { toolHistory: options.toolHistory } : {}),
+              ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+              ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+              sessionId: options.sessionId,
+            };
+          }
+        }
+        return next();
+      },
+    );
+    if (typeof offLlmStream === "function") this.disposers.push(offLlmStream);
+
+    // 4. Session start & compaction bootstrap (`agent/created`)
+    const offCreated = this.ctx.on(
+      "agent/created",
+      async (payload: { agent: DshAgentLike; source?: string; signal?: AbortSignal }) => {
+        const { agent, source, signal } = payload;
+        if (this.shouldSkipSession(agent?.session)) return undefined;
+        const st = this.ensureSessionState(agent.session, agent);
+        const existingMessages = st.session.deriveMessages();
+        if (!st.readOnly && source === "resume" && existingMessages.length > 0) {
+          st.writeExtractor.seedResumedCursor(
+            existingMessages.length,
+            st.session.seq ?? existingMessages.length,
+          );
+        }
+        const alreadyHasBootstrap = existingMessages.some(
+          (m) =>
+            m.source?.["kind"] === LITEMEM_MESSAGE_SOURCE_KIND &&
+            messageText(m).includes("<litemem-bootstrap"),
+        );
+        if (!alreadyHasBootstrap) {
+          await this.loadBootstrap(st, signal, agent.status === "idle");
+        }
+        return undefined;
+      },
+    );
+    if (typeof offCreated === "function") this.disposers.push(offCreated);
+
+    // 5. Per-step Recall + Pending Bootstrap + Pending Fork Read Watcher consumption
+    const offPreStep = this.ctx.on(
+      "agent/pre-step",
+      async (
+        payload: DshPreStepPayload,
+        next: () => Promise<DshPreStepDecision>,
+      ): Promise<DshPreStepDecision> => {
+        const decision = await next();
+        if (decision.kind !== "enter" || payload.signal.aborted) return decision;
+        if (this.shouldSkipSession(payload.agent?.session)) return decision;
+
+        const st = this.ensureSessionState(payload.agent.session, payload.agent);
+
+        // Advance turnEpoch if a new turn number starts or if the previous turn had ended/aborted.
+        if (
+          (typeof payload.turn === "number" && st.lastSeenTurnNumber !== payload.turn) ||
+          st.turnAbortController.signal.aborted
+        ) {
+          this.beginNewTurn(st, typeof payload.turn === "number" ? payload.turn : null);
+        }
+
+        const extraMessages: DshMessage[] = [];
+
+        // 5a. Deferred bootstrap (e.g. post-compaction or non-idle startup)
+        if (st.pendingBootstrapText) {
+          extraMessages.push(
+            createAdapterUserMessage(st.pendingBootstrapText, "instructions", {
+              stage: "bootstrap",
+            }),
+          );
+          st.pendingBootstrapText = null;
+          if (st.pendingBootstrapReadItems && st.pendingBootstrapReadItems.length > 0) {
+            this.recordTurnReads(
+              st.sessionId,
+              this.activeTurnNumber(st),
+              st.pendingBootstrapReadItems,
+            );
+            st.pendingBootstrapReadItems = null;
+          }
+        } else if (st.pendingBootstrapReadItems && st.pendingBootstrapReadItems.length > 0) {
+          // Idle-injected bootstrap from agent/created or compaction/end lands on this turn.
+          this.recordTurnReads(
+            st.sessionId,
+            this.activeTurnNumber(st),
+            st.pendingBootstrapReadItems,
+          );
+          st.pendingBootstrapReadItems = null;
+        }
+
+        // 5b. Derive already_surfaced LIVE from active messages (resets automatically after compaction!)
+        const activeMessages = [
+          ...st.session.deriveMessages(),
+          ...decision.messages,
+          ...extraMessages,
+        ];
+        const surfacedSet = new Set<string>(extractAlreadySurfacedIds(activeMessages));
+
+        // 5c. Layer 2: New human user message -> fast /v1/recall
+        const humanPrompt = extractHumanPromptText(decision.messages);
+        if (humanPrompt.length > 0) {
+          for (const msg of decision.messages) {
+            if (isHumanUserMessage(msg)) {
+              this.countUserMessageOnce(st, msg);
+            }
+          }
+          try {
+            const recallRes = await this.client.recall(
+              {
+                query: humanPrompt,
+                scope: st.scope,
+                exclude_ids: [...surfacedSet],
+                limit: this.config.recallLimit,
+              },
+              payload.signal,
+            );
+            const freshRecallHits = recallRes.results.filter((r) => !surfacedSet.has(r.memory.id));
+            const freshMemories = freshRecallHits.map((r) => r.memory);
+            const nowMs = this.config.now();
+            const rendered = renderRecallBlock(freshMemories, "recall", nowMs);
+            if (rendered && !payload.signal.aborted) {
+              extraMessages.push(
+                createAdapterUserMessage(rendered, "recall", { stage: "recall" }),
+              );
+              for (const m of freshMemories) surfacedSet.add(m.id);
+              this.recordTurnReads(
+                st.sessionId,
+                this.activeTurnNumber(st),
+                freshRecallHits.map((r) => ({
+                  source: "recall" as const,
+                  id: r.memory.id,
+                  kind: r.memory.kind,
+                  scope: r.memory.scope,
+                  title: r.memory.title,
+                  ...(r.memory.applies_when.trim().length > 0
+                    ? { appliesWhen: r.memory.applies_when }
+                    : {}),
+                  content: r.memory.content,
+                  score: r.score,
+                  query: humanPrompt,
+                  timestamp: nowMs,
+                })),
+              );
+            }
+          } catch (err) {
+            this.log(
+              `recall failed (non-blocking): ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+
+        // 5d. Layer 3: Consume Fork Read Watcher result ONLY if turnEpoch matches exactly!
+        if (st.pendingWatcherInjection !== null) {
+          const candidate = st.pendingWatcherInjection;
+          st.pendingWatcherInjection = null;
+          if (candidate.turnEpoch === st.turnEpoch) {
+            const freshWatcherMemories = candidate.memories.filter(
+              (m) => !surfacedSet.has(m.id),
+            );
+            const nowMs = this.config.now();
+            const rendered = renderRecallBlock(
+              freshWatcherMemories,
+              "fork-watcher",
+              nowMs,
+            );
+            if (rendered && !payload.signal.aborted) {
+              extraMessages.push(
+                createAdapterUserMessage(rendered, "recall", {
+                  stage: "fork-watcher",
+                  turnEpoch: candidate.turnEpoch,
+                }),
+              );
+              for (const m of freshWatcherMemories) surfacedSet.add(m.id);
+              this.recordTurnReads(
+                st.sessionId,
+                this.activeTurnNumber(st),
+                freshWatcherMemories.map((m) => ({
+                  source: "fork-watcher" as const,
+                  id: m.id,
+                  kind: m.kind,
+                  scope: m.scope,
+                  title: m.title,
+                  ...(m.applies_when.trim().length > 0 ? { appliesWhen: m.applies_when } : {}),
+                  content: m.content,
+                  timestamp: nowMs,
+                })),
+              );
+            }
+          } else {
+            this.log(
+              `discarded stale fork-watcher result (resultEpoch=${candidate.turnEpoch}, currentEpoch=${st.turnEpoch})`,
+            );
+          }
+        }
+
+        if (extraMessages.length === 0) return decision;
+        return {
+          ...decision,
+          messages: [...decision.messages, ...extraMessages],
+        };
+      },
+      { prepend: true },
+    );
+    if (typeof offPreStep === "function") this.disposers.push(offPreStep);
+
+    // 6. Durable Session events (`turn/start`, `turn/end`, `tool/call`, `tool/result`, `compaction/*`, `user/message`)
+    const offSessionEvent = this.ctx.on(
+      "session/event",
+      (session: DshSessionLike, event: DshSessionEvent) => {
+        if (this.shouldSkipSession(session) || !event?.type) return;
+        const st = this.ensureSessionState(session);
+        this.handleSessionEvent(st, event);
+      },
+    );
+    if (typeof offSessionEvent === "function") this.disposers.push(offSessionEvent);
+
+    // 7. Session flush (`session/flush`)
+    // Guard against re-entrancy (`dsh-session-checkpoint-policy` calls `sessions.flush()`
+    // inside `llm/stream`, `tools/execute`, and `agent/pre-step`). Never self-deadlock
+    // inside a Fork LLM call and never block mid-turn main-loop checkpoints.
+    // In one-shot `dsh-headless` (`headlessStartup` service present), the final idle
+    // `sessions.flush()` runs right before `io.exit()` tears down plugins under a 5s cap,
+    // so drain SessionEnd extraction there while `llm` is still live.
+    const offFlush = this.ctx.on("session/flush", async (session: DshSessionLike) => {
+      if (isInsideForkLlmCall()) return;
+      const st = this.sessions.get(session?.id);
+      if (!st || st.disposed) return;
+      if (st.agent && st.agent.status !== "idle") return;
+      if (this.ctx.get?.("headlessStartup") !== undefined) {
+        await this.endSession(st.sessionId);
+        return;
+      }
+      await Promise.all([
+        ...(st.readOnly ? [] : [st.writeExtractor.flush()]),
+        Promise.all([...st.inFlightWatchers]),
+      ]);
+    });
+    if (typeof offFlush === "function") this.disposers.push(offFlush);
+
+    // 8. SessionEnd (`agent/disposed`) -> abort watchers + bypass-throttle Write Extractor flush
+    const offDisposed = this.ctx.on(
+      "agent/disposed",
+      (payload: { agent: DshAgentLike }) => {
+        const sid = payload?.agent?.session?.id;
+        if (!sid) return;
+        void this.endSession(sid);
+      },
+    );
+    if (typeof offDisposed === "function") this.disposers.push(offDisposed);
+
+    // 9. Optional read-only Host HTTP route for DSH Web UI turn-tail memory activity
+    this.registerHostActivityRoute();
+
+    // Cordis teardown effect
+    this.ctx.effect?.(() => () => this.dispose(), "litememMemory.dispose()");
+
+    return () => this.dispose();
+  }
+
+  /** Wait for all background watchers & write extractors in a session to finish. */
+  async flushSession(sessionId: string): Promise<void> {
+    const st = this.sessions.get(sessionId);
+    if (!st) return;
+    await Promise.all([
+      ...(st.readOnly ? [] : [st.writeExtractor.flush()]),
+      Promise.all([...st.inFlightWatchers]),
+    ]);
+  }
+
+  /** Trigger SessionEnd lifecycle explicitly (used by `agent/disposed` and plugin unload). */
+  async endSession(sessionId: string): Promise<WriteExtractionSummary | null> {
+    const st = this.sessions.get(sessionId);
+    if (!st || st.disposed) return null;
+    st.disposed = true;
+    this.abortTurnWatchers(st, "Session ended");
+    let summary: WriteExtractionSummary;
+    if (st.readOnly) {
+      st.writeExtractor.cancelIdleTimer();
+      summary = {
+        status: "skipped",
+        reason: "session_end",
+        createdIds: [],
+        updatedIds: [],
+        supersededIds: [],
+        deletedIds: [],
+        toolCallsExecuted: 0,
+        cursorAdvancedTo: 0,
+        summary: "Skipped session_end extraction for read-only temporary session.",
+      };
+    } else {
+      summary = await st.writeExtractor.onSessionEnd(this.activeTurnNumber(st));
+    }
+    await Promise.all([...st.inFlightWatchers]);
+    this.sessions.delete(sessionId);
+    return summary;
+  }
+
+  /** Cleanly shut down the adapter and release all timers, controllers, and tool registrations. */
+  async dispose(): Promise<void> {
+    if (!this.mounted) return;
+    this.mounted = false;
+
+    const sessionIds = [...this.sessions.keys()];
+    await Promise.all(sessionIds.map((sid) => this.endSession(sid).catch(() => null)));
+
+    while (this.disposers.length > 0) {
+      const fn = this.disposers.pop();
+      try {
+        fn?.();
+      } catch {
+        // Ignore cleanup errors during teardown.
+      }
+    }
+  }
+
+  private ensureSessionState(
+    session: DshSessionLike,
+    agent?: DshAgentLike,
+  ): SessionRuntimeState {
+    const existing = this.sessions.get(session.id);
+    if (existing) {
+      existing.session = session;
+      if (agent) existing.agent = agent;
+      return existing;
+    }
+
+    const readOnly = this.isReadOnlySession(session);
+    const scope = resolveRepoScope(session.header?.cwd, {
+      readOnlyDirectories: this.config.readOnlyDirectories,
+    });
+    const state: SessionRuntimeState = {
+      sessionId: session.id,
+      agent,
+      session,
+      scope,
+      readOnly,
+      turnEpoch: 0,
+      lastSeenTurnNumber: null,
+      turnAbortController: new AbortController(),
+      activeWatcherAbortController: null,
+      stepsSinceLastWatch: 0,
+      recentSuccessfulTools: new Set<string>(),
+      callIdToToolName: new Map<string, string>(),
+      pendingToolBatchCallIds: new Set<string>(),
+      deferredWatcherTrigger: null,
+      countedUserMessageIds: new Set<string>(),
+      pendingBootstrapText: null,
+      pendingBootstrapReadItems: null,
+      pendingWatcherInjection: null,
+      lastMainRequestSnapshot: null,
+      inFlightWatchers: new Set<Promise<void>>(),
+      shadowSession: new ParallelShadowSession(session.id, {
+        ...(this.config.shadowMaxContextTokens !== undefined
+          ? { maxContextTokens: this.config.shadowMaxContextTokens }
+          : {}),
+        compactionTriggerRatio: this.config.shadowCompactionTriggerRatio,
+        compactionTargetRatio: this.config.shadowCompactionTargetRatio,
+        log: (msg) => this.log(msg),
+      }),
+      disposed: false,
+      writeExtractor: null as unknown as SessionWriteExtractor,
+    };
+
+    state.writeExtractor = new SessionWriteExtractor({
+      sessionId: session.id,
+      client: this.client,
+      provider: {
+        getLlm: () => this.resolveLlm(state),
+        getSnapshot: () => this.resolveForkSnapshot(state),
+        getPrefixMessages: () => state.session.deriveMessages(),
+        getCurrentSeq: () => state.session.seq ?? state.session.deriveMessages().length,
+        getScope: () => state.scope,
+        resolveSidecarRoute: (snap) => resolveSidecarRoute(this.config, snap),
+        getShadowSession: () => state.shadowSession,
+      },
+      maxRounds: this.config.writeExtractorMaxRounds,
+      timeoutMs: this.config.writeExtractorTimeoutMs,
+      writerLeaseTtlMs: this.config.writerLeaseTtlMs,
+      writerLeaseWaitMs: this.config.writerLeaseWaitMs,
+      throttleUserTurns: this.config.writeThrottleUserTurns,
+      idleFlushMs: readOnly ? 0 : this.config.idleFlushMs,
+      now: this.config.now,
+      onExtractionSettled: (summary, meta) => {
+        const mutations = meta.mutations;
+        if (mutations.length === 0) return;
+        const targetTurn =
+          meta.triggerTurn !== null && meta.triggerTurn > 0
+            ? meta.triggerTurn
+            : this.activeTurnNumber(state);
+        this.recordTurnWrites(
+          state.sessionId,
+          targetTurn,
+          mutations.map((m) => ({
+            triggerReason: summary.reason,
+            action: m.action,
+            id: m.id,
+            ...(typeof m.revisionId === "number" ? { revisionId: m.revisionId } : {}),
+            ...(m.kind !== undefined ? { kind: m.kind } : {}),
+            ...(m.scope !== undefined ? { scope: m.scope } : {}),
+            ...(m.title !== undefined ? { title: m.title } : {}),
+            ...(m.content !== undefined ? { content: m.content } : {}),
+            ...(m.reason !== undefined ? { reason: m.reason } : {}),
+            timestamp: meta.completedAt,
+          })),
+        );
+      },
+      log: (msg) => this.log(msg),
+    });
+
+    this.sessions.set(session.id, state);
+    return state;
+  }
+
+  /**
+   * Positive predicate identifying genuine Main AgentLoop requests (audit D2).
+   * Prevents auxiliary same-session requests (compaction summarizers, title generators,
+   * recall compressors, or our own forks) from overwriting the Main snapshot.
+   */
+  private isPositiveMainLoopRequest(
+    options: DshGenerateOptions,
+    st: SessionRuntimeState,
+  ): boolean {
+    if (options.sessionId !== st.sessionId) return false;
+    if (options.purpose !== undefined) return false;
+
+    // 1. Explicit predicate injected via config (highest priority, testable)
+    if (this.config.isAgentLoopRequest) {
+      return this.config.isAgentLoopRequest(options) === true;
+    }
+
+    // 2. Real DSH host runtime: authoritative WeakSet marker from @deepseek-ai/dsh-llm
+    if (dshNativeIsAgentLoopRequest !== null) {
+      return dshNativeIsAgentLoopRequest(options) === true;
+    }
+
+    // 3. Standalone fallback: strict positive structural invariants of a loop-built request
+    if (options.system !== undefined) return false;
+    if (!hasAllUnifiedLiteMemTools(options.tools)) return false;
+
+    const header = st.session.requestHeader?.();
+    if (header?.config?.provider && header?.config?.model) {
+      if (options.provider !== header.config.provider || options.model !== header.config.model) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private resolveLlm(st: SessionRuntimeState): DshLlmLike | undefined {
+    return st.agent?.ctx?.llm ?? this.ctx.llm;
+  }
+
+  /**
+   * Build the ForkRequestSnapshot for KV-cache sharing.
+   * Priority:
+   *   1) Exact latest `llm/stream` main request snapshot (100% byte-identical!)
+   *   2) `session.requestHeader()` + `session.toolHistory()`
+   *   3) `agent.model.current()` / `agent.options` + registered `ctx.tools.getAll()`
+   */
+  private resolveForkSnapshot(st: SessionRuntimeState): ForkRequestSnapshot | undefined {
+    if (st.lastMainRequestSnapshot) {
+      return st.lastMainRequestSnapshot;
+    }
+
+    const header = st.session.requestHeader?.();
+    if (header?.config?.provider && header?.config?.model) {
+      return {
+        provider: header.config.provider,
+        model: header.config.model,
+        ...(header.config.reasoningEffort !== undefined
+          ? { reasoningEffort: header.config.reasoningEffort }
+          : {}),
+        tools: header.tools ? [...header.tools] : projectToolSchemas(this.ctx),
+        ...(st.session.toolHistory ? { toolHistory: st.session.toolHistory() } : {}),
+        ...(header.config.temperature !== undefined ? { temperature: header.config.temperature } : {}),
+        ...(header.config.maxTokens !== undefined ? { maxTokens: header.config.maxTokens } : {}),
+        sessionId: st.sessionId,
+      };
+    }
+
+    const current = st.agent?.model?.current?.();
+    const provider = current?.provider ?? st.agent?.options?.provider;
+    const model = current?.model ?? st.agent?.options?.model;
+    if (!provider || !model) return undefined;
+
+    const reasoningEffort = current?.reasoningEffort ?? st.agent?.options?.reasoningEffort;
+    return {
+      provider,
+      model,
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+      tools: projectToolSchemas(this.ctx),
+      ...(st.agent?.options?.maxTokens !== undefined
+        ? { maxTokens: st.agent.options.maxTokens }
+        : {}),
+      sessionId: st.sessionId,
+    };
+  }
+
+  private countUserMessageOnce(st: SessionRuntimeState, msg: DshMessage): void {
+    if (st.readOnly) return;
+    const key = msg.id ?? `anon:${st.session.seq ?? 0}:${messageText(msg).slice(0, 64)}`;
+    if (st.countedUserMessageIds.has(key)) return;
+    st.countedUserMessageIds.add(key);
+    st.writeExtractor.noteUserTurn();
+  }
+
+  private beginNewTurn(st: SessionRuntimeState, turnNumber: number | null): void {
+    this.abortTurnWatchers(st, "New turn started");
+    st.turnAbortController = new AbortController();
+    st.turnEpoch++;
+    st.lastSeenTurnNumber = turnNumber;
+    st.stepsSinceLastWatch = 0;
+    st.recentSuccessfulTools.clear();
+    st.pendingToolBatchCallIds.clear();
+    st.deferredWatcherTrigger = null;
+    st.pendingWatcherInjection = null;
+    if (
+      st.pendingBootstrapText === null &&
+      st.pendingBootstrapReadItems &&
+      st.pendingBootstrapReadItems.length > 0
+    ) {
+      this.recordTurnReads(
+        st.sessionId,
+        this.activeTurnNumber(st),
+        st.pendingBootstrapReadItems,
+      );
+      st.pendingBootstrapReadItems = null;
+    }
+    if (!st.readOnly) {
+      st.writeExtractor.cancelIdleTimer();
+    }
+  }
+
+  private abortTurnWatchers(st: SessionRuntimeState, reason: string): void {
+    const err = new Error(reason);
+    if (!st.turnAbortController.signal.aborted) {
+      st.turnAbortController.abort(err);
+    }
+    if (st.activeWatcherAbortController && !st.activeWatcherAbortController.signal.aborted) {
+      st.activeWatcherAbortController.abort(err);
+    }
+    st.activeWatcherAbortController = null;
+    st.pendingWatcherInjection = null;
+  }
+
+  private async loadBootstrap(
+    st: SessionRuntimeState,
+    signal?: AbortSignal,
+    injectImmediatelyIfIdle: boolean = false,
+  ): Promise<void> {
+    try {
+      const resp = await this.client.bootstrap(
+        {
+          scope: st.scope,
+          max_tokens: this.config.bootstrapMaxTokens,
+          title_map_limit: this.config.bootstrapTitleMapLimit,
+        },
+        signal,
+      );
+      const nowMs = this.config.now();
+      const rendered = renderBootstrapBlock(resp, nowMs);
+      if (!rendered || signal?.aborted) return;
+
+      const readItems = bootstrapToReadItems(resp, nowMs);
+      if (injectImmediatelyIfIdle && st.agent && st.agent.status === "idle") {
+        st.agent.inject(
+          createAdapterUserMessage(rendered, "instructions", { stage: "bootstrap" }),
+        );
+        st.pendingBootstrapText = null;
+        st.pendingBootstrapReadItems = readItems.length > 0 ? readItems : null;
+      } else {
+        st.pendingBootstrapText = rendered;
+        st.pendingBootstrapReadItems = readItems.length > 0 ? readItems : null;
+      }
+    } catch (err) {
+      this.log(
+        `bootstrap failed (non-blocking): ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  private handleSessionEvent(st: SessionRuntimeState, event: DshSessionEvent): void {
+    const data = event.data;
+
+    switch (event.type) {
+      case "turn/start": {
+        const turnNum = typeof data?.["turn"] === "number" ? data["turn"] : null;
+        if (turnNum === null || st.lastSeenTurnNumber !== turnNum) {
+          this.beginNewTurn(st, turnNum);
+        }
+        break;
+      }
+
+      case "user/message": {
+        const msg = data as unknown as DshMessage | undefined;
+        if (msg && msg.role === "user" && isHumanUserMessage(msg)) {
+          this.countUserMessageOnce(st, msg);
+        }
+        break;
+      }
+
+      case "assistant/message": {
+        const msg = data?.["message"] as DshMessage | undefined;
+        st.pendingToolBatchCallIds.clear();
+        st.deferredWatcherTrigger = null;
+        if (msg) {
+          const callIds = extractAssistantToolCallIds(msg);
+          for (const cid of callIds) {
+            st.pendingToolBatchCallIds.add(cid);
+          }
+        }
+        break;
+      }
+
+      case "tool/call": {
+        const callId = typeof data?.["callId"] === "string" ? data["callId"] : "";
+        const name = typeof data?.["name"] === "string" ? data["name"] : "";
+        if (callId && name) {
+          st.callIdToToolName.set(callId, name);
+        }
+        if (callId) {
+          st.pendingToolBatchCallIds.add(callId);
+        }
+        break;
+      }
+
+      case "tool/result": {
+        const msg = data?.["message"] as DshMessage | undefined;
+        const callId =
+          (typeof msg?.toolCallId === "string" && msg.toolCallId.length > 0
+            ? msg.toolCallId
+            : undefined) ??
+          (typeof msg?.callId === "string" && msg.callId.length > 0 ? msg.callId : undefined) ??
+          (typeof msg?.source?.["callId"] === "string"
+            ? (msg.source["callId"] as string)
+            : "");
+        if (callId) {
+          st.pendingToolBatchCallIds.delete(callId);
+        }
+        const toolName =
+          (callId ? st.callIdToToolName.get(callId) : undefined) ??
+          (typeof data?.["name"] === "string" ? data["name"] : "unknown_tool");
+        const isError = Boolean(msg?.isError || data?.["error"]);
+
+        let wantsWatch = false;
+        let failedTool: { name: string; errorSummary: string } | undefined;
+
+        if (isError) {
+          st.stepsSinceLastWatch = 0;
+          wantsWatch = true;
+          failedTool = {
+            name: toolName,
+            errorSummary: extractToolErrorSummary(data),
+          };
+        } else {
+          if (toolName !== "memory_search" && toolName !== "trigger_memory_update") {
+            st.recentSuccessfulTools.add(toolName);
+          }
+          st.stepsSinceLastWatch++;
+          if (st.stepsSinceLastWatch >= this.config.readWatcherStepInterval) {
+            st.stepsSinceLastWatch = 0;
+            wantsWatch = true;
+          }
+        }
+
+        // D1: Wait until the full parallel tool batch completes before launching Read Watcher
+        // so the Fork snapshot includes ALL paired tool_results (never half a parallel batch!).
+        if (st.pendingToolBatchCallIds.size > 0) {
+          if (wantsWatch) {
+            if (failedTool) {
+              st.deferredWatcherTrigger = { failedTool };
+            } else if (!st.deferredWatcherTrigger) {
+              st.deferredWatcherTrigger = {};
+            }
+          }
+        } else if (wantsWatch || st.deferredWatcherTrigger !== null) {
+          const triggerFailedTool = failedTool ?? st.deferredWatcherTrigger?.failedTool;
+          st.deferredWatcherTrigger = null;
+          this.launchReadWatcherAsync(st, triggerFailedTool);
+        }
+        break;
+      }
+
+      case "turn/end": {
+        st.pendingToolBatchCallIds.clear();
+        st.deferredWatcherTrigger = null;
+        this.abortTurnWatchers(st, "Turn ended");
+        const endedTurn =
+          typeof data?.["turn"] === "number" && data["turn"] > 0
+            ? data["turn"]
+            : this.activeTurnNumber(st);
+        if (!st.readOnly) {
+          const p = st.writeExtractor.onTurnEnd(endedTurn);
+          if (p) {
+            void p.catch((err) => {
+              this.log(
+                `turn/end write extractor error: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
+          }
+        }
+        break;
+      }
+
+      case "compaction/start": {
+        // Abort any active turn watcher before pre-compaction extraction runs.
+        this.abortTurnWatchers(st, "Compaction started");
+        if (!st.readOnly) {
+          // D4: Synchronously freeze pre-compaction snapshot & enqueue before history rewrites.
+          void st.writeExtractor.onPreCompact(this.activeTurnNumber(st)).catch((err) => {
+            this.log(
+              `pre-compact write extractor error: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+        }
+        break;
+      }
+
+      case "compaction/end": {
+        // D4: If compaction failed (`data.error` present), preserve cursor/dirty/shadow and do NOT re-bootstrap!
+        const compactionError = data?.["error"];
+        const hasError =
+          (typeof compactionError === "string" && compactionError.trim().length > 0) ||
+          (compactionError !== undefined &&
+            compactionError !== null &&
+            compactionError !== false &&
+            typeof compactionError !== "string");
+        const postMessages = st.session.deriveMessages();
+        if (!st.readOnly) {
+          st.writeExtractor.onCompactionEnd(
+            postMessages.length,
+            st.session.seq ?? postMessages.length,
+            compactionError,
+          );
+        }
+        st.shadowSession.onCompactionEnd(compactionError);
+        if (!hasError) {
+          void this.loadBootstrap(st, undefined, st.agent?.status === "idle");
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  /**
+   * Launch an asynchronous, non-blocking Fork Read Watcher bound to the current
+   * Turn's AbortController and turnEpoch.
+   */
+  private launchReadWatcherAsync(
+    st: SessionRuntimeState,
+    failedTool?: { name: string; errorSummary: string },
+  ): void {
+    if (st.disposed || st.turnAbortController.signal.aborted) return;
+
+    const llm = this.resolveLlm(st);
+    const snapshot = this.resolveForkSnapshot(st);
+    if (!llm || !snapshot) return;
+
+    // Supersede any older watcher still running inside the same turn.
+    if (st.activeWatcherAbortController && !st.activeWatcherAbortController.signal.aborted) {
+      st.activeWatcherAbortController.abort(new Error("Superseded by newer Fork Read Watcher"));
+    }
+
+    const launchEpoch = st.turnEpoch;
+    const turnSignal = st.turnAbortController.signal;
+    const watcherController = new AbortController();
+    st.activeWatcherAbortController = watcherController;
+
+    const onTurnAbort = (): void => {
+      watcherController.abort(turnSignal.reason);
+    };
+    if (turnSignal.aborted) {
+      onTurnAbort();
+      return;
+    }
+    turnSignal.addEventListener("abort", onTurnAbort, { once: true });
+
+    // D1 defense-in-depth: guarantee Fork Read Watcher prefix has zero unpaired tool calls.
+    // For Parallel Shadow mode (plain-text transcript delta), pass monotonic rawMessages so
+    // Shadow's ingestedMessageIndex stays aligned with Write Extractor without duplicate/shrunk slices.
+    const rawMessages = st.session.deriveMessages();
+    const { prefix: prefixMessages } = extractCompletePairedPrefix(rawMessages);
+    const sidecarRoute = resolveSidecarRoute(this.config, snapshot);
+    const watcherMessages =
+      sidecarRoute.mode === "parallel_shadow" ? rawMessages : prefixMessages;
+    const alreadySurfacedIds = extractAlreadySurfacedIds(watcherMessages);
+    const recentSuccessfulTools = [...st.recentSuccessfulTools];
+    const launchGeneration = st.shadowSession.getGeneration();
+    const unextractedCursorIndex = st.readOnly
+      ? undefined
+      : st.writeExtractor.getState().cursorMessageIndex;
+
+    const task = (async () => {
+      try {
+        // Zero-LLM pre-check (<1ms SQLite count): skip launching Read Watcher when
+        // DB is empty or every reachable active memory is already in already_surfaced.
+        try {
+          const preCheck = await this.client.countUnsurfacedCandidates(
+            {
+              scope: st.scope,
+              ...(alreadySurfacedIds.length > 0 ? { exclude_ids: alreadySurfacedIds } : {}),
+            },
+            watcherController.signal,
+          );
+          if (
+            st.disposed ||
+            watcherController.signal.aborted ||
+            turnSignal.aborted ||
+            st.turnEpoch !== launchEpoch
+          ) {
+            return;
+          }
+          if (preCheck.unsurfaced_count === 0) {
+            this.log(
+              `skipped read watcher (unsurfaced_count=0, total_active=${preCheck.total_active}, surfaced=${alreadySurfacedIds.length})`,
+            );
+            return;
+          }
+        } catch (err) {
+          if (
+            st.disposed ||
+            watcherController.signal.aborted ||
+            turnSignal.aborted ||
+            st.turnEpoch !== launchEpoch
+          ) {
+            return;
+          }
+          // Fall back gracefully on transient HTTP/network errors or legacy servers without /v1/watch-candidates.
+          this.log(
+            `watch-candidates pre-check failed (falling back to watcher): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+
+        const result = await runForkReadWatcher({
+          llm,
+          client: this.client,
+          snapshot,
+          prefixMessages: watcherMessages,
+          scope: st.scope,
+          sessionId: st.sessionId,
+          turnEpoch: launchEpoch,
+          alreadySurfacedIds,
+          recentSuccessfulTools,
+          failedTool,
+          maxRounds: this.config.readWatcherMaxRounds,
+          maxSelected: this.config.readWatcherMaxSelected,
+          timeoutMs: this.config.readWatcherTimeoutMs,
+          signal: watcherController.signal,
+          sidecarRoute,
+          shadowSession: st.shadowSession,
+          expectedGeneration: launchGeneration,
+          unextractedCursorIndex,
+        });
+
+        // Strict turnEpoch + AbortSignal guard: discard stale/aborted outputs silently!
+        if (
+          !result ||
+          st.disposed ||
+          watcherController.signal.aborted ||
+          turnSignal.aborted ||
+          st.turnEpoch !== launchEpoch
+        ) {
+          return;
+        }
+        if (result.memories.length > 0) {
+          st.pendingWatcherInjection = result;
+        }
+      } catch (err) {
+        this.log(
+          `fork read watcher error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        turnSignal.removeEventListener("abort", onTurnAbort);
+        if (st.activeWatcherAbortController === watcherController) {
+          st.activeWatcherAbortController = null;
+        }
+      }
+    })();
+
+    st.inFlightWatchers.add(task);
+    void task.finally(() => {
+      st.inFlightWatchers.delete(task);
+    });
+  }
+}

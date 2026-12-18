@@ -1,0 +1,24 @@
+{
+  "name": "litemem",
+  "version": "0.1.0",
+  "description": "Minimal local-first personal memory service (Node 26 native TypeScript + SQLite FTS5 + Float32Array RRF + Streamable HTTP MCP)",
+  "type": "module",
+  "bin": {
+    "litemem": "./src/cli.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "scripts": {
+    "start": "node src/cli.ts serve",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^25.0.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,119 @@
+import { LiteMemDshAdapter, resolveAdapterConfig } from "./runtime.ts";
+import type { DshContextLike, PartialLiteMemDshConfig } from "./types.ts";
+
+export const name = "litemem-memory";
+export const inject = ["agents", "sessions", "tools", "llm"] as const;
+
+/**
+ * Cordis plugin entrypoint for DeepSeek Harness (DSH).
+ * Registers the unified 5 LiteMem tools, enforces strict Single-Writer interception,
+ * and wires the 3-layer Read Path (Bootstrap, Recall, Fork Read Watcher) plus
+ * Single-Writer Fork Write Extractor.
+ */
+export function apply(ctx: DshContextLike, input: PartialLiteMemDshConfig = {}): LiteMemDshAdapter {
+  const adapter = new LiteMemDshAdapter(ctx, resolveAdapterConfig(input));
+  adapter.mount();
+  return adapter;
+}
+
+export {
+  LiteMemClient,
+  LiteMemClientError,
+  type LiteMemClientOptions,
+  type LiteMemRequestOptions,
+} from "./client.ts";
+export {
+  consumeStreamTurn,
+  extractAssistantToolCallIds,
+  extractCompletePairedPrefix,
+  extractToolResultCallId,
+  formatForkRoundBudgetNotice,
+  isInsideForkLlmCall,
+  runForkLlmLoop,
+  runInsideForkLlmContext,
+  runSidecarLlmLoop,
+  summarizeTruncatedTail,
+  type AssembledTurn,
+  type ForkLoopParams,
+  type ForkLoopResult,
+  type ForkToolOutcome,
+  type SidecarLoopParams,
+  type SidecarLoopResult,
+} from "./fork-runner.ts";
+export {
+  buildReadWatcherPrompt,
+  buildShadowWatchInstruction,
+  parseSelectedIdsJson,
+  runForkReadWatcher,
+} from "./read-watcher.ts";
+export {
+  createAdapterAssistantMessage,
+  createAdapterToolResultMessage,
+  createAdapterUserMessage,
+  extractAlreadySurfacedIds,
+  extractHumanPromptText,
+  formatRelativeAge,
+  isHumanUserMessage,
+  messageText,
+  MS_PER_DAY,
+  renderBootstrapBlock,
+  renderMemoryVerbatim,
+  renderRecallBlock,
+} from "./render.ts";
+export {
+  DEFAULT_LITEMEM_DSH_CONFIG,
+  LiteMemDshAdapter,
+  resolveAdapterConfig,
+  resolveSidecarRoute,
+} from "./runtime.ts";
+export {
+  canonicalizeGitRemoteUrl,
+  getDefaultReadOnlyDirectories,
+  isReadOnlyDirectory,
+  resolveRepoScope,
+  type ResolveRepoScopeOptions,
+} from "./scope.ts";
+export {
+  clampCompactionRatios,
+  DEFAULT_COPILOT_SHADOW_MODEL,
+  DEFAULT_COPILOT_SHADOW_REASONING_EFFORT,
+  DEFAULT_SHADOW_COMPACTION_TARGET_RATIO,
+  DEFAULT_SHADOW_COMPACTION_TRIGGER_RATIO,
+  DEFAULT_SHADOW_MAX_TOOL_RESULT_CHARS,
+  deriveEffectiveInputBudget,
+  estimateShadowMessagesTokens,
+  estimateShadowMessageTokens,
+  estimateShadowTextTokens,
+  formatMainDeltaForShadow,
+  isContextOverflowError,
+  isUnsupportedReasoningEffortError,
+  ParallelShadowSession,
+  resolveSupportedReasoningEffort,
+  SHADOW_COMPACTION_PURPOSE,
+  SHADOW_COMPACTION_SYSTEM_PROMPT,
+  SHADOW_FOUR_TOOL_SCHEMAS,
+  SHADOW_SYSTEM_PROMPT,
+  type FormatMainDeltaOptions,
+  type ShadowModelLimitsResolver,
+  type ShadowRouteConfig,
+  type ShadowSessionOptions,
+  type ShadowTurnParams,
+  type ShadowTurnResult,
+} from "./shadow-session.ts";
+export {
+  buildUnifiedDshTools,
+  evaluateToolAccess,
+  executeLiteMemForkTool,
+  isLiteMemToolName,
+  UNIFIED_FIVE_TOOL_SCHEMAS,
+} from "./tools.ts";
+export {
+  buildShadowExtractInstruction,
+  buildWriteExtractorPrompt,
+  SessionWriteExtractor,
+} from "./write-extractor.ts";
+export {
+  LITEMEM_SESSION_ACTIVITY_PATH,
+  LITEMEM_SESSION_ACTIVITY_STREAM_PATH,
+} from "./types.ts";
+export type * from "./types.ts";

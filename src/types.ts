@@ -1,0 +1,343 @@
+export type MemoryKind = "preference" | "experience" | "fact";
+export type MemoryOrigin = "user" | "agent";
+export type MemoryStatus = "active" | "superseded" | "deleted";
+export type RevisionAction = "create" | "update" | "supersede" | "delete";
+export type RetrievalMode = "hybrid" | "bm25_only";
+
+export const MEMORY_KINDS: readonly MemoryKind[] = ["preference", "experience", "fact"] as const;
+export const MEMORY_ORIGINS: readonly MemoryOrigin[] = ["user", "agent"] as const;
+export const MEMORY_STATUSES: readonly MemoryStatus[] = ["active", "superseded", "deleted"] as const;
+
+export interface MemoryRecord {
+  id: string;
+  kind: MemoryKind;
+  scope: string;
+  title: string;
+  applies_when: string;
+  content: string;
+  keywords: string;
+  origin: MemoryOrigin;
+  pinned: boolean;
+  status: MemoryStatus;
+  superseded_by: string | null;
+  content_hash: string;
+  source_session: string;
+  created_at: number;
+  updated_at: number;
+  last_confirmed_at: number;
+}
+
+export interface RevisionRecord {
+  rev_id: number;
+  memory_id: string;
+  action: RevisionAction;
+  prev_snapshot: string | null;
+  reason: string | null;
+  source_session: string | null;
+  created_at: number;
+}
+
+export interface SessionRevisionItem {
+  revision_id: number;
+  memory_id: string;
+  action: RevisionAction;
+  reason: string | null;
+  created_at: number;
+  kind: MemoryKind | null;
+  scope: string | null;
+  title: string | null;
+  content: string | null;
+  status: MemoryStatus | null;
+  source_session: string;
+}
+
+export interface ListSessionRevisionsResponse {
+  source_session: string;
+  items: SessionRevisionItem[];
+}
+
+export interface SearchParams {
+  query?: string;
+  queries?: string[];
+  scope?: string;
+  kinds?: MemoryKind[];
+  exclude_ids?: string[];
+  limit?: number;
+  include_other_scopes?: boolean;
+}
+
+export interface SearchResultItem {
+  memory: MemoryRecord;
+  score: number;
+  bm25_score: number | null;
+  vector_score: number | null;
+  channels: Array<"bm25" | "vector">;
+}
+
+export interface SearchResponse {
+  mode: RetrievalMode;
+  results: SearchResultItem[];
+}
+
+export interface CreateParams {
+  kind: MemoryKind;
+  scope?: string;
+  title: string;
+  applies_when?: string;
+  content: string;
+  keywords?: string;
+  origin?: MemoryOrigin;
+  pinned?: boolean;
+  source_session?: string;
+  reason?: string;
+  force?: boolean;
+}
+
+export interface SimilarCandidate {
+  memory: MemoryRecord;
+  similarity: number;
+  match_type: "vector" | "lexical";
+}
+
+export interface CreateResponse {
+  status: "created" | "duplicate" | "similar_exists";
+  memory?: MemoryRecord;
+  revision_id?: number;
+  similar?: SimilarCandidate[];
+  guidance?: string;
+}
+
+export interface UpdateParams {
+  id: string;
+  kind?: MemoryKind;
+  scope?: string;
+  title?: string;
+  applies_when?: string;
+  content?: string;
+  keywords?: string;
+  origin?: MemoryOrigin;
+  pinned?: boolean;
+  source_session?: string;
+  reason?: string;
+  replaces?: string[];
+  expected_updated_at?: number;
+}
+
+export interface UpdateResponse {
+  status: "updated";
+  memory: MemoryRecord;
+  revision_id?: number;
+  superseded_ids: string[];
+  superseded_revision_ids?: Record<string, number>;
+}
+
+export interface DeleteParams {
+  id: string;
+  reason?: string;
+  source_session?: string;
+  expected_updated_at?: number;
+}
+
+export interface DeleteResponse {
+  status: "deleted";
+  id: string;
+  revision_id?: number;
+}
+
+export interface WriterLeaseAcquireParams {
+  owner?: string;
+  ttl_ms?: number;
+  wait_ms?: number;
+}
+
+export interface WriterLeaseAcquireResponse {
+  acquired: true;
+  token: string;
+  owner: string;
+  expires_at: number;
+}
+
+export interface WriterLeaseRenewResponse {
+  ok: true;
+  token: string;
+  owner: string;
+  expires_at: number;
+}
+
+export interface WriterLeaseReleaseResponse {
+  released: boolean;
+}
+
+export interface BootstrapParams {
+  scope?: string;
+  max_tokens?: number;
+  title_map_limit?: number;
+}
+
+export interface TitleMapItem {
+  id: string;
+  kind: MemoryKind;
+  scope: string;
+  title: string;
+  applies_when: string;
+  source_session: string;
+  updated_at: number;
+}
+
+export interface BootstrapResponse {
+  scope: string;
+  preferences: MemoryRecord[];
+  title_map: TitleMapItem[];
+  included_ids: string[];
+  title_map_ids: string[];
+  estimated_tokens: number;
+  truncated: boolean;
+}
+
+export interface RecallParams {
+  query: string;
+  scope?: string;
+  exclude_ids?: string[];
+  limit?: number;
+}
+
+export interface RecallResponse {
+  mode: RetrievalMode;
+  results: SearchResultItem[];
+  filtered: boolean;
+  latency_ms: number;
+}
+
+export interface WatchCandidatesParams {
+  scope?: string;
+  exclude_ids?: string[];
+}
+
+export interface WatchCandidatesResponse {
+  unsurfaced_count: number;
+  total_active: number;
+}
+
+export interface HealthResponse {
+  status: "ok";
+  total_memories: number;
+  active_memories: number;
+  active_embeddings: number;
+  vector_cache_size: number;
+  embedding_model: string;
+  embedding_enabled: boolean;
+  db_path: string;
+  uptime_ms: number;
+}
+
+export interface StatsResponse {
+  db_path: string;
+  db_size_bytes: number;
+  total_memories: number;
+  by_status: Record<string, number>;
+  by_kind: Record<string, number>;
+  by_scope: Record<string, number>;
+  active_embeddings: number;
+  embedding_models: Record<string, number>;
+  revisions_count: number;
+}
+
+export interface ListParams {
+  scope?: string;
+  kind?: MemoryKind;
+  status?: MemoryStatus;
+  query?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  items: MemoryRecord[];
+}
+
+export interface ReindexParams {
+  force?: boolean;
+  fts_only?: boolean;
+}
+
+export interface ReindexResponse {
+  fts_indexed: number;
+  embeddings_updated: number;
+  embeddings_skipped: number;
+  embeddings_failed: number;
+  vector_cache_size: number;
+  mode: RetrievalMode;
+}
+
+export interface EmbeddingConfig {
+  enabled: boolean;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  timeoutMs: number;
+  batchSize: number;
+}
+
+export interface RetrievalConfig {
+  rrfK: number;
+  bm25TopK: number;
+  vecTopK: number;
+  scopeBoost: number;
+  otherRepoBoost: number;
+  bm25Weights: readonly [number, number, number, number, number, number];
+  defaultSearchLimit: number;
+  maxQueryTokens: number;
+}
+
+export interface ConflictGuardConfig {
+  cosineThreshold: number;
+  lexicalOverlapThreshold: number;
+  titleOverlapThreshold: number;
+  maxSimilar: number;
+}
+
+export interface RecallConfig {
+  defaultLimit: number;
+  consensusMinVec: number;
+  strongVecThreshold: number;
+  strongBm25Threshold: number;
+  titleKeywordMinCoverage: number;
+  crossRepoConsensusMinVec: number;
+  crossRepoStrongVecThreshold: number;
+  crossRepoStrongBm25Threshold: number;
+  crossRepoTitleKeywordMinCoverage: number;
+  embeddingTimeoutMs: number;
+}
+
+export interface BootstrapConfig {
+  defaultMaxTokens: number;
+  defaultTitleMapLimit: number;
+  titleMapReservedTokens: number;
+}
+
+export interface LiteMemConfig {
+  dbPath: string;
+  host: string;
+  port: number;
+  maxBodyBytes: number;
+  embedding: EmbeddingConfig;
+  retrieval: RetrievalConfig;
+  conflictGuard: ConflictGuardConfig;
+  recall: RecallConfig;
+  bootstrap: BootstrapConfig;
+}
+
+export interface PartialLiteMemConfig {
+  dbPath?: string;
+  host?: string;
+  port?: number;
+  maxBodyBytes?: number;
+  embedding?: Partial<EmbeddingConfig>;
+  retrieval?: Partial<RetrievalConfig>;
+  conflictGuard?: Partial<ConflictGuardConfig>;
+  recall?: Partial<RecallConfig>;
+  bootstrap?: Partial<BootstrapConfig>;
+}

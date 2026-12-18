@@ -1,0 +1,364 @@
+import type {
+  BootstrapResponse,
+  CreateParams,
+  CreateResponse,
+  DeleteParams,
+  DeleteResponse,
+  HealthResponse,
+  ListSessionRevisionsResponse,
+  RecallResponse,
+  SearchParams,
+  SearchResponse,
+  UpdateParams,
+  UpdateResponse,
+  WatchCandidatesParams,
+  WatchCandidatesResponse,
+  WriterLeaseAcquireParams,
+  WriterLeaseAcquireResponse,
+  WriterLeaseReleaseResponse,
+  WriterLeaseRenewResponse,
+} from "./types.ts";
+
+export interface LiteMemClientOptions {
+  baseUrl: string;
+  timeoutMs?: number;
+  fetchImpl?: typeof fetch;
+}
+
+export interface LiteMemRequestOptions {
+  signal?: AbortSignal;
+  leaseToken?: string;
+}
+
+function normalizeRequestOptions(
+  signalOrOptions?: AbortSignal | LiteMemRequestOptions,
+): LiteMemRequestOptions {
+  if (!signalOrOptions) return {};
+  if (typeof (signalOrOptions as AbortSignal).aborted === "boolean") {
+    return { signal: signalOrOptions as AbortSignal };
+  }
+  return signalOrOptions as LiteMemRequestOptions;
+}
+
+export class LiteMemClientError extends Error {
+  readonly code: string;
+  readonly statusCode?: number;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    message: string,
+    code: string,
+    statusCode?: number,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "LiteMemClientError";
+    this.code = code;
+    this.statusCode = statusCode;
+    this.details = details;
+  }
+}
+
+export class LiteMemClient {
+  readonly baseUrl: string;
+  private readonly timeoutMs: number;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: LiteMemClientOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/u, "");
+    this.timeoutMs = options.timeoutMs ?? 5000;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  }
+
+  private buildSignal(
+    externalSignal?: AbortSignal,
+    timeoutOverrideMs?: number,
+  ): { signal: AbortSignal; cleanup: () => void } {
+    const effectiveTimeoutMs =
+      timeoutOverrideMs !== undefined && Number.isFinite(timeoutOverrideMs) && timeoutOverrideMs > 0
+        ? timeoutOverrideMs
+        : this.timeoutMs;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`LiteMem request timed out after ${effectiveTimeoutMs}ms`));
+    }, effectiveTimeoutMs);
+    timer.unref?.();
+
+    const onExternalAbort = (): void => {
+      controller.abort(externalSignal?.reason);
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        onExternalAbort();
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+    }
+
+    return {
+      signal: controller.signal,
+      cleanup: () => {
+        clearTimeout(timer);
+        externalSignal?.removeEventListener("abort", onExternalAbort);
+      },
+    };
+  }
+
+  private async requestJson<T>(
+    method: "GET" | "POST" | "PATCH" | "DELETE",
+    path: string,
+    body?: unknown,
+    options?: {
+      signal?: AbortSignal;
+      leaseToken?: string;
+      timeoutMs?: number;
+    },
+  ): Promise<T> {
+    const externalSignal = options?.signal;
+    if (externalSignal?.aborted) {
+      throw new LiteMemClientError(
+        externalSignal.reason instanceof Error ? externalSignal.reason.message : "Request aborted",
+        "ABORTED",
+      );
+    }
+
+    const { signal, cleanup } = this.buildSignal(externalSignal, options?.timeoutMs);
+    try {
+      const leaseToken =
+        typeof options?.leaseToken === "string" && options.leaseToken.trim().length > 0
+          ? options.leaseToken.trim()
+          : undefined;
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(leaseToken ? { "X-LiteMem-Writer-Lease": leaseToken } : {}),
+      };
+      const init: RequestInit = {
+        method,
+        headers,
+        signal,
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      };
+
+      const res = await this.fetchImpl(`${this.baseUrl}${path}`, init);
+      const text = await res.text();
+      const trimmed = text.trim();
+
+      if (trimmed.length === 0) {
+        if (!res.ok) {
+          throw new LiteMemClientError(
+            `HTTP ${res.status} on ${method} ${path}`,
+            "HTTP_ERROR",
+            res.status,
+          );
+        }
+        return null as T;
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        throw new LiteMemClientError(
+          `Invalid JSON from LiteMem ${method} ${path} (HTTP ${res.status})`,
+          "INVALID_JSON",
+          res.status,
+        );
+      }
+
+      if (!res.ok) {
+        const errObj =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : null;
+        const msg =
+          typeof errObj?.["message"] === "string"
+            ? errObj["message"]
+            : `HTTP ${res.status} on ${method} ${path}`;
+        const code = typeof errObj?.["error"] === "string" ? errObj["error"] : "HTTP_ERROR";
+        let details: Record<string, unknown> | undefined;
+        if (errObj) {
+          const rest: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(errObj)) {
+            if (k !== "error" && k !== "message") {
+              rest[k] = v;
+            }
+          }
+          if (Object.keys(rest).length > 0) {
+            details = rest;
+          }
+        }
+        throw new LiteMemClientError(msg, code, res.status, details);
+      }
+
+      return parsed as T;
+    } catch (err) {
+      if (err instanceof LiteMemClientError) throw err;
+      if (externalSignal?.aborted) {
+        throw new LiteMemClientError(
+          err instanceof Error ? err.message : "Request aborted",
+          "ABORTED",
+        );
+      }
+      throw new LiteMemClientError(
+        err instanceof Error ? err.message : String(err),
+        "NETWORK_ERROR",
+      );
+    } finally {
+      cleanup();
+    }
+  }
+
+  async health(signal?: AbortSignal): Promise<HealthResponse> {
+    return this.requestJson<HealthResponse>("GET", "/v1/health", undefined, { signal });
+  }
+
+  async listSessionRevisions(
+    params: { source_session: string; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<ListSessionRevisionsResponse> {
+    const sourceSession =
+      typeof params.source_session === "string" ? params.source_session.trim() : "";
+    if (sourceSession.length === 0) {
+      throw new LiteMemClientError("source_session is required", "VALIDATION_ERROR", 400);
+    }
+    const qs = new URLSearchParams({ source_session: sourceSession });
+    if (typeof params.limit === "number" && Number.isFinite(params.limit) && params.limit >= 1) {
+      qs.set("limit", String(Math.floor(params.limit)));
+    }
+    return this.requestJson<ListSessionRevisionsResponse>(
+      "GET",
+      `/v1/revisions?${qs.toString()}`,
+      undefined,
+      { signal },
+    );
+  }
+
+  async bootstrap(
+    params: { scope?: string; max_tokens?: number; title_map_limit?: number },
+    signal?: AbortSignal,
+  ): Promise<BootstrapResponse> {
+    return this.requestJson<BootstrapResponse>("POST", "/v1/bootstrap", params, { signal });
+  }
+
+  async recall(
+    params: { query: string; scope?: string; exclude_ids?: string[]; limit?: number },
+    signal?: AbortSignal,
+  ): Promise<RecallResponse> {
+    return this.requestJson<RecallResponse>("POST", "/v1/recall", params, { signal });
+  }
+
+  async countUnsurfacedCandidates(
+    params: WatchCandidatesParams = {},
+    signal?: AbortSignal,
+  ): Promise<WatchCandidatesResponse> {
+    return this.requestJson<WatchCandidatesResponse>(
+      "POST",
+      "/v1/watch-candidates",
+      params,
+      { signal },
+    );
+  }
+
+  async search(
+    params: SearchParams,
+    signalOrOptions?: AbortSignal | LiteMemRequestOptions,
+  ): Promise<SearchResponse> {
+    const opts = normalizeRequestOptions(signalOrOptions);
+    return this.requestJson<SearchResponse>("POST", "/v1/search", params, opts);
+  }
+
+  async create(
+    params: CreateParams,
+    signalOrOptions?: AbortSignal | LiteMemRequestOptions,
+  ): Promise<CreateResponse> {
+    const opts = normalizeRequestOptions(signalOrOptions);
+    return this.requestJson<CreateResponse>("POST", "/v1/memories", params, opts);
+  }
+
+  async update(
+    params: UpdateParams,
+    signalOrOptions?: AbortSignal | LiteMemRequestOptions,
+  ): Promise<UpdateResponse> {
+    const id = typeof params.id === "string" ? params.id.trim() : "";
+    if (id.length === 0) {
+      throw new LiteMemClientError("id is required", "VALIDATION_ERROR", 400);
+    }
+    const opts = normalizeRequestOptions(signalOrOptions);
+    return this.requestJson<UpdateResponse>(
+      "PATCH",
+      `/v1/memories/${encodeURIComponent(id)}`,
+      params,
+      opts,
+    );
+  }
+
+  async delete(
+    params: DeleteParams,
+    signalOrOptions?: AbortSignal | LiteMemRequestOptions,
+  ): Promise<DeleteResponse> {
+    const id = typeof params.id === "string" ? params.id.trim() : "";
+    if (id.length === 0) {
+      throw new LiteMemClientError("id is required", "VALIDATION_ERROR", 400);
+    }
+    const opts = normalizeRequestOptions(signalOrOptions);
+    return this.requestJson<DeleteResponse>(
+      "DELETE",
+      `/v1/memories/${encodeURIComponent(id)}`,
+      params,
+      opts,
+    );
+  }
+
+  async acquireWriterLease(
+    params: WriterLeaseAcquireParams = {},
+    signal?: AbortSignal,
+  ): Promise<WriterLeaseAcquireResponse> {
+    const waitMs =
+      typeof params.wait_ms === "number" && Number.isFinite(params.wait_ms)
+        ? Math.max(0, params.wait_ms)
+        : 30_000;
+    return this.requestJson<WriterLeaseAcquireResponse>(
+      "POST",
+      "/v1/writer-lease/acquire",
+      params,
+      {
+        signal,
+        timeoutMs: Math.max(this.timeoutMs, waitMs + 5_000),
+      },
+    );
+  }
+
+  async renewWriterLease(
+    token: string,
+    ttlMs?: number,
+    signal?: AbortSignal,
+  ): Promise<WriterLeaseRenewResponse> {
+    const trimmed = typeof token === "string" ? token.trim() : "";
+    if (trimmed.length === 0) {
+      throw new LiteMemClientError("lease token is required", "VALIDATION_ERROR", 400);
+    }
+    return this.requestJson<WriterLeaseRenewResponse>(
+      "POST",
+      `/v1/writer-lease/${encodeURIComponent(trimmed)}/renew`,
+      ttlMs !== undefined ? { ttl_ms: ttlMs } : {},
+      { signal },
+    );
+  }
+
+  async releaseWriterLease(
+    token: string,
+    signal?: AbortSignal,
+  ): Promise<WriterLeaseReleaseResponse> {
+    const trimmed = typeof token === "string" ? token.trim() : "";
+    if (trimmed.length === 0) {
+      throw new LiteMemClientError("lease token is required", "VALIDATION_ERROR", 400);
+    }
+    return this.requestJson<WriterLeaseReleaseResponse>(
+      "DELETE",
+      `/v1/writer-lease/${encodeURIComponent(trimmed)}`,
+      undefined,
+      { signal },
+    );
+  }
+}

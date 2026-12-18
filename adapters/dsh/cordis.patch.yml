@@ -1,0 +1,3 @@
+- insert:
+    - id: litemem-memory-runtime
+      name: '@local/dsh-litemem-memory'

@@ -1,0 +1,2190 @@
+import fs from "node:fs";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import { resolveConfig } from "./config.ts";
+import { openDatabase, withTransaction } from "./db.ts";
+import {
+  blobToFloat32,
+  float32ToBlob,
+  formatEmbeddingInput,
+  OpenAIEmbeddingClient,
+  type EmbeddingProvider,
+} from "./embedding.ts";
+import { computeContentHash, estimateTokens, generateMemoryId } from "./id.ts";
+import {
+  buildFtsQuery,
+  computeLexicalSimilarity,
+  extractQuerySegments,
+  extractTokenSet,
+  tokenizeForFts,
+} from "./tokenizer.ts";
+import {
+  MEMORY_KINDS,
+  MEMORY_ORIGINS,
+  MEMORY_STATUSES,
+  type BootstrapParams,
+  type BootstrapResponse,
+  type CreateParams,
+  type CreateResponse,
+  type DeleteParams,
+  type DeleteResponse,
+  type HealthResponse,
+  type ListParams,
+  type ListResponse,
+  type LiteMemConfig,
+  type MemoryKind,
+  type MemoryOrigin,
+  type MemoryRecord,
+  type MemoryStatus,
+  type PartialLiteMemConfig,
+  type RecallParams,
+  type RecallResponse,
+  type ReindexParams,
+  type ReindexResponse,
+  type RetrievalMode,
+  type RevisionAction,
+  type RevisionRecord,
+  type SearchParams,
+  type SearchResponse,
+  type SearchResultItem,
+  type SessionRevisionItem,
+  type SimilarCandidate,
+  type StatsResponse,
+  type TitleMapItem,
+  type UpdateParams,
+  type UpdateResponse,
+  type WatchCandidatesParams,
+  type WatchCandidatesResponse,
+} from "./types.ts";
+import { VectorCache } from "./vector-cache.ts";
+import { WriteQueue } from "./write-queue.ts";
+
+export class LiteMemError extends Error {
+  readonly code: string;
+  readonly statusCode: number;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    code: string,
+    message: string,
+    statusCode: number = 400,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = "LiteMemError";
+    this.code = code;
+    this.statusCode = statusCode;
+    this.details = details;
+  }
+}
+
+interface RawMemoryRow {
+  id: string;
+  kind: string;
+  scope: string;
+  title: string;
+  applies_when: string;
+  content: string;
+  keywords: string;
+  origin: string;
+  pinned: number;
+  status: string;
+  superseded_by: string | null;
+  content_hash: string;
+  source_session: string;
+  created_at: number;
+  updated_at: number;
+  last_confirmed_at: number;
+}
+
+function rowToMemory(row: RawMemoryRow): MemoryRecord {
+  return {
+    id: row.id,
+    kind: row.kind as MemoryKind,
+    scope: row.scope,
+    title: row.title,
+    applies_when: row.applies_when,
+    content: row.content,
+    keywords: row.keywords,
+    origin: row.origin as MemoryOrigin,
+    pinned: Boolean(row.pinned),
+    status: row.status as MemoryStatus,
+    superseded_by: row.superseded_by ?? null,
+    content_hash: row.content_hash,
+    source_session: row.source_session,
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+    last_confirmed_at: Number(row.last_confirmed_at),
+  };
+}
+
+function assertKind(kind: unknown): MemoryKind {
+  if (typeof kind !== "string" || !(MEMORY_KINDS as readonly string[]).includes(kind)) {
+    throw new LiteMemError(
+      "INVALID_KIND",
+      `Invalid kind "${String(kind)}". Expected one of: ${MEMORY_KINDS.join(", ")}`,
+      400,
+    );
+  }
+  return kind as MemoryKind;
+}
+
+function assertOrigin(origin: unknown): MemoryOrigin {
+  if (typeof origin !== "string" || !(MEMORY_ORIGINS as readonly string[]).includes(origin)) {
+    throw new LiteMemError(
+      "INVALID_ORIGIN",
+      `Invalid origin "${String(origin)}". Expected one of: ${MEMORY_ORIGINS.join(", ")}`,
+      400,
+    );
+  }
+  return origin as MemoryOrigin;
+}
+
+function assertStatus(status: unknown): MemoryStatus {
+  if (typeof status !== "string" || !(MEMORY_STATUSES as readonly string[]).includes(status)) {
+    throw new LiteMemError(
+      "INVALID_STATUS",
+      `Invalid status "${String(status)}". Expected one of: ${MEMORY_STATUSES.join(", ")}`,
+      400,
+    );
+  }
+  return status as MemoryStatus;
+}
+
+const CROSS_REPO_SHARED_KINDS: ReadonlySet<MemoryKind> = new Set<MemoryKind>([
+  "experience",
+  "fact",
+]);
+
+function normalizeScope(scope: string | undefined): string {
+  const trimmed = (scope ?? "global").trim();
+  return trimmed.length > 0 ? trimmed : "global";
+}
+
+function requireNonEmptyString(value: unknown, field: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new LiteMemError("INVALID_FIELD", `Field "${field}" must be a non-empty string`, 400);
+  }
+  return value.trim();
+}
+
+export interface MemoryStoreOptions {
+  config?: PartialLiteMemConfig;
+  embeddingProvider?: EmbeddingProvider;
+  onWarning?: (message: string, err?: unknown) => void;
+}
+
+export interface WriteFenceOptions {
+  /**
+   * Optional pre-commit fencing assertion (e.g. Writer Lease validation).
+   * Invoked both upon entering `WriteQueue` and inside the `BEGIN IMMEDIATE`
+   * transaction right before executing SQLite mutations (after async `embedSafe()`).
+   */
+  assertWriteAllowed?: () => void;
+}
+
+export class MemoryStore {
+  readonly config: LiteMemConfig;
+  readonly db: DatabaseSync;
+  readonly vectorCache: VectorCache;
+  readonly writeQueue: WriteQueue;
+  private readonly embeddingProvider: EmbeddingProvider;
+  private readonly onWarning?: (message: string, err?: unknown) => void;
+  private readonly startedAt = Date.now();
+  private lastDataVersion = 0;
+  private closed = false;
+
+  constructor(options: MemoryStoreOptions = {}) {
+    this.config = resolveConfig(options.config);
+    this.db = openDatabase(this.config.dbPath);
+    this.vectorCache = new VectorCache();
+    this.writeQueue = new WriteQueue();
+    this.embeddingProvider =
+      options.embeddingProvider ?? new OpenAIEmbeddingClient(this.config.embedding);
+    this.onWarning = options.onWarning;
+
+    this.lastDataVersion = this.readDataVersion();
+    this.loadVectorCacheFromDb();
+  }
+
+  private readDataVersion(): number {
+    const row = this.db.prepare("PRAGMA data_version").get() as
+      | { data_version?: number }
+      | undefined;
+    return Number(row?.data_version ?? 0);
+  }
+
+  /**
+   * Detect commits made by other database connections / OS processes (e.g. CLI `reindex`
+   * running against the same SQLite file) via SQLite's `PRAGMA data_version` and reload
+   * the in-memory VectorCache transparently before serving reads or writes.
+   */
+  private syncVectorCacheIfExternallyModified(): void {
+    if (this.closed) return;
+    const current = this.readDataVersion();
+    if (current !== this.lastDataVersion) {
+      // Record version BEFORE loading so any external commit during loadVectorCacheFromDb
+      // will still trigger a reload on the subsequent call.
+      this.lastDataVersion = current;
+      this.loadVectorCacheFromDb();
+    }
+  }
+
+  private warn(message: string, err?: unknown): void {
+    this.onWarning?.(message, err);
+  }
+
+  private loadVectorCacheFromDb(): void {
+    const rows = this.db
+      .prepare(
+        `SELECT e.memory_id, m.scope, m.kind, e.model, e.dim, e.vector
+         FROM memory_embeddings e
+         JOIN memories m ON m.id = e.memory_id
+         WHERE m.status = 'active'`,
+      )
+      .all() as unknown as Array<{
+      memory_id: string;
+      scope: string;
+      kind: string;
+      model: string;
+      dim: number;
+      vector: Uint8Array;
+    }>;
+
+    const entries = [];
+    for (const row of rows) {
+      try {
+        const vec = blobToFloat32(row.vector, Number(row.dim));
+        entries.push({
+          memoryId: row.memory_id,
+          scope: row.scope,
+          kind: row.kind as MemoryKind,
+          model: row.model,
+          dim: Number(row.dim),
+          vector: vec,
+        });
+      } catch (err) {
+        this.warn(`Skipping corrupted embedding for memory ${row.memory_id}`, err);
+      }
+    }
+    this.vectorCache.loadAll(entries);
+  }
+
+  close(): void {
+    if (!this.closed) {
+      this.closed = true;
+      this.vectorCache.clear();
+      this.db.close();
+    }
+  }
+
+  getById(id: string): MemoryRecord | null {
+    const row = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id) as
+      | RawMemoryRow
+      | undefined;
+    return row ? rowToMemory(row) : null;
+  }
+
+  getRevisions(memoryId: string): RevisionRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM memory_revisions WHERE memory_id = ? ORDER BY rev_id ASC")
+      .all(memoryId) as unknown as RevisionRecord[];
+    return rows.map((r) => ({
+      rev_id: Number(r.rev_id),
+      memory_id: r.memory_id,
+      action: r.action,
+      prev_snapshot: r.prev_snapshot ?? null,
+      reason: r.reason ?? null,
+      source_session: r.source_session ?? null,
+      created_at: Number(r.created_at),
+    }));
+  }
+
+  /**
+   * List revisions created by a specific `source_session` with exact point-in-time
+   * kind/scope/title/content/status reconstruction (never leaking later edits from
+   * a live `memories` row into earlier revisions). Selects up to the newest `limit`
+   * revisions (default 100, clamped 1..500) and returns them ordered chronologically
+   * (`created_at ASC, revision_id ASC`) with a stable tiebreak.
+   */
+  listRevisionsBySession(sourceSession: string, limit: number = 100): SessionRevisionItem[] {
+    const normalizedSession = typeof sourceSession === "string" ? sourceSession.trim() : "";
+    if (normalizedSession.length === 0) {
+      throw new LiteMemError("VALIDATION_ERROR", "source_session is required", 400);
+    }
+    const safeLimit =
+      typeof limit === "number" && Number.isFinite(limit)
+        ? Math.max(1, Math.min(500, Math.floor(limit)))
+        : 100;
+
+    interface RawSessionRevisionRow {
+      revision_id: number;
+      memory_id: string;
+      action: RevisionAction;
+      reason: string | null;
+      created_at: number;
+      source_session: string;
+      prev_snapshot: string | null;
+      next_prev_snapshot: string | null;
+      kind: MemoryKind | null;
+      scope: string | null;
+      title: string | null;
+      content: string | null;
+      status: MemoryStatus | null;
+    }
+
+    const parseSnapshot = (
+      raw: string | null,
+    ): {
+      kind: MemoryKind | null;
+      scope: string | null;
+      title: string | null;
+      content: string | null;
+      status: MemoryStatus | null;
+    } | null => {
+      if (!raw) return null;
+      try {
+        const snap = JSON.parse(raw) as Record<string, unknown>;
+        return {
+          kind: typeof snap["kind"] === "string" ? (snap["kind"] as MemoryKind) : null,
+          scope: typeof snap["scope"] === "string" ? snap["scope"] : null,
+          title: typeof snap["title"] === "string" ? snap["title"] : null,
+          content: typeof snap["content"] === "string" ? snap["content"] : null,
+          status: typeof snap["status"] === "string" ? (snap["status"] as MemoryStatus) : null,
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM (
+           SELECT
+             r.rev_id AS revision_id,
+             r.memory_id AS memory_id,
+             r.action AS action,
+             r.reason AS reason,
+             r.created_at AS created_at,
+             r.source_session AS source_session,
+             r.prev_snapshot AS prev_snapshot,
+             (
+               SELECT nr.prev_snapshot
+               FROM memory_revisions nr
+               WHERE nr.memory_id = r.memory_id AND nr.rev_id > r.rev_id
+               ORDER BY nr.rev_id ASC
+               LIMIT 1
+             ) AS next_prev_snapshot,
+             m.kind AS kind,
+             m.scope AS scope,
+             m.title AS title,
+             m.content AS content,
+             m.status AS status
+           FROM memory_revisions r
+           LEFT JOIN memories m ON m.id = r.memory_id
+           WHERE r.source_session = ?
+           ORDER BY r.created_at DESC, r.rev_id DESC
+           LIMIT ?
+         )
+         ORDER BY created_at ASC, revision_id ASC`,
+      )
+      .all(normalizedSession, safeLimit) as unknown as RawSessionRevisionRow[];
+
+    return rows.map((r) => {
+      const prevSnap = parseSnapshot(r.prev_snapshot);
+      const nextPrevSnap = parseSnapshot(r.next_prev_snapshot);
+
+      let kind: MemoryKind | null = null;
+      let scope: string | null = null;
+      let title: string | null = null;
+      let content: string | null = null;
+      let status: MemoryStatus | null = null;
+
+      if (r.action === "delete" || r.action === "supersede") {
+        // Exact state at deletion/supersede: metadata comes from prev_snapshot (exact pre-op row),
+        // status reflects the resulting terminal state of this revision.
+        const source = prevSnap ?? nextPrevSnap;
+        kind = source?.kind ?? r.kind ?? null;
+        scope = source?.scope ?? r.scope ?? null;
+        title = source?.title ?? r.title ?? null;
+        content = source?.content ?? r.content ?? null;
+        status = r.action === "delete" ? "deleted" : "superseded";
+      } else if (nextPrevSnap !== null) {
+        // A newer revision exists for this memory_id (in this or any other session):
+        // its prev_snapshot IS the exact point-in-time state immediately after revision r!
+        kind = nextPrevSnap.kind ?? r.kind ?? null;
+        scope = nextPrevSnap.scope ?? r.scope ?? null;
+        title = nextPrevSnap.title ?? r.title ?? null;
+        content = nextPrevSnap.content ?? r.content ?? null;
+        status = nextPrevSnap.status ?? "active";
+      } else {
+        // Latest revision for this memory_id: live `memories` row is the exact current state.
+        kind = r.kind ?? prevSnap?.kind ?? null;
+        scope = r.scope ?? prevSnap?.scope ?? null;
+        title = r.title ?? prevSnap?.title ?? null;
+        content = r.content ?? prevSnap?.content ?? null;
+        status = r.status ?? prevSnap?.status ?? null;
+      }
+
+      return {
+        revision_id: Number(r.revision_id),
+        memory_id: r.memory_id,
+        action: r.action,
+        reason: r.reason ?? null,
+        created_at: Number(r.created_at),
+        kind,
+        scope,
+        title,
+        content,
+        status,
+        source_session: r.source_session || normalizedSession,
+      };
+    });
+  }
+
+  private async embedSafe(
+    texts: string[],
+    options?: { timeoutMs?: number },
+  ): Promise<Float32Array[] | null> {
+    if (!this.embeddingProvider.enabled || texts.length === 0) {
+      return null;
+    }
+
+    const timeoutMs =
+      options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? options.timeoutMs
+        : undefined;
+
+    if (timeoutMs === undefined) {
+      try {
+        return await this.embeddingProvider.embed(texts);
+      } catch (err) {
+        this.warn("Embedding provider unavailable; degrading gracefully to bm25_only", err);
+        return null;
+      }
+    }
+
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const embedPromise = Promise.resolve().then(() =>
+        this.embeddingProvider.embed(texts, {
+          signal: controller.signal,
+          timeoutMs,
+        }),
+      );
+      // Guard against late rejection after timeout wins the race
+      embedPromise.catch(() => {});
+
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const reason = new Error(`Embedding budget exceeded (${timeoutMs}ms)`);
+          controller.abort(reason);
+          reject(reason);
+        }, timeoutMs);
+      });
+
+      return await Promise.race([embedPromise, timeoutPromise]);
+    } catch (err) {
+      this.warn("Embedding timed out or unavailable; degrading gracefully to bm25_only", err);
+      return null;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private insertFtsRow(mem: {
+    id: string;
+    scope: string;
+    kind: MemoryKind;
+    title: string;
+    applies_when: string;
+    content: string;
+    keywords: string;
+  }): void {
+    const titleTokens = tokenizeForFts(mem.title);
+    const keywordTokens = tokenizeForFts(mem.keywords);
+    const bodyTokens = tokenizeForFts(
+      mem.applies_when ? `${mem.applies_when}\n${mem.content}` : mem.content,
+    );
+    this.db
+      .prepare(
+        `INSERT INTO memories_fts (memory_id, scope, kind, title_tokens, keyword_tokens, body_tokens)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(mem.id, mem.scope, mem.kind, titleTokens, keywordTokens, bodyTokens);
+  }
+
+  private deleteFtsRow(memoryId: string): void {
+    this.db.prepare("DELETE FROM memories_fts WHERE memory_id = ?").run(memoryId);
+  }
+
+  private upsertEmbeddingRow(
+    memoryId: string,
+    vector: Float32Array,
+    contentHash: string,
+    now: number,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO memory_embeddings (memory_id, model, dim, vector, content_hash, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(memory_id) DO UPDATE SET
+           model = excluded.model,
+           dim = excluded.dim,
+           vector = excluded.vector,
+           content_hash = excluded.content_hash,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        memoryId,
+        this.embeddingProvider.model,
+        vector.length,
+        float32ToBlob(vector),
+        contentHash,
+        now,
+      );
+  }
+
+  private deleteEmbeddingRow(memoryId: string): void {
+    this.db.prepare("DELETE FROM memory_embeddings WHERE memory_id = ?").run(memoryId);
+  }
+
+  private insertRevisionRow(
+    memoryId: string,
+    action: "create" | "update" | "supersede" | "delete",
+    prevSnapshot: MemoryRecord | null,
+    reason: string | null,
+    sourceSession: string | null,
+    now: number,
+  ): number {
+    const info = this.db
+      .prepare(
+        `INSERT INTO memory_revisions (memory_id, action, prev_snapshot, reason, source_session, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        memoryId,
+        action,
+        prevSnapshot ? JSON.stringify(prevSnapshot) : null,
+        reason,
+        sourceSession,
+        now,
+      );
+    return Number(info.lastInsertRowid);
+  }
+
+  private loadActiveMemoriesByIds(ids: string[]): Map<string, MemoryRecord> {
+    const map = new Map<string, MemoryRecord>();
+    if (ids.length === 0) return map;
+    const placeholders = ids.map(() => "?").join(", ");
+    const rows = this.db
+      .prepare(`SELECT * FROM memories WHERE status = 'active' AND id IN (${placeholders})`)
+      .all(...ids) as unknown as RawMemoryRow[];
+    for (const row of rows) {
+      map.set(row.id, rowToMemory(row));
+    }
+    return map;
+  }
+
+  private queryFtsBm25(
+    query: string,
+    options: {
+      topK: number;
+      allowedScopes: ReadonlySet<string> | null;
+      crossScopeKinds?: ReadonlySet<MemoryKind> | null;
+      kinds: ReadonlySet<MemoryKind> | null;
+      excludeIds: ReadonlySet<string> | null;
+    },
+  ): Array<{ memoryId: string; score: number }> {
+    const ftsMatch = buildFtsQuery(query, this.config.retrieval.maxQueryTokens);
+    if (!ftsMatch) return [];
+
+    const weights = this.config.retrieval.bm25Weights.map((w) => {
+      if (!Number.isFinite(w)) {
+        throw new LiteMemError("INVALID_CONFIG", "bm25Weights must be finite numbers", 500);
+      }
+      return w;
+    });
+
+    const whereParts: string[] = ["memories_fts MATCH ?"];
+    const params: SQLInputValue[] = [ftsMatch];
+
+    if (options.allowedScopes && options.allowedScopes.size > 0) {
+      const scopes = Array.from(options.allowedScopes);
+      const scopeClause = `scope IN (${scopes.map(() => "?").join(", ")})`;
+      const crossKinds = options.crossScopeKinds ? Array.from(options.crossScopeKinds) : [];
+      if (crossKinds.length > 0) {
+        whereParts.push(`(${scopeClause} OR kind IN (${crossKinds.map(() => "?").join(", ")}))`);
+        params.push(...scopes, ...crossKinds);
+      } else {
+        whereParts.push(scopeClause);
+        params.push(...scopes);
+      }
+    }
+
+    if (options.kinds && options.kinds.size > 0) {
+      const kindArr = Array.from(options.kinds);
+      whereParts.push(`kind IN (${kindArr.map(() => "?").join(", ")})`);
+      params.push(...kindArr);
+    }
+
+    const excludeCount = options.excludeIds ? options.excludeIds.size : 0;
+    const fetchLimit = options.topK + excludeCount;
+    params.push(fetchLimit);
+
+    const sql = `
+      SELECT memory_id, bm25(memories_fts, ${weights.join(", ")}) AS raw_score
+      FROM memories_fts
+      WHERE ${whereParts.join(" AND ")}
+      ORDER BY raw_score ASC
+      LIMIT ?
+    `;
+
+    const rows = this.db.prepare(sql).all(...params) as unknown as Array<{
+      memory_id: string;
+      raw_score: number;
+    }>;
+
+    const results: Array<{ memoryId: string; score: number }> = [];
+    for (const row of rows) {
+      if (options.excludeIds && options.excludeIds.has(row.memory_id)) continue;
+      // SQLite FTS5 bm25() returns negative scores where more negative = better match.
+      // Convert to positive magnitude for downstream fusion & quality gates.
+      const positiveScore = Math.max(0.0001, -Number(row.raw_score));
+      results.push({ memoryId: row.memory_id, score: positiveScore });
+      if (results.length >= options.topK) break;
+    }
+    return results;
+  }
+
+  /**
+   * Hybrid search: FTS5 BM25 Top-K + in-memory Float32Array exact dot-product Top-K -> RRF(k=60).
+   * Supports single `query` or batch `queries[]`, current-repo scope boost (x1.1), and graceful bm25_only fallback.
+   */
+  async search(params: SearchParams): Promise<SearchResponse> {
+    return this.searchInternal(params);
+  }
+
+  private async searchInternal(
+    params: SearchParams,
+    options?: { embeddingTimeoutMs?: number },
+  ): Promise<SearchResponse> {
+    this.syncVectorCacheIfExternallyModified();
+    const rawQueries: string[] = [];
+    if (Array.isArray(params.queries)) {
+      for (const q of params.queries) {
+        if (typeof q === "string" && q.trim().length > 0) {
+          rawQueries.push(q.trim());
+        }
+      }
+    }
+    if (typeof params.query === "string" && params.query.trim().length > 0) {
+      rawQueries.push(params.query.trim());
+    }
+
+    const limit = Math.max(
+      1,
+      Math.min(100, Math.floor(params.limit ?? this.config.retrieval.defaultSearchLimit)),
+    );
+
+    if (rawQueries.length === 0) {
+      return {
+        mode: this.embeddingProvider.enabled && this.vectorCache.size > 0 ? "hybrid" : "bm25_only",
+        results: [],
+      };
+    }
+
+    const scope = params.scope ? normalizeScope(params.scope) : undefined;
+    const isRepoScope = scope !== undefined && scope !== "global";
+    let allowedScopes: ReadonlySet<string> | null = null;
+    let crossScopeKinds: ReadonlySet<MemoryKind> | null = null;
+    if (scope) {
+      if (params.include_other_scopes === true) {
+        // Explicit opt-in: search all scopes for all kinds.
+        allowedScopes = null;
+        crossScopeKinds = null;
+      } else if (isRepoScope) {
+        allowedScopes = new Set<string>(["global", scope]);
+        // Default (`include_other_scopes === undefined`): keep `preference` strictly isolated to
+        // `global + current_repo`, while allowing `experience` & `fact` from other repos (soft-penalized).
+        // Explicit `include_other_scopes === false`: strictly restrict ALL kinds to `global + current_repo`.
+        crossScopeKinds = params.include_other_scopes === false ? null : CROSS_REPO_SHARED_KINDS;
+      } else {
+        // Explicit `scope === "global"` without `include_other_scopes: true` searches strictly `global`.
+        allowedScopes = new Set<string>(["global"]);
+        crossScopeKinds = null;
+      }
+    }
+
+    let kinds: Set<MemoryKind> | null = null;
+    if (Array.isArray(params.kinds) && params.kinds.length > 0) {
+      kinds = new Set<MemoryKind>(params.kinds.map((k) => assertKind(k)));
+    }
+
+    const excludeIds =
+      Array.isArray(params.exclude_ids) && params.exclude_ids.length > 0
+        ? new Set<string>(params.exclude_ids)
+        : null;
+
+    // Batch-embed all queries in one HTTP call when vector cache has active vectors
+    let queryVectors: Float32Array[] | null = null;
+    if (this.embeddingProvider.enabled && this.vectorCache.size > 0) {
+      queryVectors = await this.embedSafe(rawQueries, {
+        timeoutMs: options?.embeddingTimeoutMs,
+      });
+      this.syncVectorCacheIfExternallyModified();
+    }
+
+    const canUseVector =
+      queryVectors !== null &&
+      queryVectors.length === rawQueries.length &&
+      this.vectorCache.hasMatchingModel(this.embeddingProvider.model, queryVectors[0]?.length);
+
+    const mode: RetrievalMode = canUseVector ? "hybrid" : "bm25_only";
+    const rrfK = this.config.retrieval.rrfK;
+
+    interface AggregatedCandidate {
+      bestScore: number;
+      bm25Score: number | null;
+      vectorScore: number | null;
+      hasBm25: boolean;
+      hasVector: boolean;
+    }
+
+    const aggregated = new Map<string, AggregatedCandidate>();
+
+    for (let qi = 0; qi < rawQueries.length; qi++) {
+      const q = rawQueries[qi]!;
+      const bm25Hits = this.queryFtsBm25(q, {
+        topK: this.config.retrieval.bm25TopK,
+        allowedScopes,
+        crossScopeKinds,
+        kinds,
+        excludeIds,
+      });
+
+      const vecHits = canUseVector
+        ? this.vectorCache.search(queryVectors![qi]!, {
+            topK: this.config.retrieval.vecTopK,
+            model: this.embeddingProvider.model,
+            allowedScopes,
+            crossScopeKinds,
+            kinds,
+            excludeIds,
+          })
+        : [];
+
+      const queryScores = new Map<
+        string,
+        { rrf: number; bm25: number | null; vec: number | null }
+      >();
+
+      for (let i = 0; i < bm25Hits.length; i++) {
+        const hit = bm25Hits[i]!;
+        const rrf = 1 / (rrfK + i + 1);
+        queryScores.set(hit.memoryId, { rrf, bm25: hit.score, vec: null });
+      }
+
+      for (let i = 0; i < vecHits.length; i++) {
+        const hit = vecHits[i]!;
+        const rrf = 1 / (rrfK + i + 1);
+        const existing = queryScores.get(hit.memoryId);
+        if (existing) {
+          existing.rrf += rrf;
+          existing.vec = hit.score;
+        } else {
+          queryScores.set(hit.memoryId, { rrf, bm25: null, vec: hit.score });
+        }
+      }
+
+      for (const [memoryId, qs] of queryScores.entries()) {
+        const prev = aggregated.get(memoryId);
+        if (!prev) {
+          aggregated.set(memoryId, {
+            bestScore: qs.rrf,
+            bm25Score: qs.bm25,
+            vectorScore: qs.vec,
+            hasBm25: qs.bm25 !== null,
+            hasVector: qs.vec !== null,
+          });
+        } else {
+          if (qs.rrf > prev.bestScore) prev.bestScore = qs.rrf;
+          if (qs.bm25 !== null && (prev.bm25Score === null || qs.bm25 > prev.bm25Score)) {
+            prev.bm25Score = qs.bm25;
+          }
+          if (qs.vec !== null && (prev.vectorScore === null || qs.vec > prev.vectorScore)) {
+            prev.vectorScore = qs.vec;
+          }
+          if (qs.bm25 !== null) prev.hasBm25 = true;
+          if (qs.vec !== null) prev.hasVector = true;
+        }
+      }
+    }
+
+    if (aggregated.size === 0) {
+      return { mode, results: [] };
+    }
+
+    const memMap = this.loadActiveMemoriesByIds(Array.from(aggregated.keys()));
+    const results: SearchResultItem[] = [];
+    const boostScope = isRepoScope ? scope : null;
+    const otherRepoBoost =
+      Number.isFinite(this.config.retrieval.otherRepoBoost) && this.config.retrieval.otherRepoBoost > 0
+        ? this.config.retrieval.otherRepoBoost
+        : 0.8;
+
+    for (const [memoryId, agg] of aggregated.entries()) {
+      const mem = memMap.get(memoryId);
+      if (!mem || mem.status !== "active") continue;
+      if (excludeIds && excludeIds.has(mem.id)) continue;
+      if (kinds && !kinds.has(mem.kind)) continue;
+      if (allowedScopes && !allowedScopes.has(mem.scope)) {
+        if (!crossScopeKinds || !crossScopeKinds.has(mem.kind)) {
+          continue;
+        }
+      }
+      if (
+        isRepoScope &&
+        params.include_other_scopes !== true &&
+        mem.scope !== "global" &&
+        mem.scope !== scope &&
+        mem.kind === "preference"
+      ) {
+        continue;
+      }
+      let finalScore = agg.bestScore;
+      if (boostScope) {
+        if (mem.scope === boostScope) {
+          finalScore *= this.config.retrieval.scopeBoost;
+        } else if (mem.scope !== "global") {
+          finalScore *= otherRepoBoost;
+        }
+      }
+      const channels: Array<"bm25" | "vector"> = [];
+      if (agg.hasBm25) channels.push("bm25");
+      if (agg.hasVector) channels.push("vector");
+
+      results.push({
+        memory: mem,
+        score: finalScore,
+        bm25_score: agg.bm25Score,
+        vector_score: agg.vectorScore,
+        channels,
+      });
+    }
+
+    results.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (a.memory.pinned !== b.memory.pinned) return a.memory.pinned ? -1 : 1;
+      return b.memory.updated_at - a.memory.updated_at;
+    });
+
+    return {
+      mode,
+      results: results.slice(0, limit),
+    };
+  }
+
+  /**
+   * Local <1ms lexical/FTS5 near-duplicate check for Conflict Guard.
+   */
+  private findLexicalNearDuplicates(
+    scope: string,
+    title: string,
+    appliesWhen: string,
+    content: string,
+  ): SimilarCandidate[] {
+    const allowedScopes = new Set<string>(["global", scope]);
+    const fullText = `${title}\n${appliesWhen}\n${content}`;
+    const ftsHits = this.queryFtsBm25(fullText, {
+      topK: 10,
+      allowedScopes,
+      kinds: null,
+      excludeIds: null,
+    });
+    if (ftsHits.length === 0) return [];
+
+    const candidateMemories = this.loadActiveMemoriesByIds(ftsHits.map((h) => h.memoryId));
+    const newBodyTokens = extractTokenSet(fullText);
+    const newTitleTokens = extractTokenSet(title);
+
+    const similar: SimilarCandidate[] = [];
+    for (const hit of ftsHits) {
+      const mem = candidateMemories.get(hit.memoryId);
+      if (!mem) continue;
+      const existingBodyTokens = extractTokenSet(
+        `${mem.title}\n${mem.applies_when}\n${mem.content}`,
+      );
+      const existingTitleTokens = extractTokenSet(mem.title);
+      const bodySim = computeLexicalSimilarity(newBodyTokens, existingBodyTokens);
+      const titleSim = computeLexicalSimilarity(newTitleTokens, existingTitleTokens);
+
+      const passesBody = bodySim.jaccard >= this.config.conflictGuard.lexicalOverlapThreshold;
+      const passesTitle =
+        titleSim.jaccard >= this.config.conflictGuard.titleOverlapThreshold &&
+        titleSim.shared >= 2;
+
+      if (passesBody || passesTitle) {
+        similar.push({
+          memory: mem,
+          similarity: Math.max(bodySim.jaccard, titleSim.jaccard),
+          match_type: "lexical",
+        });
+      }
+    }
+
+    similar.sort((a, b) => b.similarity - a.similarity);
+    return similar.slice(0, this.config.conflictGuard.maxSimilar);
+  }
+
+  /**
+   * Create a memory with:
+   * 1) Exact content_hash idempotent deduplication
+   * 2) <2ms Conflict Guard near-duplicate soft interception (unless force=true)
+   * 3) Single atomic transaction across memories + memories_fts + memory_embeddings + memory_revisions
+   */
+  async create(params: CreateParams, options?: WriteFenceOptions): Promise<CreateResponse> {
+    const kind = assertKind(params.kind);
+    const scope = normalizeScope(params.scope);
+    const title = requireNonEmptyString(params.title, "title");
+    const content = requireNonEmptyString(params.content, "content");
+    const appliesWhen = (params.applies_when ?? "").trim();
+    const keywords = (params.keywords ?? "").trim();
+    const origin = params.origin ? assertOrigin(params.origin) : "agent";
+    const pinned = Boolean(params.pinned);
+    const sourceSession = (params.source_session ?? "").trim();
+    const reason = params.reason?.trim() || null;
+    const force = Boolean(params.force);
+
+    return this.writeQueue.enqueue(async () => {
+      options?.assertWriteAllowed?.();
+      this.syncVectorCacheIfExternallyModified();
+      const now = Date.now();
+      const contentHash = computeContentHash(title, appliesWhen, content);
+
+      // 1. Exact idempotent deduplication via content_hash within the same scope
+      const existingExact = this.db
+        .prepare(
+          `SELECT * FROM memories
+           WHERE status = 'active' AND content_hash = ? AND scope = ?
+           LIMIT 1`,
+        )
+        .get(contentHash, scope) as RawMemoryRow | undefined;
+
+      if (existingExact) {
+        this.db
+          .prepare("UPDATE memories SET last_confirmed_at = ? WHERE id = ?")
+          .run(now, existingExact.id);
+        const refreshed = rowToMemory({ ...existingExact, last_confirmed_at: now });
+        return {
+          status: "duplicate",
+          memory: refreshed,
+        };
+      }
+
+      // 2a. Fast local <1ms lexical Conflict Guard (avoids even an embedding RTT on obvious near-dups)
+      if (!force) {
+        const lexicalSimilar = this.findLexicalNearDuplicates(scope, title, appliesWhen, content);
+        if (lexicalSimilar.length > 0) {
+          return {
+            status: "similar_exists",
+            similar: lexicalSimilar,
+            guidance:
+              "Near-duplicate active memory already exists. Call memory_update (optionally with replaces) to merge/update, or retry memory_create with force=true if this is genuinely distinct.",
+          };
+        }
+      }
+
+      // Compute embedding (reused for both vector Conflict Guard and final insert)
+      const embedInput = formatEmbeddingInput({
+        kind,
+        scope,
+        title,
+        applies_when: appliesWhen,
+        content,
+      });
+      const embedResult = await this.embedSafe([embedInput]);
+      const vector = embedResult?.[0] ?? null;
+      options?.assertWriteAllowed?.();
+      this.syncVectorCacheIfExternallyModified();
+
+      // 2b. <1ms in-memory vector Conflict Guard scan
+      if (!force && vector !== null && this.vectorCache.size > 0) {
+        const vecHits = this.vectorCache.search(vector, {
+          topK: this.config.conflictGuard.maxSimilar,
+          model: this.embeddingProvider.model,
+          allowedScopes: new Set<string>(["global", scope]),
+          minScore: this.config.conflictGuard.cosineThreshold,
+        });
+        if (vecHits.length > 0) {
+          const memMap = this.loadActiveMemoriesByIds(vecHits.map((h) => h.memoryId));
+          const similar: SimilarCandidate[] = [];
+          for (const hit of vecHits) {
+            const mem = memMap.get(hit.memoryId);
+            if (mem) {
+              similar.push({
+                memory: mem,
+                similarity: hit.score,
+                match_type: "vector",
+              });
+            }
+          }
+          if (similar.length > 0) {
+            return {
+              status: "similar_exists",
+              similar,
+              guidance:
+                "Semantically similar active memory already exists. Call memory_update (optionally with replaces) to merge/update, or retry memory_create with force=true if this is genuinely distinct.",
+            };
+          }
+        }
+      }
+
+      // 3. Atomic create transaction
+      const id = generateMemoryId(now);
+      const record: MemoryRecord = {
+        id,
+        kind,
+        scope,
+        title,
+        applies_when: appliesWhen,
+        content,
+        keywords,
+        origin,
+        pinned,
+        status: "active",
+        superseded_by: null,
+        content_hash: contentHash,
+        source_session: sourceSession,
+        created_at: now,
+        updated_at: now,
+        last_confirmed_at: now,
+      };
+
+      let createdRevisionId = 0;
+
+      withTransaction(this.db, () => {
+        options?.assertWriteAllowed?.();
+        this.db
+          .prepare(
+            `INSERT INTO memories (
+               id, kind, scope, title, applies_when, content, keywords,
+               origin, pinned, status, superseded_by, content_hash,
+               source_session, created_at, updated_at, last_confirmed_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', NULL, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            record.id,
+            record.kind,
+            record.scope,
+            record.title,
+            record.applies_when,
+            record.content,
+            record.keywords,
+            record.origin,
+            record.pinned ? 1 : 0,
+            record.content_hash,
+            record.source_session,
+            record.created_at,
+            record.updated_at,
+            record.last_confirmed_at,
+          );
+
+        this.insertFtsRow(record);
+        if (vector !== null) {
+          this.upsertEmbeddingRow(record.id, vector, record.content_hash, now);
+        }
+        createdRevisionId = this.insertRevisionRow(
+          record.id,
+          "create",
+          null,
+          reason,
+          sourceSession || null,
+          now,
+        );
+      });
+
+      if (vector !== null) {
+        this.vectorCache.set({
+          memoryId: record.id,
+          scope: record.scope,
+          kind: record.kind,
+          model: this.embeddingProvider.model,
+          dim: vector.length,
+          vector,
+        });
+      }
+
+      return {
+        status: "created",
+        memory: record,
+        revision_id: createdRevisionId,
+      };
+    });
+  }
+
+  /**
+   * Update a memory in-place, optionally superseding multiple redundant old memories atomically
+   * within the same SQLite transaction (clearing their FTS, DB embedding, and in-memory VectorCache).
+   */
+  async update(params: UpdateParams, options?: WriteFenceOptions): Promise<UpdateResponse> {
+    const id = requireNonEmptyString(params.id, "id");
+    if (
+      params.expected_updated_at !== undefined &&
+      (typeof params.expected_updated_at !== "number" ||
+        !Number.isFinite(params.expected_updated_at))
+    ) {
+      throw new LiteMemError(
+        "VALIDATION_ERROR",
+        "expected_updated_at must be a finite number",
+        400,
+      );
+    }
+
+    return this.writeQueue.enqueue(async () => {
+      options?.assertWriteAllowed?.();
+      this.syncVectorCacheIfExternallyModified();
+      const existingRow = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id) as
+        | RawMemoryRow
+        | undefined;
+      if (!existingRow) {
+        throw new LiteMemError("NOT_FOUND", `Memory "${id}" not found`, 404);
+      }
+
+      const prev = rowToMemory(existingRow);
+      if (existingRow.status !== "active") {
+        if (params.expected_updated_at !== undefined) {
+          throw new LiteMemError(
+            "CONFLICT",
+            `Memory "${id}" was modified concurrently (status="${existingRow.status}", expected updated_at=${params.expected_updated_at}, actual=${prev.updated_at}). Inspect 'current' and retry.`,
+            409,
+            { current: prev },
+          );
+        }
+        throw new LiteMemError(
+          "NOT_ACTIVE",
+          `Memory "${id}" is not active (status="${existingRow.status}")`,
+          409,
+          { current: prev },
+        );
+      }
+
+      if (
+        params.expected_updated_at !== undefined &&
+        prev.updated_at !== params.expected_updated_at
+      ) {
+        throw new LiteMemError(
+          "CONFLICT",
+          `Memory "${id}" was modified concurrently (expected updated_at=${params.expected_updated_at}, actual=${prev.updated_at}). Inspect 'current' and retry.`,
+          409,
+          { current: prev },
+        );
+      }
+      const nextKind = params.kind !== undefined ? assertKind(params.kind) : prev.kind;
+      const nextScope = params.scope !== undefined ? normalizeScope(params.scope) : prev.scope;
+      const nextTitle =
+        params.title !== undefined ? requireNonEmptyString(params.title, "title") : prev.title;
+      const nextAppliesWhen =
+        params.applies_when !== undefined ? params.applies_when.trim() : prev.applies_when;
+      const nextContent =
+        params.content !== undefined
+          ? requireNonEmptyString(params.content, "content")
+          : prev.content;
+      const nextKeywords = params.keywords !== undefined ? params.keywords.trim() : prev.keywords;
+      const nextOrigin = params.origin !== undefined ? assertOrigin(params.origin) : prev.origin;
+      const nextPinned = params.pinned !== undefined ? Boolean(params.pinned) : prev.pinned;
+      const nextSourceSession =
+        params.source_session !== undefined ? params.source_session.trim() : prev.source_session;
+      const reason = params.reason?.trim() || null;
+
+      const nextContentHash = computeContentHash(nextTitle, nextAppliesWhen, nextContent);
+      const embeddingInputsChanged =
+        nextKind !== prev.kind ||
+        nextScope !== prev.scope ||
+        nextTitle !== prev.title ||
+        nextAppliesWhen !== prev.applies_when ||
+        nextContent !== prev.content;
+
+      // Validate and snapshot memories to be superseded
+      const replaceIds = Array.from(
+        new Set((params.replaces ?? []).map((rid) => rid.trim()).filter((rid) => rid && rid !== id)),
+      );
+      const replaceTargets: MemoryRecord[] = [];
+      for (const rid of replaceIds) {
+        const repRow = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(rid) as
+          | RawMemoryRow
+          | undefined;
+        if (!repRow) {
+          throw new LiteMemError("REPLACE_NOT_FOUND", `Replaced memory "${rid}" not found`, 404);
+        }
+        if (repRow.status === "active") {
+          replaceTargets.push(rowToMemory(repRow));
+        }
+      }
+
+      let newVector: Float32Array | null = null;
+      const shouldReembed = embeddingInputsChanged || !this.vectorCache.get(id);
+      if (shouldReembed) {
+        const embedInput = formatEmbeddingInput({
+          kind: nextKind,
+          scope: nextScope,
+          title: nextTitle,
+          applies_when: nextAppliesWhen,
+          content: nextContent,
+        });
+        const embedResult = await this.embedSafe([embedInput]);
+        newVector = embedResult?.[0] ?? null;
+      }
+
+      this.syncVectorCacheIfExternallyModified();
+
+      let updated!: MemoryRecord;
+      let updatedRevisionId = 0;
+      const supersededIds: string[] = [];
+      const supersededRevisionIds: Record<string, number> = {};
+
+      withTransaction(this.db, () => {
+        options?.assertWriteAllowed?.();
+        // Re-verify target row inside BEGIN IMMEDIATE so cross-process commits during embedSafe are caught atomically
+        const freshRow = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id) as
+          | RawMemoryRow
+          | undefined;
+        if (!freshRow) {
+          throw new LiteMemError("NOT_FOUND", `Memory "${id}" not found`, 404);
+        }
+        const freshPrev = rowToMemory(freshRow);
+        if (freshRow.status !== "active") {
+          if (params.expected_updated_at !== undefined) {
+            throw new LiteMemError(
+              "CONFLICT",
+              `Memory "${id}" was modified concurrently (status="${freshRow.status}", expected updated_at=${params.expected_updated_at}, actual=${freshPrev.updated_at}). Inspect 'current' and retry.`,
+              409,
+              { current: freshPrev },
+            );
+          }
+          throw new LiteMemError(
+            "NOT_ACTIVE",
+            `Memory "${id}" is not active (status="${freshRow.status}")`,
+            409,
+            { current: freshPrev },
+          );
+        }
+        if (
+          params.expected_updated_at !== undefined &&
+          freshPrev.updated_at !== params.expected_updated_at
+        ) {
+          throw new LiteMemError(
+            "CONFLICT",
+            `Memory "${id}" was modified concurrently (expected updated_at=${params.expected_updated_at}, actual=${freshPrev.updated_at}). Inspect 'current' and retry.`,
+            409,
+            { current: freshPrev },
+          );
+        }
+
+        // Monotonic updated_at guarantees every update strictly advances the CAS version even within the same millisecond
+        const now = Math.max(Date.now(), freshPrev.updated_at + 1);
+        const lastConfirmedAt = Math.max(now, freshPrev.last_confirmed_at);
+        updated = {
+          ...freshPrev,
+          kind: nextKind,
+          scope: nextScope,
+          title: nextTitle,
+          applies_when: nextAppliesWhen,
+          content: nextContent,
+          keywords: nextKeywords,
+          origin: nextOrigin,
+          pinned: nextPinned,
+          content_hash: nextContentHash,
+          source_session: nextSourceSession,
+          updated_at: now,
+          last_confirmed_at: lastConfirmedAt,
+        };
+
+        this.db
+          .prepare(
+            `UPDATE memories
+             SET kind = ?, scope = ?, title = ?, applies_when = ?, content = ?, keywords = ?,
+                 origin = ?, pinned = ?, content_hash = ?, source_session = ?,
+                 updated_at = ?, last_confirmed_at = ?
+             WHERE id = ?`,
+          )
+          .run(
+            updated.kind,
+            updated.scope,
+            updated.title,
+            updated.applies_when,
+            updated.content,
+            updated.keywords,
+            updated.origin,
+            updated.pinned ? 1 : 0,
+            updated.content_hash,
+            updated.source_session,
+            updated.updated_at,
+            updated.last_confirmed_at,
+            updated.id,
+          );
+
+        this.deleteFtsRow(updated.id);
+        this.insertFtsRow(updated);
+
+        if (newVector !== null) {
+          this.upsertEmbeddingRow(updated.id, newVector, updated.content_hash, now);
+        } else if (embeddingInputsChanged) {
+          // Never keep stale vector when text/scope/kind changed and embedding failed
+          this.deleteEmbeddingRow(updated.id);
+        }
+
+        updatedRevisionId = this.insertRevisionRow(
+          updated.id,
+          "update",
+          freshPrev,
+          reason,
+          updated.source_session || null,
+          now,
+        );
+
+        for (const rep of replaceTargets) {
+          const freshRepRow = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(rep.id) as
+            | RawMemoryRow
+            | undefined;
+          if (!freshRepRow || freshRepRow.status !== "active") {
+            continue;
+          }
+          const freshRep = rowToMemory(freshRepRow);
+          const repNow = Math.max(now, freshRep.updated_at + 1);
+          this.db
+            .prepare(
+              `UPDATE memories
+               SET status = 'superseded', superseded_by = ?, updated_at = ?
+               WHERE id = ?`,
+            )
+            .run(updated.id, repNow, freshRep.id);
+          this.deleteFtsRow(freshRep.id);
+          this.deleteEmbeddingRow(freshRep.id);
+          const supRevId = this.insertRevisionRow(
+            freshRep.id,
+            "supersede",
+            freshRep,
+            reason ?? `Superseded by ${updated.id}`,
+            updated.source_session || null,
+            repNow,
+          );
+          supersededIds.push(freshRep.id);
+          supersededRevisionIds[freshRep.id] = supRevId;
+        }
+      });
+
+      // Synchronize in-memory VectorCache after successful commit
+      if (newVector !== null) {
+        this.vectorCache.set({
+          memoryId: updated.id,
+          scope: updated.scope,
+          kind: updated.kind,
+          model: this.embeddingProvider.model,
+          dim: newVector.length,
+          vector: newVector,
+        });
+      } else if (embeddingInputsChanged) {
+        this.vectorCache.delete(updated.id);
+      } else {
+        const existingVec = this.vectorCache.get(updated.id);
+        if (existingVec) {
+          this.vectorCache.set({
+            ...existingVec,
+            scope: updated.scope,
+            kind: updated.kind,
+          });
+        }
+      }
+
+      for (const sid of supersededIds) {
+        this.vectorCache.delete(sid);
+      }
+
+      return {
+        status: "updated",
+        memory: updated,
+        revision_id: updatedRevisionId,
+        superseded_ids: supersededIds,
+        ...(Object.keys(supersededRevisionIds).length > 0
+          ? { superseded_revision_ids: supersededRevisionIds }
+          : {}),
+      };
+    });
+  }
+
+  /**
+   * Soft-delete a memory in a single atomic transaction, removing it from FTS5,
+   * memory_embeddings, and the in-memory VectorCache, and recording a revision snapshot.
+   */
+  async delete(params: DeleteParams, options?: WriteFenceOptions): Promise<DeleteResponse> {
+    const id = requireNonEmptyString(params.id, "id");
+    const reason = params.reason?.trim() || null;
+    const sourceSession = params.source_session?.trim() || null;
+    if (
+      params.expected_updated_at !== undefined &&
+      (typeof params.expected_updated_at !== "number" ||
+        !Number.isFinite(params.expected_updated_at))
+    ) {
+      throw new LiteMemError(
+        "VALIDATION_ERROR",
+        "expected_updated_at must be a finite number",
+        400,
+      );
+    }
+
+    return this.writeQueue.enqueue(() => {
+      options?.assertWriteAllowed?.();
+      this.syncVectorCacheIfExternallyModified();
+
+      let deletedRevisionId = 0;
+
+      withTransaction(this.db, () => {
+        options?.assertWriteAllowed?.();
+        const existingRow = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id) as
+          | RawMemoryRow
+          | undefined;
+        if (!existingRow) {
+          throw new LiteMemError("NOT_FOUND", `Memory "${id}" not found`, 404);
+        }
+
+        const prev = rowToMemory(existingRow);
+        if (existingRow.status !== "active") {
+          if (params.expected_updated_at !== undefined) {
+            throw new LiteMemError(
+              "CONFLICT",
+              `Memory "${id}" was modified concurrently (status="${existingRow.status}", expected updated_at=${params.expected_updated_at}, actual=${prev.updated_at}). Inspect 'current' and retry.`,
+              409,
+              { current: prev },
+            );
+          }
+          throw new LiteMemError(
+            "NOT_ACTIVE",
+            `Memory "${id}" is already ${existingRow.status}`,
+            409,
+            { current: prev },
+          );
+        }
+
+        if (
+          params.expected_updated_at !== undefined &&
+          prev.updated_at !== params.expected_updated_at
+        ) {
+          throw new LiteMemError(
+            "CONFLICT",
+            `Memory "${id}" was modified concurrently (expected updated_at=${params.expected_updated_at}, actual=${prev.updated_at}). Inspect 'current' and retry.`,
+            409,
+            { current: prev },
+          );
+        }
+
+        const now = Math.max(Date.now(), prev.updated_at + 1);
+        this.db
+          .prepare("UPDATE memories SET status = 'deleted', updated_at = ? WHERE id = ?")
+          .run(now, id);
+        this.deleteFtsRow(id);
+        this.deleteEmbeddingRow(id);
+        deletedRevisionId = this.insertRevisionRow(id, "delete", prev, reason, sourceSession, now);
+      });
+
+      this.vectorCache.delete(id);
+
+      return {
+        status: "deleted",
+        id,
+        revision_id: deletedRevisionId,
+      };
+    });
+  }
+
+  /**
+   * POST /v1/bootstrap
+   * Returns active preferences for global + current_scope ordered by:
+   *   pinned DESC, scope priority (current_scope before global), origin='user' priority, updated_at DESC
+   * packed within max_tokens, plus 15-20 single-line title map items of core experience/fact in current scope.
+   */
+  bootstrap(params: BootstrapParams = {}): BootstrapResponse {
+    const scope = normalizeScope(params.scope);
+    const maxTokens = Math.max(
+      50,
+      Math.floor(params.max_tokens ?? this.config.bootstrap.defaultMaxTokens),
+    );
+    const titleMapLimit = Math.max(
+      0,
+      Math.min(50, Math.floor(params.title_map_limit ?? this.config.bootstrap.defaultTitleMapLimit)),
+    );
+
+    const prefRows = (
+      scope === "global"
+        ? this.db
+            .prepare(
+              `SELECT * FROM memories
+               WHERE status = 'active' AND kind = 'preference' AND scope = 'global'
+               ORDER BY pinned DESC,
+                        CASE WHEN origin = 'user' THEN 0 ELSE 1 END ASC,
+                        updated_at DESC`,
+            )
+            .all()
+        : this.db
+            .prepare(
+              `SELECT * FROM memories
+               WHERE status = 'active' AND kind = 'preference' AND scope IN (?, 'global')
+               ORDER BY pinned DESC,
+                        CASE WHEN scope = ? THEN 0 ELSE 1 END ASC,
+                        CASE WHEN origin = 'user' THEN 0 ELSE 1 END ASC,
+                        updated_at DESC`,
+            )
+            .all(scope, scope)
+    ) as unknown as RawMemoryRow[];
+
+    const mapRows =
+      titleMapLimit > 0
+        ? (this.db
+            .prepare(
+              `SELECT id, kind, scope, title, applies_when, source_session, updated_at
+               FROM memories
+               WHERE status = 'active' AND kind IN ('experience', 'fact') AND scope = ?
+               ORDER BY pinned DESC, updated_at DESC
+               LIMIT ?`,
+            )
+            .all(scope, titleMapLimit) as unknown as Array<{
+            id: string;
+            kind: string;
+            scope: string;
+            title: string;
+            applies_when: string;
+            source_session: string;
+            updated_at: number;
+          }>)
+        : [];
+
+    // First compute title map entries and their exact token footprint (capped to reserved budget)
+    const reservedForMap = Math.min(
+      this.config.bootstrap.titleMapReservedTokens,
+      Math.floor(maxTokens * 0.3),
+    );
+    const titleMap: TitleMapItem[] = [];
+    let mapTokens = 0;
+
+    for (const row of mapRows) {
+      const sessionSuffix = row.source_session ? ` [session=${row.source_session}]` : "";
+      const line = row.applies_when
+        ? `[${row.kind}] ${row.title} (${row.applies_when})${sessionSuffix}`
+        : `[${row.kind}] ${row.title}${sessionSuffix}`;
+      const lineTokens = estimateTokens(line);
+      if (titleMap.length > 0 && mapTokens + lineTokens > reservedForMap) {
+        break;
+      }
+      if (mapTokens + lineTokens > maxTokens) {
+        break;
+      }
+      titleMap.push({
+        id: row.id,
+        kind: row.kind as MemoryKind,
+        scope: row.scope,
+        title: row.title,
+        applies_when: row.applies_when,
+        source_session: row.source_session,
+        updated_at: Number(row.updated_at),
+      });
+      mapTokens += lineTokens;
+    }
+
+    const prefBudget = Math.max(0, maxTokens - mapTokens);
+    const preferences: MemoryRecord[] = [];
+    let prefTokens = 0;
+    let truncated = false;
+
+    for (const row of prefRows) {
+      const mem = rowToMemory(row);
+      const rendered = mem.applies_when
+        ? `${mem.title}\nWhen: ${mem.applies_when}\n${mem.content}`
+        : `${mem.title}\n${mem.content}`;
+      const tokens = estimateTokens(rendered);
+      if (prefTokens + tokens > prefBudget) {
+        truncated = true;
+        continue;
+      }
+      preferences.push(mem);
+      prefTokens += tokens;
+    }
+
+    return {
+      scope,
+      preferences,
+      title_map: titleMap,
+      included_ids: preferences.map((p) => p.id),
+      title_map_ids: titleMap.map((t) => t.id),
+      estimated_tokens: prefTokens + mapTokens,
+      truncated,
+    };
+  }
+
+  /**
+   * POST /v1/watch-candidates
+   * Pure <1ms SQLite count of active, reachable memories not in `exclude_ids`,
+   * applying the exact same scope visibility rules as default Read Watcher `search()`:
+   * - `status = 'active'`
+   * - When `scope` is repo-scoped (`scope !== "global"`): `scope IN ('global', scope)` for ALL kinds,
+   *   PLUS cross-repo `experience`/`fact` (`preference` from other repos is strictly excluded).
+   * - When `scope` is omitted or `"global"`: all active scopes & kinds are reachable.
+   */
+  countUnsurfacedCandidates(params: WatchCandidatesParams = {}): WatchCandidatesResponse {
+    const scope = normalizeScope(params.scope);
+    const isRepoScope = scope !== "global";
+
+    const totalRow = this.db
+      .prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'active'")
+      .get() as { c: number };
+    const totalActive = Number(totalRow.c);
+
+    if (totalActive === 0) {
+      return { unsurfaced_count: 0, total_active: 0 };
+    }
+
+    const excludeIds = Array.isArray(params.exclude_ids)
+      ? Array.from(
+          new Set(
+            params.exclude_ids
+              .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+              .map((id) => id.trim()),
+          ),
+        )
+      : [];
+
+    const whereParts: string[] = ["status = 'active'"];
+    const sqlParams: SQLInputValue[] = [];
+
+    if (isRepoScope) {
+      const crossKinds = Array.from(CROSS_REPO_SHARED_KINDS);
+      whereParts.push(
+        `(scope IN ('global', ?) OR kind IN (${crossKinds.map(() => "?").join(", ")}))`,
+      );
+      sqlParams.push(scope, ...crossKinds);
+    }
+
+    if (excludeIds.length > 0) {
+      if (excludeIds.length <= 900) {
+        whereParts.push(`id NOT IN (${excludeIds.map(() => "?").join(", ")})`);
+        sqlParams.push(...excludeIds);
+      } else {
+        const excludeSet = new Set(excludeIds);
+        const rows = this.db
+          .prepare(`SELECT id FROM memories WHERE ${whereParts.join(" AND ")}`)
+          .all(...sqlParams) as unknown as Array<{ id: string }>;
+        let count = 0;
+        for (const r of rows) {
+          if (!excludeSet.has(r.id)) count++;
+        }
+        return { unsurfaced_count: count, total_active: totalActive };
+      }
+    }
+
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM memories WHERE ${whereParts.join(" AND ")}`)
+      .get(...sqlParams) as { c: number };
+
+    return {
+      unsurfaced_count: Number(countRow.c),
+      total_active: totalActive,
+    };
+  }
+
+  /**
+   * POST /v1/recall
+   * Fast per-turn hybrid RAG with retrieval quality gates (no hardcoded chitchat wordlist):
+   * - Dual-channel consensus hit (BM25 + Vector with vector_score >= consensusMinVec)
+   * - OR strong vector hit (vector_score >= strongVecThreshold)
+   * - OR strong high-weight title/keyword BM25 hit (bm25_score >= strongBm25Threshold + title/keyword match coverage)
+   */
+  async recall(params: RecallParams): Promise<RecallResponse> {
+    const started = performance.now();
+    this.syncVectorCacheIfExternallyModified();
+    const query = typeof params.query === "string" ? params.query.trim() : "";
+    const limit = Math.max(
+      1,
+      Math.min(50, Math.floor(params.limit ?? this.config.recall.defaultLimit)),
+    );
+
+    if (!query) {
+      return {
+        mode: this.embeddingProvider.enabled && this.vectorCache.size > 0 ? "hybrid" : "bm25_only",
+        results: [],
+        filtered: true,
+        latency_ms: Number((performance.now() - started).toFixed(2)),
+      };
+    }
+
+    const candidateLimit = Math.max(limit * 3, 15);
+    const normalizedScope = params.scope ? normalizeScope(params.scope) : undefined;
+    const isRepoScope = normalizedScope !== undefined && normalizedScope !== "global";
+    // Workspace-agnostic (`scope` omitted or `"global"`) searches all scopes for all kinds.
+    // Repo-scoped recall uses default search mode (`include_other_scopes: undefined`):
+    // `preference` stays strictly isolated to `global + current_repo`, while `experience` & `fact`
+    // from other repos participate with soft score penalty + stricter cross-repo noise gates below.
+    const searchRes = await this.searchInternal(
+      {
+        query,
+        scope: normalizedScope,
+        ...(isRepoScope ? {} : { include_other_scopes: true }),
+        exclude_ids: params.exclude_ids,
+        limit: candidateLimit,
+      },
+      {
+        embeddingTimeoutMs: this.config.recall.embeddingTimeoutMs,
+      },
+    );
+
+    const queryTokens = extractTokenSet(query);
+    const querySegments = extractQuerySegments(query);
+    const activeCountRow = this.db
+      .prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'active'")
+      .get() as { c: number };
+    const activeCount = Number(activeCountRow.c);
+    // In tiny cold-start corpora (N <= 4), SQLite FTS5 IDF = log((N - n + 0.5)/(n + 0.5)) collapses near 0.
+    // Derive the effective BM25 threshold from runtime corpus size while still enforcing title/keyword coverage.
+    const smallCorpusIdf =
+      activeCount > 2 ? Math.max(0, Math.log((activeCount - 0.5) / 1.5)) : 0;
+    const referenceIdf = Math.log((10 - 0.5) / 1.5);
+    const effectiveBm25Threshold =
+      activeCount >= 10
+        ? this.config.recall.strongBm25Threshold
+        : this.config.recall.strongBm25Threshold * Math.min(1, smallCorpusIdf / referenceIdf);
+
+    const passed: SearchResultItem[] = [];
+
+    for (const item of searchRes.results) {
+      const isCrossRepoHit =
+        isRepoScope && item.memory.scope !== "global" && item.memory.scope !== normalizedScope;
+      // Defense-in-depth: never let another repo's preference leak into repo-scoped recall.
+      if (isCrossRepoHit && item.memory.kind === "preference") {
+        continue;
+      }
+
+      const hasBm25 = item.channels.includes("bm25");
+      const hasVector = item.channels.includes("vector");
+      const vecScore = item.vector_score ?? 0;
+      const bm25Score = item.bm25_score ?? 0;
+
+      const minConsensusVec = isCrossRepoHit
+        ? Math.max(this.config.recall.consensusMinVec, this.config.recall.crossRepoConsensusMinVec)
+        : this.config.recall.consensusMinVec;
+      const minStrongVec = isCrossRepoHit
+        ? Math.max(
+            this.config.recall.strongVecThreshold,
+            this.config.recall.crossRepoStrongVecThreshold,
+          )
+        : this.config.recall.strongVecThreshold;
+      // Keep cross-repo BM25 threshold unscaled (never scaled down to 0 on tiny/cold-start corpora)
+      // and strictly >= the local/global threshold at every corpus size.
+      const minStrongBm25 = isCrossRepoHit
+        ? Math.max(effectiveBm25Threshold, this.config.recall.crossRepoStrongBm25Threshold)
+        : effectiveBm25Threshold;
+      const minTitleCoverage = isCrossRepoHit
+        ? Math.max(
+            this.config.recall.titleKeywordMinCoverage,
+            this.config.recall.crossRepoTitleKeywordMinCoverage,
+          )
+        : this.config.recall.titleKeywordMinCoverage;
+
+      const tkTokens = hasBm25
+        ? extractTokenSet(`${item.memory.title} ${item.memory.keywords}`)
+        : null;
+      const tkSim =
+        tkTokens && queryTokens.size > 0
+          ? computeLexicalSimilarity(queryTokens, tkTokens)
+          : { jaccard: 0, overlap: 0, shared: 0 };
+      const tkQueryCoverage = queryTokens.size > 0 ? tkSim.shared / queryTokens.size : 0;
+
+      // Gate 1: Dual-channel consensus hit
+      // When lexical overlap is weak (single generic token/segment in a multi-term query, or
+      // weak body-only overlap with zero title/keyword match), require a higher vector floor
+      // (midpoint toward minStrongVec) to prevent generic single-repo boilerplate saturation.
+      let dualConsensus = false;
+      if (hasBm25 && hasVector && bm25Score > 0) {
+        let effectiveConsensusMinVec = minConsensusVec;
+        if (queryTokens.size > 0) {
+          const docTokens = extractTokenSet(
+            `${item.memory.title} ${item.memory.keywords} ${item.memory.applies_when} ${item.memory.content}`,
+          );
+          const docSim = computeLexicalSimilarity(queryTokens, docTokens);
+          const docCoverage = docSim.shared / queryTokens.size;
+          let matchedDocSegments = 0;
+          for (const seg of querySegments) {
+            for (const tok of seg.tokens) {
+              if (docTokens.has(tok)) {
+                matchedDocSegments++;
+                break;
+              }
+            }
+          }
+          const isSingleTokenOverlap = queryTokens.size >= 2 && docSim.shared <= 1;
+          const isSingleSegmentOverlap = querySegments.length >= 2 && matchedDocSegments <= 1;
+          const isWeakBodyOnlyOverlap =
+            tkSim.shared === 0 && docCoverage < 0.5 && matchedDocSegments < 3;
+          if (isSingleTokenOverlap || isSingleSegmentOverlap || isWeakBodyOnlyOverlap) {
+            effectiveConsensusMinVec =
+              minConsensusVec + Math.max(0, minStrongVec - minConsensusVec) * 0.5;
+          }
+        }
+        dualConsensus = vecScore >= effectiveConsensusMinVec;
+      }
+
+      // Gate 2: Strong vector-only hit
+      const strongVector = hasVector && vecScore >= minStrongVec;
+
+      // Gate 3: Strong high-weight title/keyword BM25 hit
+      let strongTitleKeywordBm25 = false;
+      if (hasBm25 && bm25Score >= minStrongBm25 && queryTokens.size > 0 && tkTokens) {
+        let matchedTkSegments = 0;
+        for (const seg of querySegments) {
+          for (const tok of seg.tokens) {
+            if (tkTokens.has(tok)) {
+              matchedTkSegments++;
+              break;
+            }
+          }
+        }
+        const tkSegmentCoverage =
+          querySegments.length > 0 ? matchedTkSegments / querySegments.length : 0;
+        // Use the stricter of token-level and segment-level coverage so a single expanded
+        // compound segment (e.g. `react-datepicker` -> 3 tokens) can never inflate coverage
+        // on a multi-segment query.
+        const effectiveTkCoverage = Math.min(tkQueryCoverage, tkSegmentCoverage);
+        const hasEnoughSegments =
+          querySegments.length <= 1 ? matchedTkSegments >= 1 : matchedTkSegments >= 2;
+
+        if (isCrossRepoHit) {
+          // Stricter cross-repo lexical gate: ALWAYS require unscaled crossRepoStrongBm25Threshold,
+          // >= 2 distinct matched title/keyword segments, AND effectiveTkCoverage >= crossRepoTitleKeywordMinCoverage
+          // (never allowing a cold-start, hyphenated single-term expansion, or token-count shortcut to bypass coverage).
+          strongTitleKeywordBm25 =
+            tkSim.shared >= 2 &&
+            matchedTkSegments >= 2 &&
+            effectiveTkCoverage >= minTitleCoverage;
+        } else {
+          const meetsColdStartGuard =
+            activeCount > 2 || matchedTkSegments >= 2 || effectiveTkCoverage === 1;
+          strongTitleKeywordBm25 =
+            hasEnoughSegments &&
+            meetsColdStartGuard &&
+            ((tkSim.shared >= 1 && effectiveTkCoverage >= minTitleCoverage) ||
+              (matchedTkSegments >= 4 && tkSegmentCoverage >= 0.4) ||
+              (tkSim.shared >= 2 &&
+                matchedTkSegments >= 2 &&
+                bm25Score >= this.config.recall.strongBm25Threshold * 1.5));
+        }
+      }
+
+      if (dualConsensus || strongVector || strongTitleKeywordBm25) {
+        passed.push(item);
+        if (passed.length >= limit) break;
+      }
+    }
+
+    return {
+      mode: searchRes.mode,
+      results: passed,
+      filtered: passed.length === 0,
+      latency_ms: Number((performance.now() - started).toFixed(2)),
+    };
+  }
+
+  /**
+   * Rebuild FTS5 index and (unless fts_only=true) vector embeddings for all active memories.
+   */
+  async reindex(params: ReindexParams = {}): Promise<ReindexResponse> {
+    const force = Boolean(params.force);
+    const ftsOnly = Boolean(params.fts_only);
+
+    return this.writeQueue.enqueue(async () => {
+      let ftsIndexed = 0;
+      let toEmbed: MemoryRecord[] = [];
+      let embeddingsSkipped = 0;
+
+      // Step 1: Rebuild FTS5 strictly from LIVE active rows read inside BEGIN IMMEDIATE,
+      // purge orphaned embeddings, and snapshot the initial embedding worklist atomically.
+      withTransaction(this.db, () => {
+        const liveRows = this.db
+          .prepare("SELECT * FROM memories WHERE status = 'active' ORDER BY created_at ASC")
+          .all() as unknown as RawMemoryRow[];
+        const activeMemories = liveRows.map(rowToMemory);
+        ftsIndexed = activeMemories.length;
+
+        this.db.exec("DELETE FROM memories_fts;");
+        for (const mem of activeMemories) {
+          this.insertFtsRow(mem);
+        }
+        this.db.exec(
+          "DELETE FROM memory_embeddings WHERE memory_id NOT IN (SELECT id FROM memories WHERE status = 'active');",
+        );
+
+        if (!ftsOnly && this.embeddingProvider.enabled && activeMemories.length > 0) {
+          const existingEmbRows = this.db
+            .prepare("SELECT memory_id, model, content_hash FROM memory_embeddings")
+            .all() as unknown as Array<{ memory_id: string; model: string; content_hash: string }>;
+          const existingMap = new Map(existingEmbRows.map((r) => [r.memory_id, r]));
+
+          for (const mem of activeMemories) {
+            const existing = existingMap.get(mem.id);
+            if (
+              !force &&
+              existing &&
+              existing.model === this.embeddingProvider.model &&
+              existing.content_hash === mem.content_hash
+            ) {
+              embeddingsSkipped++;
+            } else {
+              toEmbed.push(mem);
+            }
+          }
+        }
+      });
+
+      let embeddingsUpdated = 0;
+      let embeddingsFailed = 0;
+      let mode: RetrievalMode = "bm25_only";
+
+      // Step 2: Embed batches outside DB lock, then verify each row is STILL unchanged inside
+      // BEGIN IMMEDIATE before upserting so concurrent updates can never be clobbered by stale vectors.
+      if (!ftsOnly && this.embeddingProvider.enabled) {
+        const batchSize = Math.max(1, this.config.embedding.batchSize);
+        let anySuccess = embeddingsSkipped > 0;
+        const maxPasses = 3; // initial pass + up to 2 bounded follow-up passes for rows mutated mid-embed
+        let passQueue = toEmbed;
+
+        for (let pass = 0; pass < maxPasses && passQueue.length > 0; pass++) {
+          const nextPassMap = new Map<string, MemoryRecord>();
+
+          for (let i = 0; i < passQueue.length; i += batchSize) {
+            const batch = passQueue.slice(i, i + batchSize);
+            const inputs = batch.map((m) => formatEmbeddingInput(m));
+            const vectors = await this.embedSafe(inputs);
+            if (!vectors || vectors.length !== batch.length) {
+              embeddingsFailed += batch.length;
+              continue;
+            }
+            const now = Date.now();
+            withTransaction(this.db, () => {
+              for (let j = 0; j < batch.length; j++) {
+                const snap = batch[j]!;
+                const vec = vectors[j]!;
+                const liveRow = this.db
+                  .prepare("SELECT * FROM memories WHERE id = ?")
+                  .get(snap.id) as RawMemoryRow | undefined;
+
+                if (!liveRow || liveRow.status !== "active") {
+                  // Row was concurrently deleted/superseded -> never write a stale embedding
+                  this.deleteEmbeddingRow(snap.id);
+                  continue;
+                }
+
+                const unchanged =
+                  liveRow.content_hash === snap.content_hash &&
+                  Number(liveRow.updated_at) === snap.updated_at &&
+                  liveRow.kind === snap.kind &&
+                  liveRow.scope === snap.scope;
+
+                if (unchanged) {
+                  this.upsertEmbeddingRow(snap.id, vec, snap.content_hash, now);
+                  embeddingsUpdated++;
+                  anySuccess = true;
+                  continue;
+                }
+
+                // Row changed concurrently during embedSafe()! Never overwrite with stale vector.
+                // Check whether the concurrent writer already committed a fresh embedding for the new content.
+                const curEmb = this.db
+                  .prepare("SELECT model, content_hash FROM memory_embeddings WHERE memory_id = ?")
+                  .get(snap.id) as { model: string; content_hash: string } | undefined;
+                if (
+                  curEmb &&
+                  curEmb.model === this.embeddingProvider.model &&
+                  curEmb.content_hash === liveRow.content_hash
+                ) {
+                  embeddingsSkipped++;
+                  anySuccess = true;
+                } else {
+                  if (curEmb && curEmb.content_hash !== liveRow.content_hash) {
+                    this.deleteEmbeddingRow(snap.id);
+                  }
+                  nextPassMap.set(snap.id, rowToMemory(liveRow));
+                }
+              }
+            });
+          }
+
+          passQueue = Array.from(nextPassMap.values());
+        }
+
+        if (anySuccess) {
+          mode = "hybrid";
+        }
+      }
+
+      // Record data_version BEFORE reloading VectorCache so any external commit during load is detected next time
+      this.lastDataVersion = this.readDataVersion();
+      this.loadVectorCacheFromDb();
+
+      if (!ftsOnly && this.embeddingProvider.enabled && this.vectorCache.size > 0) {
+        mode = "hybrid";
+      }
+
+      return {
+        fts_indexed: ftsIndexed,
+        embeddings_updated: embeddingsUpdated,
+        embeddings_skipped: embeddingsSkipped,
+        embeddings_failed: embeddingsFailed,
+        vector_cache_size: this.vectorCache.size,
+        mode,
+      };
+    });
+  }
+
+  health(): HealthResponse {
+    this.syncVectorCacheIfExternallyModified();
+    const totalRow = this.db.prepare("SELECT COUNT(*) AS c FROM memories").get() as { c: number };
+    const activeRow = this.db
+      .prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'active'")
+      .get() as { c: number };
+    const embRow = this.db.prepare("SELECT COUNT(*) AS c FROM memory_embeddings").get() as {
+      c: number;
+    };
+
+    return {
+      status: "ok",
+      total_memories: Number(totalRow.c),
+      active_memories: Number(activeRow.c),
+      active_embeddings: Number(embRow.c),
+      vector_cache_size: this.vectorCache.size,
+      embedding_model: this.embeddingProvider.model,
+      embedding_enabled: this.embeddingProvider.enabled,
+      db_path: this.config.dbPath,
+      uptime_ms: Date.now() - this.startedAt,
+    };
+  }
+
+  stats(): StatsResponse {
+    this.syncVectorCacheIfExternallyModified();
+    const byStatus: Record<string, number> = {};
+    for (const row of this.db
+      .prepare("SELECT status, COUNT(*) AS c FROM memories GROUP BY status")
+      .all() as unknown as Array<{ status: string; c: number }>) {
+      byStatus[row.status] = Number(row.c);
+    }
+
+    const byKind: Record<string, number> = {};
+    for (const row of this.db
+      .prepare("SELECT kind, COUNT(*) AS c FROM memories WHERE status = 'active' GROUP BY kind")
+      .all() as unknown as Array<{ kind: string; c: number }>) {
+      byKind[row.kind] = Number(row.c);
+    }
+
+    const byScope: Record<string, number> = {};
+    for (const row of this.db
+      .prepare("SELECT scope, COUNT(*) AS c FROM memories WHERE status = 'active' GROUP BY scope")
+      .all() as unknown as Array<{ scope: string; c: number }>) {
+      byScope[row.scope] = Number(row.c);
+    }
+
+    const embeddingModels: Record<string, number> = {};
+    for (const row of this.db
+      .prepare("SELECT model, COUNT(*) AS c FROM memory_embeddings GROUP BY model")
+      .all() as unknown as Array<{ model: string; c: number }>) {
+      embeddingModels[row.model] = Number(row.c);
+    }
+
+    const totalRow = this.db.prepare("SELECT COUNT(*) AS c FROM memories").get() as { c: number };
+    const embRow = this.db.prepare("SELECT COUNT(*) AS c FROM memory_embeddings").get() as {
+      c: number;
+    };
+    const revRow = this.db.prepare("SELECT COUNT(*) AS c FROM memory_revisions").get() as {
+      c: number;
+    };
+
+    let dbSizeBytes = 0;
+    if (this.config.dbPath !== ":memory:" && !this.config.dbPath.startsWith("file:")) {
+      try {
+        dbSizeBytes = fs.statSync(this.config.dbPath).size;
+      } catch {
+        dbSizeBytes = 0;
+      }
+    }
+
+    return {
+      db_path: this.config.dbPath,
+      db_size_bytes: dbSizeBytes,
+      total_memories: Number(totalRow.c),
+      by_status: byStatus,
+      by_kind: byKind,
+      by_scope: byScope,
+      active_embeddings: Number(embRow.c),
+      embedding_models: embeddingModels,
+      revisions_count: Number(revRow.c),
+    };
+  }
+
+  async list(params: ListParams = {}): Promise<ListResponse> {
+    const limit = Math.max(1, Math.min(200, Math.floor(params.limit ?? 20)));
+    const offset = Math.max(0, Math.floor(params.offset ?? 0));
+
+    if (params.query && params.query.trim().length > 0) {
+      const searchRes = await this.search({
+        query: params.query.trim(),
+        scope: params.scope,
+        kinds: params.kind ? [assertKind(params.kind)] : undefined,
+        include_other_scopes: !params.scope,
+        limit: limit + offset,
+      });
+      const sliced = searchRes.results.slice(offset, offset + limit).map((r) => r.memory);
+      return {
+        total: searchRes.results.length,
+        limit,
+        offset,
+        items: sliced,
+      };
+    }
+
+    const whereParts: string[] = [];
+    const sqlParams: SQLInputValue[] = [];
+
+    if (params.status) {
+      whereParts.push("status = ?");
+      sqlParams.push(assertStatus(params.status));
+    } else {
+      whereParts.push("status = 'active'");
+    }
+
+    if (params.scope) {
+      whereParts.push("scope = ?");
+      sqlParams.push(normalizeScope(params.scope));
+    }
+
+    if (params.kind) {
+      whereParts.push("kind = ?");
+      sqlParams.push(assertKind(params.kind));
+    }
+
+    const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM memories ${whereClause}`)
+      .get(...sqlParams) as { c: number };
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memories ${whereClause}
+         ORDER BY pinned DESC, updated_at DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...sqlParams, limit, offset) as unknown as RawMemoryRow[];
+
+    return {
+      total: Number(countRow.c),
+      limit,
+      offset,
+      items: rows.map(rowToMemory),
+    };
+  }
+}

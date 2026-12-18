@@ -1,0 +1,604 @@
+import type {
+  BootstrapResponse,
+  CreateParams,
+  CreateResponse,
+  DeleteParams,
+  DeleteResponse,
+  HealthResponse,
+  ListSessionRevisionsResponse,
+  MemoryKind,
+  MemoryRecord,
+  RecallResponse,
+  SearchParams,
+  SearchResponse,
+  SessionRevisionItem,
+  UpdateParams,
+  UpdateResponse,
+  WatchCandidatesParams,
+  WatchCandidatesResponse,
+  WriterLeaseAcquireParams,
+  WriterLeaseAcquireResponse,
+  WriterLeaseReleaseResponse,
+  WriterLeaseRenewResponse,
+} from "../../src/types.ts";
+
+export type {
+  BootstrapResponse,
+  CreateParams,
+  CreateResponse,
+  DeleteParams,
+  DeleteResponse,
+  HealthResponse,
+  ListSessionRevisionsResponse,
+  MemoryKind,
+  MemoryRecord,
+  RecallResponse,
+  SearchParams,
+  SearchResponse,
+  SessionRevisionItem,
+  UpdateParams,
+  UpdateResponse,
+  WatchCandidatesParams,
+  WatchCandidatesResponse,
+  WriterLeaseAcquireParams,
+  WriterLeaseAcquireResponse,
+  WriterLeaseReleaseResponse,
+  WriterLeaseRenewResponse,
+};
+
+/** Three strictly isolated tool-execution roles per DESIGN.md §4.1. */
+export type AdapterRole = "main" | "fork_read_watcher" | "fork_write_extractor";
+
+/**
+ * Dual-Mode Sidecar routing strategy:
+ * - `"auto"`: route models matching `parallelShadowModelPatterns` (e.g. Gemini) to
+ *   the persistent append-only Parallel Shadow Memory Agent, and keep shared-prefix Fork
+ *   for prefix-sharing models (e.g. GPT-6).
+ * - `"fork"`: force shared-prefix Fork for all models.
+ * - `"parallel_shadow"`: force persistent Parallel Shadow Memory Agent for all models.
+ */
+export type SidecarMode = "auto" | "fork" | "parallel_shadow";
+
+export type ResolvedSidecarRoute =
+  | { readonly mode: "fork" }
+  | {
+      readonly mode: "parallel_shadow";
+      readonly provider: string;
+      readonly model: string;
+      readonly reasoningEffort?: string;
+    };
+
+export const LITEMEM_TOOL_NAMES = [
+  "memory_search",
+  "trigger_memory_update",
+  "memory_create",
+  "memory_update",
+  "memory_delete",
+] as const;
+
+export type LiteMemToolName = (typeof LITEMEM_TOOL_NAMES)[number];
+
+export const LITEMEM_WRITE_TOOL_NAMES: readonly LiteMemToolName[] = [
+  "memory_create",
+  "memory_update",
+  "memory_delete",
+] as const;
+
+export const LITEMEM_MESSAGE_SOURCE_KIND = "litemem-memory" as const;
+export const LITEMEM_SESSION_ACTIVITY_PATH = "/api/local/litemem-memory/session-activity" as const;
+export const LITEMEM_SESSION_ACTIVITY_STREAM_PATH =
+  "/api/local/litemem-memory/session-activity/stream" as const;
+
+export interface DshTextBlock {
+  readonly type: "text";
+  readonly text: string;
+}
+
+export interface DshReasoningBlock {
+  readonly type: "reasoning";
+  readonly text: string;
+}
+
+export interface DshToolCallBlock {
+  readonly type: "tool-call";
+  readonly id: string;
+  readonly name: string;
+  readonly arguments: string;
+}
+
+export interface DshGenericBlock {
+  readonly type: string;
+  readonly [key: string]: unknown;
+}
+
+export type DshContentBlock =
+  | DshTextBlock
+  | DshReasoningBlock
+  | DshToolCallBlock
+  | DshGenericBlock;
+
+export interface DshMessage {
+  readonly id?: string;
+  readonly role: "system" | "developer" | "user" | "assistant" | "tool";
+  readonly content: readonly DshContentBlock[];
+  readonly source?: Record<string, unknown>;
+  readonly isError?: boolean;
+  readonly toolCallId?: string;
+  readonly callId?: string;
+}
+
+export interface DshToolSchema {
+  readonly deferLoading?: true;
+  readonly name: string;
+  readonly description: string;
+  readonly parameters: Record<string, unknown>;
+}
+
+export interface DshToolOutputDefinition {
+  readonly schema: Record<string, unknown>;
+  render(args: unknown, value: unknown): DshContentBlock[];
+}
+
+export interface DshToolRunContext {
+  readonly callId?: string;
+  readonly agent?: DshAgentLike;
+  readonly signal?: AbortSignal;
+}
+
+export interface DshToolDefinition extends DshToolSchema {
+  readonly environment?: "bound" | "explicit" | "independent";
+  readonly timeoutMs?: number;
+  readonly output: DshToolOutputDefinition;
+  isConcurrencySafe?(args: unknown): boolean;
+  execute(args: unknown, exec: DshToolRunContext): Promise<unknown>;
+}
+
+export interface DshLlmCallConfig {
+  readonly provider: string;
+  readonly model: string;
+  readonly reasoningEffort?: string;
+  readonly temperature?: number;
+  readonly maxTokens?: number;
+}
+
+export interface DshEpochHeader {
+  readonly config: DshLlmCallConfig;
+  readonly tools?: readonly DshToolSchema[];
+}
+
+export interface DshGenerateOptions {
+  readonly provider: string;
+  readonly model: string;
+  readonly reasoningEffort?: string;
+  readonly messages: readonly DshMessage[];
+  readonly system?: string;
+  readonly tools?: readonly DshToolSchema[];
+  readonly toolHistory?: unknown;
+  readonly temperature?: number;
+  readonly maxTokens?: number;
+  readonly signal?: AbortSignal;
+  readonly sessionId?: string;
+  readonly purpose?: string;
+}
+
+export type DshStreamChunk =
+  | { readonly type: "block-start"; readonly index: number; readonly blockType: string }
+  | { readonly type: "text-delta"; readonly index: number; readonly text: string }
+  | { readonly type: "reasoning-delta"; readonly index: number; readonly text: string }
+  | {
+      readonly type: "tool-call-delta";
+      readonly index: number;
+      readonly id: string;
+      readonly name?: string;
+      readonly argumentsDelta: string;
+    }
+  | { readonly type: "block-end"; readonly index: number; readonly block: DshContentBlock }
+  | { readonly type: "usage"; readonly usage: Record<string, unknown> }
+  | {
+      readonly type: "finish";
+      readonly reason: { readonly kind: string; readonly failure?: { readonly message?: string; readonly code?: string } };
+      readonly replayState?: unknown;
+    };
+
+export interface DshModelContextInfo {
+  readonly contextWindow?: number;
+  readonly maxInputTokens?: number;
+  readonly maxPromptTokens?: number;
+  readonly maxOutputTokens?: number;
+}
+
+export interface DshModelReasoningEffortInfo {
+  readonly id: string;
+  readonly name?: string;
+  readonly description?: string;
+}
+
+export interface DshModelReasoningInfo {
+  readonly efforts?: readonly (string | DshModelReasoningEffortInfo)[];
+  readonly defaultEffort?: string;
+}
+
+export interface DshResolvedModelInfo {
+  readonly provider?: string;
+  readonly id?: string;
+  readonly context?: DshModelContextInfo;
+  readonly contextWindow?: number;
+  readonly maxInputTokens?: number;
+  readonly maxPromptTokens?: number;
+  readonly maxOutputTokens?: number;
+  readonly defaultMaxTokens?: number;
+  readonly maxTokens?: number;
+  /** DSH `LlmResolvedModelInfo.reasoning` metadata when exposed by the adapter. */
+  readonly reasoning?: DshModelReasoningInfo | boolean;
+  /** Optional flat reasoning efforts map or list (e.g. pi-ai / custom model catalog entries). */
+  readonly reasoningEfforts?:
+    | readonly (string | DshModelReasoningEffortInfo)[]
+    | Readonly<Record<string, unknown>>;
+}
+
+export interface DshObservedUsage {
+  readonly inputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheWriteTokens: number;
+  readonly outputTokens: number;
+  readonly totalTokens: number;
+  /**
+   * Effective full prompt size reported for the latest LLM round.
+   * In DSH `TokenUsage`, `inputTokens`, `cacheReadTokens`, and `cacheWriteTokens`
+   * are disjoint, so `promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens`
+   * (or the provider's inclusive prompt total when reported that way).
+   */
+  readonly promptTokens: number;
+}
+
+export interface DshLlmLike {
+  stream(options: DshGenerateOptions): AsyncIterable<DshStreamChunk>;
+  /**
+   * Optional DSH `LlmRuntime.resolveModelInfo(provider, model, signal)` hook used
+   * to derive dynamic model context limits at runtime without hardcoded numbers.
+   */
+  resolveModelInfo?(
+    provider: string,
+    model: string,
+    signal?: AbortSignal,
+  ): Promise<DshResolvedModelInfo | undefined>;
+  /** Optional lighter model-limits hook for custom hosts or tests. */
+  getModelLimits?(
+    provider: string,
+    model: string,
+    signal?: AbortSignal,
+  ): Promise<DshResolvedModelInfo | undefined> | DshResolvedModelInfo | undefined;
+}
+
+export interface DshSessionHeader {
+  readonly cwd?: string;
+  readonly origin?: string;
+  readonly [key: string]: unknown;
+}
+
+export interface DshSessionEvent {
+  readonly type: string;
+  readonly seq?: number;
+  readonly time?: number;
+  readonly data?: Record<string, unknown>;
+}
+
+export interface DshSessionLike {
+  readonly id: string;
+  readonly header?: DshSessionHeader;
+  readonly seq?: number;
+  deriveMessages(): readonly DshMessage[];
+  requestHeader?(): DshEpochHeader | undefined;
+  toolHistory?(): unknown;
+}
+
+export interface DshAgentLike {
+  readonly id?: string;
+  readonly status?: "idle" | "running";
+  readonly options?: {
+    readonly provider?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+    readonly maxTokens?: number;
+  };
+  readonly session: DshSessionLike;
+  readonly model?: {
+    current?(): Readonly<{ provider: string; model: string; reasoningEffort?: string }> | undefined;
+  };
+  readonly ctx?: DshContextLike;
+  inject(message: DshMessage): void;
+}
+
+export interface DshPreStepPayload {
+  readonly agent: DshAgentLike;
+  readonly messages: DshMessage[];
+  readonly turn?: number;
+  readonly step?: number;
+  readonly signal: AbortSignal;
+  readonly modelSelection?: Readonly<{ provider: string; model: string; reasoningEffort?: string }>;
+}
+
+export type DshPreStepDecision =
+  | { readonly kind: "reject" }
+  | { readonly kind: "enter"; messages: DshMessage[]; readonly startsRequestSeries?: true };
+
+export interface DshToolExecution {
+  readonly callId?: string;
+  readonly name: string;
+  readonly arguments: unknown;
+  readonly agent?: DshAgentLike;
+  readonly signal?: AbortSignal;
+}
+
+export type DshPreToolDecision =
+  | { readonly kind: "allow" }
+  | { readonly kind: "deny"; readonly reason: string }
+  | { readonly kind: "cancel"; readonly reason?: string };
+
+export interface DshToolsServiceLike {
+  register(tool: DshToolDefinition): () => void;
+  getAll?(scope?: unknown): readonly DshToolDefinition[];
+}
+
+export interface DshLoggerLike {
+  debug?(message: string): void;
+  info?(message: string): void;
+  warn?(message: string): void;
+  error?(message: string): void;
+}
+
+export interface DshFetchRouteDefinition {
+  readonly path: string;
+  readonly methods: readonly string[];
+  readonly requestBody?: "buffered" | "stream";
+  fetch(request: Request): Promise<Response> | Response;
+}
+
+export interface DshConnectionLike {
+  readonly fetch?: {
+    register(route: DshFetchRouteDefinition): (() => unknown) | void;
+  };
+}
+
+export interface DshContextLike {
+  readonly tools?: DshToolsServiceLike;
+  readonly llm?: DshLlmLike;
+  readonly logger?: DshLoggerLike;
+  readonly connection?: DshConnectionLike;
+  get?(name: string): unknown;
+  inject?(
+    services: readonly string[],
+    callback: (scope: DshContextLike) => (() => unknown) | void,
+  ): { dispose?(): void } | void;
+  on(event: string, listener: (...args: any[]) => any, options?: { prepend?: boolean }): (() => void) | void;
+  effect?(callback: () => (() => unknown) | void, label?: string): (() => void) | void;
+}
+
+/**
+ * Runtime configuration for the LiteMem DSH adapter plugin.
+ * Reasoning policy defaults strictly to "inherit_main_effort" per Step 0 KV-Cache probe (t2).
+ */
+export interface LiteMemDshConfig {
+  /** LiteMem HTTP+MCP daemon base URL. Default: http://127.0.0.1:1940 */
+  baseUrl: string;
+  /** HTTP request timeout in ms for LiteMem calls. Default: 5000 */
+  httpTimeoutMs: number;
+  /** Skip memory hooks for subagent child sessions. Default: true */
+  skipSubagentSessions: boolean;
+  /**
+   * Directories whose sessions run in read-only memory mode (full read path with `global`
+   * scope; automatic and explicit write paths disabled).
+   * Default: `[join(DSH_HOME || ~/.dsh, "temp-workspaces")]`.
+   * Overridable via config or `LITEMEM_READ_ONLY_DIRS` (path-delimiter-separated; empty string disables).
+   */
+  readOnlyDirectories: readonly string[];
+  /** Bootstrap token budget. Default: 1200 */
+  bootstrapMaxTokens: number;
+  /** Bootstrap title map limit. Default: 18 */
+  bootstrapTitleMapLimit: number;
+  /** Max items per /v1/recall injection. Default: 5 */
+  recallLimit: number;
+  /** Mid-turn Fork Read Watcher cadence in tool steps (DESIGN.md §4.2: default K=4). */
+  readWatcherStepInterval: number;
+  /** Max tool-call rounds inside Fork Read Watcher. Default: 3 */
+  readWatcherMaxRounds: number;
+  /** Max items injected by a single Fork Read Watcher run. Default: 3 */
+  readWatcherMaxSelected: number;
+  /** Timeout for a Fork Read Watcher LLM run in ms. Default: 25000 */
+  readWatcherTimeoutMs: number;
+  /** Max tool-call rounds inside Fork Write Extractor. Default: 5 */
+  writeExtractorMaxRounds: number;
+  /** Timeout for a Fork Write Extractor LLM run in ms. Default: 45000 */
+  writeExtractorTimeoutMs: number;
+  /** Server-side exclusive Writer Lease TTL in ms. Default: 60000 */
+  writerLeaseTtlMs: number;
+  /** Max time to wait in FIFO queue for server-side Writer Lease in ms. Default: 30000 */
+  writerLeaseWaitMs: number;
+  /** TurnEnd throttle: min user turns since cursor. Default: 5 (DESIGN.md §4.3) */
+  writeThrottleUserTurns: number;
+  /** Idle timer after turn/end in ms (DESIGN.md §4.3: 1 hour; default 3_600_000 ms). */
+  idleFlushMs: number;
+  /**
+   * Reasoning effort policy for Fork calls.
+   * Per Step 0 KV-Cache probe (artifacts/kv-cache-probe.json), lowering effort to `low`
+   * drops KV-cache hit rate to 0% on both gemini-4-neon and gpt-6.3-astra (and evicts
+   * the main `high` cache on gemini-4-neon). Therefore MUST default to "inherit_main_effort".
+   */
+  forkReasoningPolicy: "inherit_main_effort";
+  /**
+   * Dual-Mode Sidecar routing strategy (`"auto"` | `"fork"` | `"parallel_shadow"`).
+   * Default: `"auto"`.
+   */
+  sidecarMode: SidecarMode;
+  /**
+   * Case-insensitive substring patterns matched against `snapshot.model` when
+   * `sidecarMode === "auto"`. Default: `["gemini"]`.
+   */
+  parallelShadowModelPatterns: readonly string[];
+  /**
+   * Optional provider override for Parallel Shadow Memory Agent.
+   * Defaults to `snapshot.provider`.
+   */
+  shadowProvider?: string;
+  /**
+   * Optional model override for Parallel Shadow Memory Agent (env: `LITEMEM_SHADOW_MODEL`).
+   * Defaults to `"gemini-4-hydrogen"` when resolved provider is `github-copilot-live`
+   * or `github-copilot`, otherwise inherits `snapshot.model`.
+   */
+  shadowModel?: string;
+  /**
+   * Optional reasoningEffort override for Parallel Shadow Memory Agent
+   * (env: `LITEMEM_SHADOW_REASONING_EFFORT`). Defaults to `"medium"` when routing to
+   * Copilot's `gemini-4-hydrogen`, otherwise inherits `snapshot.reasoningEffort`.
+   * Automatically omitted when `resolveModelInfo` reports the model does not support the
+   * requested effort (or declares no reasoning efforts), and retried once without
+   * `reasoningEffort` on `UNSUPPORTED_REASONING_EFFORT` before any write tool runs.
+   */
+  shadowReasoningEffort?: string;
+  /**
+   * Optional explicit override for Parallel Shadow's effective input token budget
+   * (env: `LITEMEM_SHADOW_MAX_CONTEXT_TOKENS`). When omitted, Shadow derives the
+   * budget dynamically at runtime from host model metadata (`maxInputTokens ??
+   * max(1, contextWindow - maxOutputTokens)`).
+   */
+  shadowMaxContextTokens?: number;
+  /**
+   * High-watermark ratio of Shadow's effective input budget that triggers proactive
+   * two-tier self-compaction. Default: `0.75` (clamped safely to `(0, 1)`).
+   */
+  shadowCompactionTriggerRatio: number;
+  /**
+   * Post-compaction target ratio of Shadow's effective input budget.
+   * Default: `0.50` (clamped safely to strictly `< shadowCompactionTriggerRatio`).
+   */
+  shadowCompactionTargetRatio: number;
+  /**
+   * Optional positive predicate identifying genuine DSH AgentLoop main requests.
+   * When omitted, the adapter dynamically resolves `@deepseek-ai/dsh-llm`'s
+   * `isAgentLoopRequest` if installed in the host runtime, or falls back to a
+   * strict positive structural check (purpose unset, system unset, sessionId match,
+   * all 5 unified LiteMem tools present).
+   */
+  isAgentLoopRequest?: (options: DshGenerateOptions) => boolean;
+  /**
+   * Optional path for persisting out-of-band per-turn write attribution JSON across
+   * DSH Host restarts (`LITEMEM_ACTIVITY_STORE_PATH`). Pass `""` or `null` to keep
+   * activity strictly in-memory. Never injected into LLM `messages[]`.
+   */
+  activityStorePath?: string | null;
+  /** Clock function override (for deterministic tests). */
+  now: () => number;
+}
+
+export type PartialLiteMemDshConfig = Partial<LiteMemDshConfig>;
+
+export type WriteTriggerReason =
+  | "explicit_tool"
+  | "turn_end_throttle"
+  | "idle_timer"
+  | "pre_compact"
+  | "session_end";
+
+export interface WriteMutationRecord {
+  readonly action: "create" | "update" | "supersede" | "delete";
+  readonly id: string;
+  readonly revisionId?: number;
+  readonly kind?: MemoryKind;
+  readonly scope?: string;
+  readonly title?: string;
+  readonly content?: string;
+  readonly reason?: string;
+}
+
+/**
+ * Slim tool summary returned to the Main Agent for `trigger_memory_update()`.
+ * MUST NEVER contain full memory bodies or `mutations[]` (delivered strictly
+ * out-of-band to the Host activity tracker so LLM context / KV-cache stays clean).
+ */
+export interface WriteExtractionSummary {
+  status: "completed" | "skipped" | "error";
+  reason: WriteTriggerReason;
+  createdIds: string[];
+  updatedIds: string[];
+  supersededIds: string[];
+  deletedIds: string[];
+  toolCallsExecuted: number;
+  cursorAdvancedTo: number;
+  summary: string;
+  error?: string;
+}
+
+export type TurnReadSource = "bootstrap" | "recall" | "fork-watcher" | "memory_search";
+
+export interface TurnReadActivityItem {
+  readonly source: TurnReadSource;
+  readonly id: string;
+  readonly kind?: MemoryKind;
+  readonly scope?: string;
+  readonly title: string;
+  readonly appliesWhen?: string;
+  readonly content?: string;
+  readonly score?: number;
+  readonly query?: string;
+  readonly isTitleMap?: boolean;
+  readonly timestamp: number;
+}
+
+export interface TurnWriteActivityItem {
+  readonly triggerReason: WriteTriggerReason | "revision";
+  readonly action: "create" | "update" | "supersede" | "delete";
+  readonly id: string;
+  readonly revisionId?: number;
+  readonly kind?: MemoryKind;
+  readonly scope?: string;
+  readonly title?: string;
+  readonly content?: string;
+  readonly reason?: string;
+  readonly timestamp: number;
+}
+
+export interface TurnMemoryActivity {
+  readonly turn: number;
+  readonly reads: readonly TurnReadActivityItem[];
+  readonly writes: readonly TurnWriteActivityItem[];
+  readonly updatedAt: number;
+}
+
+export interface SessionMemoryActivityResponse {
+  readonly ok: true;
+  readonly sessionId: string;
+  readonly turns: readonly TurnMemoryActivity[];
+  readonly unattributedWrites: readonly TurnWriteActivityItem[];
+  readonly updatedAt: number;
+}
+
+export interface ReadWatcherResult {
+  turnEpoch: number;
+  selectedIds: string[];
+  rejectedIds: string[];
+  memories: MemoryRecord[];
+  toolCallsExecuted: number;
+}
+
+export interface ForkRequestSnapshot {
+  readonly provider: string;
+  readonly model: string;
+  readonly reasoningEffort?: string;
+  readonly tools: readonly DshToolSchema[];
+  readonly toolHistory?: unknown;
+  readonly temperature?: number;
+  readonly maxTokens?: number;
+  readonly sessionId: string;
+  readonly messages?: readonly DshMessage[];
+}
+
+export interface FrozenExtractionInput {
+  readonly generation: number;
+  readonly prefixMessages: readonly DshMessage[];
+  readonly truncatedMessages: readonly DshMessage[];
+  readonly snapshot: ForkRequestSnapshot;
+  readonly scope: string;
+  readonly targetSeq: number;
+  readonly cursorFromMessageIndex: number;
+  readonly turnsDelta: number;
+}

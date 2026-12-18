@@ -1,0 +1,47 @@
+{
+  "name": "@local/dsh-litemem-memory",
+  "version": "0.1.0",
+  "description": "LiteMem Fork Watcher & Single-Writer memory adapter plugin with per-turn Web UI visibility for DeepSeek Harness (DSH)",
+  "type": "module",
+  "icon": "./icon.svg",
+  "main": "./index.ts",
+  "exports": {
+    ".": "./index.ts",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "*.ts",
+    "client.js",
+    "cordis.patch.yml",
+    "icon.svg"
+  ],
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-chat"
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "litemem",
+    "memory",
+    "fork-watcher",
+    "kv-cache"
+  ],
+  "license": "MIT"
+}

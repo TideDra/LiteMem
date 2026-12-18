@@ -1,0 +1,282 @@
+#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+import { runMcpStdio } from "./mcp-stdio.ts";
+import { startHttpServer } from "./server.ts";
+import { MemoryStore } from "./store.ts";
+import type { MemoryKind, MemoryStatus, PartialLiteMemConfig } from "./types.ts";
+
+const HELP_TEXT = `LiteMem — Minimal local-first personal memory service
+
+Usage:
+  litemem <command> [options]
+
+Commands:
+  serve       Start local HTTP + Streamable HTTP MCP server (default 127.0.0.1:1940)
+  mcp-stdio   Run MCP over stdio (local SQLite or --url HTTP proxy)
+  reindex     Rebuild FTS5 and vector embedding indexes for active memories
+  stats       Show database statistics
+  list        List or search memories with pagination
+
+Common Options:
+  --db <path>                SQLite database path (env: LITEMEM_DB_PATH)
+  --embedding-url <url>      OpenAI-compatible /v1 base URL (env: LITEMEM_EMBEDDING_URL)
+  --embedding-model <model>  Embedding model name (env: LITEMEM_EMBEDDING_MODEL)
+  --embedding-key <key>      Embedding API key (env: LITEMEM_EMBEDDING_API_KEY)
+  --no-embedding             Disable embedding calls (bm25_only mode)
+  -h, --help                 Show this help
+
+Command-Specific Options:
+  serve:
+    --host <host>            Bind host (default 127.0.0.1, env: LITEMEM_HOST)
+    --port <port>            Bind port (default 1940, env: LITEMEM_PORT)
+
+  mcp-stdio:
+    --url <http-mcp-url>     Proxy stdio MCP to a running HTTP /mcp endpoint
+
+  reindex:
+    --force                  Re-embed all active memories even if hash/model match
+    --fts-only               Rebuild only FTS5 index without calling embeddings
+
+  stats:
+    --json                   Output raw JSON
+
+  list:
+    --scope <scope>          Filter by scope ('global' or 'repo:<canonical>')
+    --kind <kind>            Filter by kind ('preference' | 'experience' | 'fact')
+    --status <status>        Filter by status ('active' | 'superseded' | 'deleted')
+    --query <text>           Hybrid search query instead of chronological listing
+    --limit <n>              Page size (default 20)
+    --offset <n>             Pagination offset (default 0)
+    --json                   Output raw JSON
+`;
+
+function buildConfigOverrides(values: Record<string, string | boolean | undefined>): PartialLiteMemConfig {
+  const overrides: PartialLiteMemConfig = {};
+  if (typeof values.db === "string") overrides.dbPath = values.db;
+  if (typeof values.host === "string") overrides.host = values.host;
+  if (typeof values.port === "string") {
+    const parsed = Number.parseInt(values.port, 10);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw new Error(`Invalid --port value: ${values.port}`);
+    }
+    overrides.port = parsed;
+  }
+
+  const emb: PartialLiteMemConfig["embedding"] = {};
+  if (typeof values["embedding-url"] === "string") emb.baseUrl = values["embedding-url"];
+  if (typeof values["embedding-model"] === "string") emb.model = values["embedding-model"];
+  if (typeof values["embedding-key"] === "string") emb.apiKey = values["embedding-key"];
+  if (values["no-embedding"] === true) emb.enabled = false;
+  if (Object.keys(emb).length > 0) {
+    overrides.embedding = emb;
+  }
+  return overrides;
+}
+
+export async function runCli(argv: string[] = process.argv.slice(2)): Promise<number> {
+  const first = argv[0];
+  if (!first || first === "-h" || first === "--help" || first === "help") {
+    process.stdout.write(HELP_TEXT);
+    return 0;
+  }
+
+  const command = first;
+  const rest = argv.slice(1);
+
+  const { values } = parseArgs({
+    args: rest,
+    strict: true,
+    allowPositionals: false,
+    options: {
+      db: { type: "string" },
+      host: { type: "string" },
+      port: { type: "string" },
+      url: { type: "string" },
+      "embedding-url": { type: "string" },
+      "embedding-model": { type: "string" },
+      "embedding-key": { type: "string" },
+      "no-embedding": { type: "boolean", default: false },
+      force: { type: "boolean", default: false },
+      "fts-only": { type: "boolean", default: false },
+      scope: { type: "string" },
+      kind: { type: "string" },
+      status: { type: "string" },
+      query: { type: "string" },
+      limit: { type: "string" },
+      offset: { type: "string" },
+      json: { type: "boolean", default: false },
+      help: { type: "boolean", short: "h", default: false },
+    },
+  });
+
+  if (values.help) {
+    process.stdout.write(HELP_TEXT);
+    return 0;
+  }
+
+  const configOverrides = buildConfigOverrides(values);
+
+  switch (command) {
+    case "serve": {
+      const store = new MemoryStore({
+        config: configOverrides,
+        onWarning: (msg) => process.stderr.write(`[litemem] WARN: ${msg}\n`),
+      });
+      const started = await startHttpServer(store);
+      process.stderr.write(
+        `[litemem] listening on ${started.url} (db=${store.config.dbPath}, active=${store.health().active_memories}, vectors=${store.vectorCache.size})\n`,
+      );
+
+      await new Promise<void>((resolve) => {
+        const shutdown = async (): Promise<void> => {
+          process.stderr.write("[litemem] shutting down...\n");
+          try {
+            await started.close();
+          } finally {
+            store.close();
+            resolve();
+          }
+        };
+        process.once("SIGINT", () => void shutdown());
+        process.once("SIGTERM", () => void shutdown());
+      });
+      return 0;
+    }
+
+    case "mcp-stdio": {
+      if (typeof values.url === "string" && values.url.trim().length > 0) {
+        await runMcpStdio({ proxyUrl: values.url.trim() });
+        return 0;
+      }
+      const store = new MemoryStore({
+        config: configOverrides,
+        onWarning: (msg) => process.stderr.write(`[litemem] WARN: ${msg}\n`),
+      });
+      try {
+        await runMcpStdio({ store });
+      } finally {
+        store.close();
+      }
+      return 0;
+    }
+
+    case "reindex": {
+      const store = new MemoryStore({
+        config: configOverrides,
+        onWarning: (msg) => process.stderr.write(`[litemem] WARN: ${msg}\n`),
+      });
+      try {
+        const result = await store.reindex({
+          force: values.force,
+          fts_only: values["fts-only"],
+        });
+        if (values.json) {
+          process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          process.stdout.write(
+            `Reindex complete (${result.mode}):\n` +
+              `  FTS5 indexed:        ${result.fts_indexed}\n` +
+              `  Embeddings updated:  ${result.embeddings_updated}\n` +
+              `  Embeddings skipped:  ${result.embeddings_skipped}\n` +
+              `  Embeddings failed:   ${result.embeddings_failed}\n` +
+              `  Vector cache size:   ${result.vector_cache_size}\n`,
+          );
+        }
+      } finally {
+        store.close();
+      }
+      return 0;
+    }
+
+    case "stats": {
+      const store = new MemoryStore({ config: configOverrides });
+      try {
+        const stats = store.stats();
+        if (values.json) {
+          process.stdout.write(`${JSON.stringify(stats, null, 2)}\n`);
+        } else {
+          process.stdout.write(
+            `LiteMem Stats:\n` +
+              `  DB path:           ${stats.db_path}\n` +
+              `  DB size:           ${stats.db_size_bytes} bytes\n` +
+              `  Total memories:    ${stats.total_memories}\n` +
+              `  By status:         ${JSON.stringify(stats.by_status)}\n` +
+              `  Active by kind:    ${JSON.stringify(stats.by_kind)}\n` +
+              `  Active by scope:   ${JSON.stringify(stats.by_scope)}\n` +
+              `  Active embeddings: ${stats.active_embeddings}\n` +
+              `  Embedding models:  ${JSON.stringify(stats.embedding_models)}\n` +
+              `  Revisions:         ${stats.revisions_count}\n`,
+          );
+        }
+      } finally {
+        store.close();
+      }
+      return 0;
+    }
+
+    case "list": {
+      const store = new MemoryStore({
+        config: configOverrides,
+        onWarning: (msg) => process.stderr.write(`[litemem] WARN: ${msg}\n`),
+      });
+      try {
+        const limit = values.limit ? Number.parseInt(values.limit, 10) : 20;
+        const offset = values.offset ? Number.parseInt(values.offset, 10) : 0;
+        const listRes = await store.list({
+          scope: values.scope,
+          kind: values.kind as MemoryKind | undefined,
+          status: values.status as MemoryStatus | undefined,
+          query: values.query,
+          limit: Number.isFinite(limit) ? limit : 20,
+          offset: Number.isFinite(offset) ? offset : 0,
+        });
+        if (values.json) {
+          process.stdout.write(`${JSON.stringify(listRes, null, 2)}\n`);
+        } else {
+          process.stdout.write(
+            `Showing ${listRes.items.length} of ${listRes.total} memories (offset=${listRes.offset}, limit=${listRes.limit}):\n`,
+          );
+          for (const item of listRes.items) {
+            const pin = item.pinned ? " [pinned]" : "";
+            process.stdout.write(
+              `  ${item.id}  [${item.kind}] [${item.scope}]${pin} ${item.title}\n`,
+            );
+          }
+        }
+      } finally {
+        store.close();
+      }
+      return 0;
+    }
+
+    default: {
+      process.stderr.write(`Unknown command: ${command}\n\n${HELP_TEXT}`);
+      return 1;
+    }
+  }
+}
+
+// Run when invoked directly as CLI entrypoint (handles relative paths and symlinks)
+function isInvokedDirectly(): boolean {
+  const entry = process.argv[1];
+  if (typeof entry !== "string" || entry.length === 0) return false;
+  try {
+    return pathToFileURL(fs.realpathSync(entry)).href === import.meta.url;
+  } catch {
+    return pathToFileURL(path.resolve(entry)).href === import.meta.url;
+  }
+}
+
+if (isInvokedDirectly()) {
+  runCli()
+    .then((code) => {
+      if (code !== 0) process.exitCode = code;
+    })
+    .catch((err) => {
+      process.stderr.write(`[litemem] ERROR: ${err instanceof Error ? err.message : String(err)}\n`);
+      process.exitCode = 1;
+    });
+}

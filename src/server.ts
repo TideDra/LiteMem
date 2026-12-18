@@ -1,0 +1,623 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import { isSupportedMcpProtocolVersion, McpHandler } from "./mcp.ts";
+import { LiteMemError, type MemoryStore, type WriteFenceOptions } from "./store.ts";
+import {
+  type BootstrapParams,
+  type CreateParams,
+  type DeleteParams,
+  type RecallParams,
+  type SearchParams,
+  type UpdateParams,
+  type WatchCandidatesParams,
+  type WriterLeaseAcquireParams,
+} from "./types.ts";
+import { WriterLeaseManager } from "./writer-lease.ts";
+
+const ALLOWED_LOCAL_ORIGIN_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * Validate HTTP Origin header for local-only Streamable HTTP MCP endpoints.
+ * - Absent Origin (local CLI / Node clients) -> allowed.
+ * - Present Origin -> must be an exact http(s) origin pointing to localhost / 127.0.0.1 / [::1].
+ */
+export function isAllowedMcpOrigin(rawOrigin: string | string[] | undefined): boolean {
+  if (rawOrigin === undefined) {
+    return true;
+  }
+  if (typeof rawOrigin !== "string") {
+    return false;
+  }
+  const trimmed = rawOrigin.trim();
+  if (trimmed.length === 0 || trimmed === "null") {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  if (parsed.origin !== trimmed) {
+    return false;
+  }
+  return ALLOWED_LOCAL_ORIGIN_HOSTS.has(parsed.hostname.toLowerCase());
+}
+
+/**
+ * Validate optional MCP-Protocol-Version header against the shared supported version set.
+ * - Absent header -> allowed (protocol-compatible default).
+ * - Explicit header -> must match SUPPORTED_MCP_PROTOCOL_VERSIONS.
+ */
+export function isValidMcpProtocolVersionHeader(
+  rawHeader: string | string[] | undefined,
+): { ok: true } | { ok: false; value: string } {
+  if (rawHeader === undefined) {
+    return { ok: true };
+  }
+  if (typeof rawHeader !== "string") {
+    return { ok: false, value: String(rawHeader) };
+  }
+  const trimmed = rawHeader.trim();
+  if (trimmed.length === 0 || !isSupportedMcpProtocolVersion(trimmed)) {
+    return { ok: false, value: trimmed };
+  }
+  return { ok: true };
+}
+
+export interface StartedServer {
+  host: string;
+  port: number;
+  url: string;
+  server: http.Server;
+  close(): Promise<void>;
+}
+
+function sendJson(res: http.ServerResponse, statusCode: number, body: unknown): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+async function readJsonBody(
+  req: http.IncomingMessage,
+  maxBytes: number,
+): Promise<{ ok: true; value: unknown } | { ok: false; statusCode: number; message: string }> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+
+  for await (const chunk of req) {
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      return {
+        ok: false,
+        statusCode: 413,
+        message: `Request body exceeds maximum size of ${maxBytes} bytes`,
+      };
+    }
+    chunks.push(buf);
+  }
+
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (raw.length === 0) {
+    return { ok: true, value: {} };
+  }
+
+  try {
+    return { ok: true, value: JSON.parse(raw) };
+  } catch {
+    return { ok: false, statusCode: 400, message: "Malformed JSON body" };
+  }
+}
+
+export function createHttpServer(
+  store: MemoryStore,
+  options: { leaseManager?: WriterLeaseManager } = {},
+): http.Server {
+  const mcp = new McpHandler(store);
+  const leaseManager = options.leaseManager ?? new WriterLeaseManager();
+  const maxBodyBytes = store.config.maxBodyBytes;
+
+  const validateAndRenewLeaseFromHeader = (
+    req: http.IncomingMessage,
+  ): WriteFenceOptions | undefined => {
+    const raw = req.headers["x-litemem-writer-lease"];
+    // Header absent -> lockless external MCP / direct REST client (relies on expected_updated_at CAS)
+    if (raw === undefined) {
+      return undefined;
+    }
+    const token = typeof raw === "string" ? raw.trim() : "";
+    if (token.length === 0) {
+      throw new LiteMemError(
+        "LEASE_EXPIRED",
+        "Invalid or empty X-LiteMem-Writer-Lease token",
+        409,
+      );
+    }
+    const renewed = leaseManager.renew(token);
+    if (!renewed) {
+      const cur = leaseManager.status();
+      throw new LiteMemError(
+        "LEASE_EXPIRED",
+        `Writer lease token is invalid or expired${cur.owner ? ` (currently held by "${cur.owner}")` : ""}`,
+        409,
+        { holder_owner: cur.owner, expires_at: cur.expires_at },
+      );
+    }
+    return {
+      assertWriteAllowed: () => {
+        if (!leaseManager.isValid(token)) {
+          const cur = leaseManager.status();
+          throw new LiteMemError(
+            "LEASE_EXPIRED",
+            `Writer lease expired before commit${cur.owner ? ` (currently held by "${cur.owner}")` : ""}`,
+            409,
+            { holder_owner: cur.owner, expires_at: cur.expires_at },
+          );
+        }
+        leaseManager.renew(token);
+      },
+    };
+  };
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const pathname = url.pathname;
+      const method = (req.method ?? "GET").toUpperCase();
+
+      // 1. GET /v1/health
+      if (pathname === "/v1/health") {
+        if (method !== "GET") {
+          res.writeHead(405, { allow: "GET" });
+          res.end();
+          return;
+        }
+        sendJson(res, 200, store.health());
+        return;
+      }
+
+      // 1b. GET /v1/revisions?source_session=<id>&limit=<n> (read-only session revision audit)
+      if (pathname === "/v1/revisions") {
+        if (method !== "GET") {
+          res.writeHead(405, { allow: "GET" });
+          res.end();
+          return;
+        }
+        const sourceSession = url.searchParams.get("source_session")?.trim() ?? "";
+        if (sourceSession.length === 0) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "source_session query parameter is required",
+          });
+          return;
+        }
+        const rawLimit = url.searchParams.get("limit");
+        let limit = 100;
+        if (rawLimit !== null && rawLimit.trim().length > 0) {
+          const parsedLimit = Number(rawLimit.trim());
+          if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: "limit must be a positive integer",
+            });
+            return;
+          }
+          limit = Math.min(500, parsedLimit);
+        }
+        const items = store.listRevisionsBySession(sourceSession, limit);
+        sendJson(res, 200, { source_session: sourceSession, items });
+        return;
+      }
+
+      // 2. POST /v1/bootstrap
+      if (pathname === "/v1/bootstrap") {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        const body =
+          parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)
+            ? (parsed.value as BootstrapParams)
+            : {};
+        const result = store.bootstrap(body);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 3. POST /v1/recall
+      if (pathname === "/v1/recall") {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
+          return;
+        }
+        const result = await store.recall(parsed.value as RecallParams);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 3b. POST /v1/watch-candidates (pure <1ms SQLite count for Read Watcher zero-LLM pre-check)
+      if (pathname === "/v1/watch-candidates") {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
+          return;
+        }
+        const result = store.countUnsurfacedCandidates(parsed.value as WatchCandidatesParams);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 4. POST /v1/search
+      if (pathname === "/v1/search") {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        const writeFence = validateAndRenewLeaseFromHeader(req);
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
+          return;
+        }
+        const result = await store.search(parsed.value as SearchParams);
+        writeFence?.assertWriteAllowed?.();
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 5. POST /v1/memories
+      if (pathname === "/v1/memories") {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        const writeFence = validateAndRenewLeaseFromHeader(req);
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
+          return;
+        }
+        const result = await store.create(parsed.value as CreateParams, writeFence);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 6. PATCH / DELETE /v1/memories/:id
+      const memoryIdMatch = /^\/v1\/memories\/([^/]+)$/u.exec(pathname);
+      if (memoryIdMatch) {
+        if (method !== "PATCH" && method !== "DELETE") {
+          res.writeHead(405, { allow: "PATCH, DELETE" });
+          res.end();
+          return;
+        }
+        let memoryId: string;
+        try {
+          memoryId = decodeURIComponent(memoryIdMatch[1]!).trim();
+        } catch {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Malformed memory id in URL path" });
+          return;
+        }
+        if (memoryId.length === 0) {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "id is required" });
+          return;
+        }
+        const writeFence = validateAndRenewLeaseFromHeader(req);
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
+          return;
+        }
+        const body = parsed.value as Record<string, unknown>;
+        if (method === "PATCH") {
+          const result = await store.update(
+            {
+              ...(body as unknown as UpdateParams),
+              id: memoryId,
+            },
+            writeFence,
+          );
+          sendJson(res, 200, result);
+          return;
+        }
+        const result = await store.delete(
+          {
+            ...(body as unknown as DeleteParams),
+            id: memoryId,
+          },
+          writeFence,
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 6b. Exclusive Writer Lease endpoints (serialize full writer search->write transactions)
+      if (pathname === "/v1/writer-lease/acquire") {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
+          return;
+        }
+        const body = parsed.value as WriterLeaseAcquireParams;
+
+        const isDisconnected = (): boolean =>
+          req.aborted || res.destroyed || res.closed || Boolean(res.socket?.destroyed);
+
+        if (isDisconnected()) {
+          return;
+        }
+
+        const disconnectAbort = new AbortController();
+        const onDisconnect = (): void => {
+          if (!res.writableEnded) {
+            disconnectAbort.abort(new Error("Client disconnected while awaiting writer lease"));
+          }
+        };
+        res.on("close", onDisconnect);
+        req.on("aborted", onDisconnect);
+
+        try {
+          const outcome = await leaseManager.acquire({
+            owner: body.owner,
+            ttlMs: body.ttl_ms,
+            waitMs: body.wait_ms,
+            signal: disconnectAbort.signal,
+          });
+          if (disconnectAbort.signal.aborted || res.writableEnded || isDisconnected()) {
+            if (outcome.acquired) {
+              leaseManager.release(outcome.token);
+            }
+            return;
+          }
+          if (outcome.acquired) {
+            sendJson(res, 200, outcome);
+            return;
+          }
+          sendJson(res, 409, {
+            error: "LEASE_BUSY",
+            message: `Writer lease is currently held by "${outcome.holder_owner ?? "unknown"}"`,
+            acquired: false,
+            holder_owner: outcome.holder_owner,
+            expires_at: outcome.expires_at,
+          });
+          return;
+        } finally {
+          res.off("close", onDisconnect);
+          req.off("aborted", onDisconnect);
+        }
+      }
+
+      const leaseRenewMatch = /^\/v1\/writer-lease\/([^/]+)\/renew$/u.exec(pathname);
+      if (leaseRenewMatch) {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        let token: string;
+        try {
+          token = decodeURIComponent(leaseRenewMatch[1]!).trim();
+        } catch {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Malformed lease token" });
+          return;
+        }
+        if (token.length === 0) {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "lease token is required" });
+          return;
+        }
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
+          return;
+        }
+        const body = parsed.value as { ttl_ms?: number };
+        const renewed = leaseManager.renew(token, body.ttl_ms);
+        if (!renewed) {
+          sendJson(res, 404, { error: "LEASE_NOT_FOUND", message: "Writer lease not found or expired" });
+          return;
+        }
+        sendJson(res, 200, renewed);
+        return;
+      }
+
+      const leaseReleaseMatch = /^\/v1\/writer-lease\/([^/]+)$/u.exec(pathname);
+      if (leaseReleaseMatch) {
+        if (method !== "DELETE") {
+          res.writeHead(405, { allow: "DELETE" });
+          res.end();
+          return;
+        }
+        let token: string;
+        try {
+          token = decodeURIComponent(leaseReleaseMatch[1]!).trim();
+        } catch {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Malformed lease token" });
+          return;
+        }
+        if (token.length === 0) {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "lease token is required" });
+          return;
+        }
+        const released = leaseManager.release(token);
+        sendJson(res, 200, { released });
+        return;
+      }
+
+      // 7. Streamable HTTP MCP: POST /mcp (+ DELETE /mcp) for external MCP clients (Claude Code / Codex CLI)
+      if (pathname === "/mcp") {
+        if (!isAllowedMcpOrigin(req.headers.origin)) {
+          sendJson(res, 403, {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32000, message: "Forbidden: invalid or non-local Origin header" },
+          });
+          return;
+        }
+
+        if (method !== "POST" && method !== "DELETE") {
+          res.writeHead(405, { allow: "POST, DELETE" });
+          res.end();
+          return;
+        }
+
+        const versionCheck = isValidMcpProtocolVersionHeader(req.headers["mcp-protocol-version"]);
+        if (!versionCheck.ok) {
+          sendJson(res, 400, {
+            jsonrpc: "2.0",
+            id: null,
+            error: {
+              code: -32600,
+              message: `Unsupported MCP-Protocol-Version: "${versionCheck.value}"`,
+            },
+          });
+          return;
+        }
+
+        if (method === "DELETE") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+
+        const writeFence = validateAndRenewLeaseFromHeader(req);
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32700, message: parsed.message },
+          });
+          return;
+        }
+
+        const rpcRes = await mcp.handlePayload(parsed.value, writeFence);
+        if (rpcRes === null) {
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        sendJson(res, 200, rpcRes);
+        return;
+      }
+
+      sendJson(res, 404, { error: "NOT_FOUND", message: `Unknown route: ${method} ${pathname}` });
+    } catch (err) {
+      if (err instanceof LiteMemError) {
+        sendJson(res, err.statusCode, {
+          error: err.code,
+          message: err.message,
+          ...(err.details ?? {}),
+        });
+        return;
+      }
+      sendJson(res, 500, {
+        error: "INTERNAL_ERROR",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  });
+
+  server.on("close", () => {
+    leaseManager.dispose();
+  });
+
+  return server;
+}
+
+export async function startHttpServer(
+  store: MemoryStore,
+  options: { host?: string; port?: number; leaseManager?: WriterLeaseManager } = {},
+): Promise<StartedServer> {
+  const host = options.host ?? store.config.host;
+  const port = options.port ?? store.config.port;
+  const leaseManager = options.leaseManager ?? new WriterLeaseManager();
+  const server = createHttpServer(store, { leaseManager });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => {
+      server.removeListener("error", reject);
+      resolve();
+    });
+  });
+
+  const address = server.address() as AddressInfo;
+  const boundHost = address.address;
+  const boundPort = address.port;
+
+  return {
+    host: boundHost,
+    port: boundPort,
+    url: `http://${boundHost}:${boundPort}`,
+    server,
+    close: () => {
+      leaseManager.dispose();
+      server.closeIdleConnections?.();
+      return new Promise<void>((resolve, reject) => {
+        server.close((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+    },
+  };
+}
