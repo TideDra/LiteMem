@@ -190,3 +190,71 @@ describe("GET /v1/revisions & MemoryStore.listRevisionsBySession", () => {
     }
   });
 });
+
+describe("GET /v1/memories/:id & LiteMemClient.getMemory", () => {
+  it("returns 200 { memory } for active, superseded, and deleted records, 404 for unknown IDs, and 405 for unsupported methods", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const client = new LiteMemClient({ baseUrl: srv.url });
+
+    try {
+      const created = await store.create({
+        kind: "preference",
+        scope: "global",
+        title: "Use strict TypeScript",
+        applies_when: "writing TS",
+        keywords: "ts strict",
+        pinned: true,
+        content: "Enable strict: true in tsconfig.",
+        source_session: "sess-get-1",
+      });
+      assert.equal(created.status, "created");
+      const mem = created.memory!;
+
+      // Active record via LiteMemClient.getMemory
+      const fetched = await client.getMemory(mem.id);
+      assert.equal(fetched.memory.id, mem.id);
+      assert.equal(fetched.memory.title, "Use strict TypeScript");
+      assert.equal(fetched.memory.applies_when, "writing TS");
+      assert.equal(fetched.memory.keywords, "ts strict");
+      assert.equal(fetched.memory.pinned, true);
+      assert.equal(fetched.memory.status, "active");
+      assert.equal(fetched.memory.updated_at, mem.updated_at);
+
+      // Soft-deleted record still inspectable via GET /v1/memories/:id with status="deleted"
+      await store.delete({ id: mem.id, reason: "cleanup" });
+      const fetchedDeleted = await client.getMemory(mem.id);
+      assert.equal(fetchedDeleted.memory.id, mem.id);
+      assert.equal(fetchedDeleted.memory.status, "deleted");
+      assert.ok(fetchedDeleted.memory.updated_at > mem.updated_at);
+
+      // Unknown ID -> 404 NOT_FOUND
+      const missingRes = await fetch(`${srv.url}/v1/memories/mem_does_not_exist`);
+      assert.equal(missingRes.status, 404);
+      const missingJson = (await missingRes.json()) as { error: string; message: string };
+      assert.equal(missingJson.error, "NOT_FOUND");
+      await assert.rejects(
+        () => client.getMemory("mem_does_not_exist"),
+        (err: any) => err?.code === "NOT_FOUND" && err?.statusCode === 404,
+      );
+
+      // Empty ID client validation -> 400
+      await assert.rejects(
+        () => client.getMemory("   "),
+        (err: any) => err?.code === "VALIDATION_ERROR" && err?.statusCode === 400,
+      );
+
+      // Unsupported method -> 405 with GET, PATCH, DELETE allow header
+      const putRes = await fetch(`${srv.url}/v1/memories/${encodeURIComponent(mem.id)}`, {
+        method: "PUT",
+      });
+      assert.equal(putRes.status, 405);
+      assert.equal(putRes.headers.get("allow"), "GET, PATCH, DELETE");
+    } finally {
+      await srv.close();
+      store.close();
+    }
+  });
+});

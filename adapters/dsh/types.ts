@@ -4,6 +4,7 @@ import type {
   CreateResponse,
   DeleteParams,
   DeleteResponse,
+  GetMemoryResponse,
   HealthResponse,
   ListSessionRevisionsResponse,
   MemoryKind,
@@ -28,6 +29,7 @@ export type {
   CreateResponse,
   DeleteParams,
   DeleteResponse,
+  GetMemoryResponse,
   HealthResponse,
   ListSessionRevisionsResponse,
   MemoryKind,
@@ -88,6 +90,7 @@ export const LITEMEM_MESSAGE_SOURCE_KIND = "litemem-memory" as const;
 export const LITEMEM_SESSION_ACTIVITY_PATH = "/api/local/litemem-memory/session-activity" as const;
 export const LITEMEM_SESSION_ACTIVITY_STREAM_PATH =
   "/api/local/litemem-memory/session-activity/stream" as const;
+export const LITEMEM_MEMORY_ITEM_PATH = "/api/local/litemem-memory/memory" as const;
 
 export interface DshTextBlock {
   readonly type: "text";

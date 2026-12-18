@@ -113,6 +113,7 @@ export {
   SessionWriteExtractor,
 } from "./write-extractor.ts";
 export {
+  LITEMEM_MEMORY_ITEM_PATH,
   LITEMEM_SESSION_ACTIVITY_PATH,
   LITEMEM_SESSION_ACTIVITY_STREAM_PATH,
 } from "./types.ts";

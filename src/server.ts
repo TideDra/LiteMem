@@ -325,11 +325,11 @@ export function createHttpServer(
         return;
       }
 
-      // 6. PATCH / DELETE /v1/memories/:id
+      // 6. GET / PATCH / DELETE /v1/memories/:id
       const memoryIdMatch = /^\/v1\/memories\/([^/]+)$/u.exec(pathname);
       if (memoryIdMatch) {
-        if (method !== "PATCH" && method !== "DELETE") {
-          res.writeHead(405, { allow: "PATCH, DELETE" });
+        if (method !== "GET" && method !== "PATCH" && method !== "DELETE") {
+          res.writeHead(405, { allow: "GET, PATCH, DELETE" });
           res.end();
           return;
         }
@@ -342,6 +342,18 @@ export function createHttpServer(
         }
         if (memoryId.length === 0) {
           sendJson(res, 400, { error: "VALIDATION_ERROR", message: "id is required" });
+          return;
+        }
+        if (method === "GET") {
+          const memory = store.getById(memoryId);
+          if (!memory) {
+            sendJson(res, 404, {
+              error: "NOT_FOUND",
+              message: `Memory "${memoryId}" not found`,
+            });
+            return;
+          }
+          sendJson(res, 200, { memory });
           return;
         }
         const writeFence = validateAndRenewLeaseFromHeader(req);

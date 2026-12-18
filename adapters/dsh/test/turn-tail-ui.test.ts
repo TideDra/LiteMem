@@ -7,6 +7,7 @@ import vm from "node:vm";
 import { startHttpServer } from "../../../src/server.ts";
 import { MemoryStore } from "../../../src/store.ts";
 import {
+  LITEMEM_MEMORY_ITEM_PATH,
   LITEMEM_SESSION_ACTIVITY_PATH,
   LITEMEM_SESSION_ACTIVITY_STREAM_PATH,
   LiteMemClient,
@@ -524,13 +525,16 @@ describe("DSH Web Turn-Tail Memory Activity: Host Tracker, Persistence & SSE", (
       );
       adapter.mount();
 
-      // Both activity & SSE stream routes must be registered cleanly via optional Cordis inject
+      // Activity, SSE stream, and memory CRUD routes must be registered cleanly via optional Cordis inject
       const route = host.registeredRoutes.get(LITEMEM_SESSION_ACTIVITY_PATH);
       const streamRoute = host.registeredRoutes.get(LITEMEM_SESSION_ACTIVITY_STREAM_PATH);
+      const memoryItemRoute = host.registeredRoutes.get(LITEMEM_MEMORY_ITEM_PATH);
       assert.ok(route, "Host session-activity route should be registered");
       assert.ok(streamRoute, "Host session-activity SSE stream route should be registered");
+      assert.ok(memoryItemRoute, "Host memory item CRUD route should be registered");
       assert.deepEqual(route.methods, ["GET"]);
       assert.deepEqual(streamRoute.methods, ["GET"]);
+      assert.deepEqual(memoryItemRoute.methods, ["GET", "PATCH", "DELETE"]);
 
       // Open SSE stream for sess-web-1 BEFORE writes happen
       const sseAbort = new AbortController();
@@ -688,7 +692,7 @@ describe("DSH Web Turn-Tail Memory Activity: Host Tracker, Persistence & SSE", (
       assert.equal(restartedPayload.turns[1]!.writes.length, 1);
       assert.equal(restartedPayload.turns[1]!.writes[0]!.triggerReason, "turn_end_throttle");
       await restartedAdapter.dispose();
-      assert.equal(restartedHost.getRouteDisposedCount(), 2);
+      assert.equal(restartedHost.getRouteDisposedCount(), 3);
 
       // Cold adapter WITHOUT persisted file: historical revisions stay in `unattributedWrites`
       const coldHost = createMockHost({ llm, withConnection: true, useCordisInject: false });
@@ -716,7 +720,7 @@ describe("DSH Web Turn-Tail Memory Activity: Host Tracker, Persistence & SSE", (
       assert.equal(badStreamReq.status, 400);
 
       await adapter.dispose();
-      assert.equal(host.getRouteDisposedCount(), 2);
+      assert.equal(host.getRouteDisposedCount(), 3);
 
       // Headless DSH without connection mounts & disposes cleanly
       const headlessHost = createMockHost({ llm, withConnection: false, useCordisInject: true });
@@ -1402,7 +1406,7 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
       useChat,
     });
     assert.ok(updatedT3, "Delayed idle write must appear immediately after SSE invalidation");
-    assert.match(collectText(updatedT3), /记忆更新 1 条变更/u);
+    assert.match(collectText(updatedT3), /记忆活动 · 写 1 条/u);
 
     // Unmount Turn 3 -> shared EventSource MUST close cleanly and detach listeners!
     unmount();
@@ -1428,7 +1432,7 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
       seq: 10,
       useChat,
     });
-    assert.match(collectText(collapsedT1), /记忆来源 · 读 5 条 · 写 1 条/u);
+    assert.match(collectText(collapsedT1), /记忆活动 · 读 5 条 · 写 1 条/u);
 
     const triggerBtn = findAllNodes(
       collapsedT1,
@@ -1456,7 +1460,7 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
       seq: 10,
       useChat,
     });
-    assert.match(collectText(enTree), /Memory · 5 read · 1 written/u);
+    assert.match(collectText(enTree), /Memory activity · 5 read · 1 written/u);
     assert.match(collectText(enTree), /Reads this turn/u);
     assert.match(collectText(enTree), /Writes this turn/u);
 
@@ -1694,7 +1698,7 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
       useChat,
     });
     assert.ok(afterFirstReady, "Write committed before first SSE ready must render immediately");
-    assert.match(collectText(afterFirstReady), /记忆更新 1 条变更/u);
+    assert.match(collectText(afterFirstReady), /记忆活动 · 写 1 条/u);
 
     // Expand to confirm ONLY rev4 is displayed and NEVER rev2
     const btn = findAllNodes(
@@ -1715,5 +1719,1021 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
     unmount();
     raceStore.disposeAll();
     assert.equal(createdEs[0]!.closed, true);
+  });
+
+  it("Host GET/PATCH/DELETE /api/local/litemem-memory/memory enforces strict validation, CAS 409 with current, SSE invalidation, and 0 LLM message mutation", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const client = new LiteMemClient({ baseUrl: srv.url });
+
+    try {
+      const c1 = await store.create({
+        kind: "fact",
+        scope: "repo:/work/demo",
+        title: "Staging port 8080",
+        applies_when: "deploying staging",
+        keywords: "staging port",
+        pinned: false,
+        content: "Staging runs on 8080.",
+        source_session: "sess-crud-1",
+      });
+      const mem = c1.memory!;
+
+      const c2 = await store.create({
+        kind: "experience",
+        scope: "global",
+        title: "Query fallback delete target",
+        content: "To be deleted via ?id= query fallback.",
+      });
+      const mem2 = c2.memory!;
+
+      const llm = createScriptedLlm(() => textStopChunks("ok"));
+      const host = createMockHost({ llm, withConnection: true, useCordisInject: true });
+      const adapter = new LiteMemDshAdapter(
+        host.ctx,
+        { baseUrl: srv.url, activityStorePath: null, idleFlushMs: 0 },
+        client,
+      );
+      adapter.mount();
+
+      const { messages, session, agent } = createMockSession("sess-crud-1", "/work/demo");
+      await host.emitAsync("agent/created", { agent, source: "create" });
+      const initialMessagesSnapshot = JSON.stringify(messages);
+
+      const memRoute = host.registeredRoutes.get(LITEMEM_MEMORY_ITEM_PATH)!;
+      const streamRoute = host.registeredRoutes.get(LITEMEM_SESSION_ACTIVITY_STREAM_PATH)!;
+      assert.ok(memRoute);
+      assert.ok(streamRoute);
+
+      // Subscribe SSE stream before mutations
+      const sseAbort = new AbortController();
+      const sseRes = await streamRoute.fetch(
+        new Request(`http://localhost${LITEMEM_SESSION_ACTIVITY_STREAM_PATH}?sessionId=sess-crud-1`, {
+          signal: sseAbort.signal,
+        }),
+      );
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+      const readyChunk = await reader.read();
+      assert.match(decoder.decode(readyChunk.value), /event: ready/u);
+
+      // 1. GET happy path + 400 + 404
+      const getOk = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}?id=${encodeURIComponent(mem.id)}`),
+      );
+      assert.equal(getOk.status, 200);
+      const getOkBody = (await getOk.json()) as any;
+      assert.equal(getOkBody.ok, true);
+      assert.equal(getOkBody.memory.id, mem.id);
+      assert.equal(getOkBody.memory.updated_at, mem.updated_at);
+
+      const getMissingId = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`),
+      );
+      assert.equal(getMissingId.status, 400);
+
+      const getCtrlId = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}?id=${encodeURIComponent("bad\nid")}`),
+      );
+      assert.equal(getCtrlId.status, 400);
+
+      const getNotFound = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}?id=mem_missing_999`),
+      );
+      assert.equal(getNotFound.status, 404);
+      const getNotFoundBody = (await getNotFound.json()) as any;
+      assert.equal(getNotFoundBody.ok, false);
+      assert.equal(getNotFoundBody.error, "NOT_FOUND");
+
+      // 2. PATCH validation errors
+      const patchNoFields = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: mem.id }),
+        }),
+      );
+      assert.equal(patchNoFields.status, 400);
+
+      const patchBadKind = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: mem.id, kind: "bogus" }),
+        }),
+      );
+      assert.equal(patchBadKind.status, 400);
+
+      const patchUnknownField = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: mem.id, title: "Valid", replaces: [mem2.id] }),
+        }),
+      );
+      assert.equal(patchUnknownField.status, 400);
+
+      const patchMalformed = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: "{not json",
+        }),
+      );
+      assert.equal(patchMalformed.status, 400);
+
+      // 3. PATCH happy path with expected_updated_at + sessionId -> 200 + SSE invalidation
+      const patchOk = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: mem.id,
+            title: "Staging port 8443",
+            kind: "preference",
+            scope: "global",
+            applies_when: "staging TLS",
+            keywords: "staging 8443 tls",
+            pinned: true,
+            content: "Staging now listens on HTTPS 8443.",
+            expected_updated_at: mem.updated_at,
+            sessionId: "sess-crud-1",
+          }),
+        }),
+      );
+      assert.equal(patchOk.status, 200);
+      const patchOkBody = (await patchOk.json()) as any;
+      assert.equal(patchOkBody.ok, true);
+      assert.equal(patchOkBody.memory.title, "Staging port 8443");
+      assert.equal(patchOkBody.memory.kind, "preference");
+      assert.equal(patchOkBody.memory.scope, "global");
+      assert.equal(patchOkBody.memory.applies_when, "staging TLS");
+      assert.equal(patchOkBody.memory.keywords, "staging 8443 tls");
+      assert.equal(patchOkBody.memory.pinned, true);
+      assert.equal(patchOkBody.memory.content, "Staging now listens on HTTPS 8443.");
+      assert.equal(typeof patchOkBody.revision_id, "number");
+
+      const sseAfterPatch = await reader.read();
+      assert.match(decoder.decode(sseAfterPatch.value), /event: activity/u);
+
+      // 4. PATCH 409 CAS conflict with stale expected_updated_at returns latest `current`
+      const patchConflict = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: mem.id,
+            title: "Stale overwrite attempt",
+            expected_updated_at: mem.updated_at,
+          }),
+        }),
+      );
+      assert.equal(patchConflict.status, 409);
+      const patchConflictBody = (await patchConflict.json()) as any;
+      assert.equal(patchConflictBody.ok, false);
+      assert.equal(patchConflictBody.error, "CONFLICT");
+      assert.equal(patchConflictBody.current.title, "Staging port 8443");
+      assert.equal(patchConflictBody.current.updated_at, patchOkBody.memory.updated_at);
+
+      // 5. PATCH 404 on unknown ID
+      const patchNotFound = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ id: "mem_missing_999", title: "Nope" }),
+        }),
+      );
+      assert.equal(patchNotFound.status, 404);
+
+      // 6. DELETE 409 CAS conflict on stale expected_updated_at returns `current`
+      const delConflict = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, {
+          method: "DELETE",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: mem.id,
+            expected_updated_at: mem.updated_at,
+          }),
+        }),
+      );
+      assert.equal(delConflict.status, 409);
+      const delConflictBody = (await delConflict.json()) as any;
+      assert.equal(delConflictBody.ok, false);
+      assert.equal(delConflictBody.error, "CONFLICT");
+      assert.equal(delConflictBody.current.updated_at, patchOkBody.memory.updated_at);
+
+      // 7. DELETE happy path with current expected_updated_at + SSE invalidation
+      const delOk = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, {
+          method: "DELETE",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: mem.id,
+            expected_updated_at: patchOkBody.memory.updated_at,
+            sessionId: "sess-crud-1",
+          }),
+        }),
+      );
+      assert.equal(delOk.status, 200);
+      const delOkBody = (await delOk.json()) as any;
+      assert.equal(delOkBody.ok, true);
+      assert.equal(delOkBody.deleted, true);
+      assert.equal(delOkBody.id, mem.id);
+      assert.equal(typeof delOkBody.revision_id, "number");
+
+      const sseAfterDelete = await reader.read();
+      assert.match(decoder.decode(sseAfterDelete.value), /event: activity/u);
+
+      // 8. DELETE via ?id= query fallback (no body)
+      const delQuery = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}?id=${encodeURIComponent(mem2.id)}`, {
+          method: "DELETE",
+        }),
+      );
+      assert.equal(delQuery.status, 200);
+      const delQueryBody = (await delQuery.json()) as any;
+      assert.equal(delQueryBody.ok, true);
+      assert.equal(delQueryBody.deleted, true);
+      assert.equal(delQueryBody.id, mem2.id);
+
+      // 9. DELETE 404 & 400 & 405
+      const delMissing = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}?id=mem_missing_999`, {
+          method: "DELETE",
+        }),
+      );
+      assert.equal(delMissing.status, 404);
+
+      const delNoId = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, { method: "DELETE" }),
+      );
+      assert.equal(delNoId.status, 400);
+
+      const methodNotAllowed = await memRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, { method: "POST" }),
+      );
+      assert.equal(methodNotAllowed.status, 405);
+      assert.equal(methodNotAllowed.headers.get("allow"), "GET, PATCH, DELETE");
+
+      // 10. 0 KV-cache impact: LLM conversation messages[] MUST remain byte-identical!
+      assert.equal(JSON.stringify(messages), initialMessagesSnapshot);
+      assert.equal(session.deriveMessages().length, messages.length);
+
+      sseAbort.abort();
+      await reader.read();
+      await adapter.dispose();
+
+      // 11. Upstream unreachable returns 502 without leaking raw stack traces
+      const deadClient = new LiteMemClient({
+        baseUrl: "http://127.0.0.1:1",
+        fetchImpl: async () => {
+          throw new Error("connect ECONNREFUSED 127.0.0.1:1");
+        },
+      });
+      const deadHost = createMockHost({ llm, withConnection: true, useCordisInject: false });
+      const deadAdapter = new LiteMemDshAdapter(
+        deadHost.ctx,
+        { baseUrl: "http://127.0.0.1:1", activityStorePath: null },
+        deadClient,
+      );
+      deadAdapter.mount();
+      const deadRoute = deadHost.registeredRoutes.get(LITEMEM_MEMORY_ITEM_PATH)!;
+      const errRes = await deadRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}?id=${encodeURIComponent(mem.id)}`),
+      );
+      assert.equal(errRes.status, 502);
+      const errText = await errRes.text();
+      assert.doesNotMatch(errText, /at\s+\w+\s*\(/u, "Must never leak stack traces");
+      await deadAdapter.dispose();
+    } finally {
+      await srv.close();
+      store.close();
+    }
+  });
+
+  it("Client UI renders 记忆活动 / Memory activity across all states and executes inline Edit (CAS 409 + dead guard) and inline Delete (two-step confirm, no window.confirm)", async () => {
+    const { ReactStub, renderTree, unmount } = createMiniReact();
+    const { mod } = loadClientModule(ReactStub);
+
+    let activeLocale = "zh-CN";
+    const localeSubs = new Set<() => void>();
+    const disposePlugin = mod.apply({
+      slots: {
+        inject: (_name: string, fn: () => () => void) => fn(),
+        register: () => () => {},
+      },
+      inject(services: string[], cb: (scope: any) => any) {
+        if (services.includes("locale")) {
+          const cleanup = cb({
+            get: () => ({
+              getSnapshot: () => ({ active: activeLocale }),
+              subscribe: (fn: () => void) => {
+                localeSubs.add(fn);
+                return () => localeSubs.delete(fn);
+              },
+            }),
+          });
+          return { dispose: () => cleanup?.() };
+        }
+        return { dispose: () => {} };
+      },
+    });
+
+    // 1. Pill labels across read-only / write-only / read+write in ZH and EN
+    assert.equal(mod._internals.formatPillLabel(3, 0), "记忆活动 · 读 3 条");
+    assert.equal(mod._internals.formatPillLabel(0, 2), "记忆活动 · 写 2 条");
+    assert.equal(mod._internals.formatPillLabel(3, 1), "记忆活动 · 读 3 条 · 写 1 条");
+
+    activeLocale = "en-US";
+    for (const fn of localeSubs) fn();
+    assert.equal(mod._internals.formatPillLabel(3, 0), "Memory activity · 3 read");
+    assert.equal(mod._internals.formatPillLabel(0, 2), "Memory activity · 2 written");
+    assert.equal(mod._internals.formatPillLabel(3, 1), "Memory activity · 3 read · 1 written");
+
+    activeLocale = "zh-CN";
+    for (const fn of localeSubs) fn();
+
+    // 2. Build turn with Read items (Bootstrap full + Title Map) and Write item
+    const now = 1_700_700_000_000;
+    const bootstrapText = renderBootstrapBlock(
+      {
+        scope: "repo:/work/ui",
+        preferences: [
+          {
+            id: "mem_edit_1",
+            kind: "preference",
+            scope: "global",
+            title: "Original preference title",
+            applies_when: "coding",
+            content: "Original body content.",
+            keywords: "orig",
+            origin: "user",
+            pinned: false,
+            status: "active",
+            superseded_by: null,
+            content_hash: "h1",
+            source_session: "s-ui",
+            created_at: now,
+            updated_at: 1000,
+            last_confirmed_at: now,
+          },
+        ],
+        title_map: [
+          {
+            id: "mem_dead_1",
+            kind: "experience",
+            scope: "repo:/work/ui",
+            title: "Superseded map entry",
+            applies_when: "debugging",
+            source_session: "s-ui",
+            updated_at: 1000,
+          },
+        ],
+        included_ids: ["mem_edit_1"],
+        title_map_ids: ["mem_dead_1"],
+        estimated_tokens: 90,
+        truncated: false,
+      },
+      now,
+    )!;
+
+    const nodes = new Map<string, any>([
+      [
+        "t1:boot",
+        {
+          kind: "context",
+          location: stepLoc(1, 1),
+          data: {
+            kind: "context",
+            time: now,
+            source: { kind: "litemem-memory", stage: "bootstrap" },
+            content: [{ type: "text", text: bootstrapText }],
+          },
+        },
+      ],
+      [
+        "t1:tail",
+        { kind: "turn-tail", location: turnLoc(1), data: { turn: 1, time: now + 50 } },
+      ],
+    ]);
+
+    const snapshot = {
+      order: [...nodes.keys()],
+      nodes,
+      timeline: { turnOrder: [1] },
+      locations: {
+        getTurn: (t: number) => (t === 1 ? ["t1:boot", "t1:tail"] : []),
+      },
+    };
+    const useChat = (selector: (snap: any) => any) => selector(snapshot);
+
+    const hostActivity: SessionMemoryActivityResponse = {
+      ok: true,
+      sessionId: "sess-ui-crud",
+      turns: [
+        {
+          turn: 1,
+          reads: [],
+          writes: [
+            {
+              triggerReason: "explicit_tool",
+              action: "create",
+              id: "mem_del_1",
+              revisionId: 7,
+              kind: "fact",
+              scope: "repo:/work/ui",
+              title: "Deletable write fact",
+              content: "Will be deleted inline.",
+              timestamp: now + 20,
+            },
+            {
+              triggerReason: "explicit_tool",
+              action: "create",
+              id: "mem_fresh_del",
+              revisionId: 8,
+              kind: "fact",
+              scope: "repo:/work/ui",
+              title: "Fresh unedited memory",
+              content: "Deleted directly without prior edit.",
+              timestamp: now + 25,
+            },
+            {
+              triggerReason: "explicit_tool",
+              action: "create",
+              id: "mem_already_deleted",
+              revisionId: 9,
+              kind: "fact",
+              scope: "repo:/work/ui",
+              title: "Externally deleted memory",
+              content: "Already deleted in another session.",
+              timestamp: now + 30,
+            },
+          ],
+          updatedAt: now + 30,
+        },
+      ],
+      unattributedWrites: [],
+      updatedAt: now + 30,
+    };
+
+    // Live mock backend records (real CAS enforcement — zero fabricated 409s!)
+    const liveRecords: Record<string, any> = {
+      mem_edit_1: {
+        id: "mem_edit_1",
+        kind: "preference",
+        scope: "global",
+        title: "Original preference title",
+        applies_when: "coding",
+        keywords: "orig",
+        pinned: false,
+        content: "Original body content.",
+        status: "active",
+        superseded_by: null,
+        updated_at: 1000,
+      },
+      mem_dead_1: {
+        id: "mem_dead_1",
+        kind: "experience",
+        scope: "repo:/work/ui",
+        title: "Superseded map entry",
+        applies_when: "debugging",
+        keywords: "",
+        pinned: false,
+        content: "Old body",
+        status: "superseded",
+        superseded_by: "mem_replacement_9",
+        updated_at: 1100,
+      },
+      mem_del_1: {
+        id: "mem_del_1",
+        kind: "fact",
+        scope: "repo:/work/ui",
+        title: "Deletable write fact",
+        applies_when: "",
+        keywords: "",
+        pinned: false,
+        content: "Will be deleted inline.",
+        status: "active",
+        superseded_by: null,
+        updated_at: 2000,
+      },
+      mem_fresh_del: {
+        id: "mem_fresh_del",
+        kind: "fact",
+        scope: "repo:/work/ui",
+        title: "Fresh unedited memory",
+        applies_when: "",
+        keywords: "",
+        pinned: false,
+        content: "Deleted directly without prior edit.",
+        status: "active",
+        superseded_by: null,
+        updated_at: 3000,
+      },
+      mem_already_deleted: {
+        id: "mem_already_deleted",
+        kind: "fact",
+        scope: "repo:/work/ui",
+        title: "Externally deleted memory",
+        applies_when: "",
+        keywords: "",
+        pinned: false,
+        content: "Already deleted in another session.",
+        status: "deleted",
+        superseded_by: null,
+        updated_at: 4000,
+      },
+    };
+
+    const requests: Array<{ method: string; url: string; body?: any }> = [];
+    let releaseDeferredGet: (() => void) | null = null;
+    let deferNextGetForId: string | null = null;
+    let nextRevisionId = 55;
+
+    const crudStore = mod._internals.createSessionActivityStore({
+      eventSourceImpl: null,
+      fetchImpl: async (url: string, init: RequestInit = {}) => {
+        const method = (init.method || "GET").toUpperCase();
+        const parsedBody = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+        requests.push({ method, url, body: parsedBody });
+
+        if (url.startsWith(LITEMEM_SESSION_ACTIVITY_PATH)) {
+          return new Response(JSON.stringify(hostActivity), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+
+        if (url.startsWith(LITEMEM_MEMORY_ITEM_PATH)) {
+          if (method === "GET") {
+            const u = new URL(url, "http://localhost");
+            const id = u.searchParams.get("id") || "";
+            if (deferNextGetForId === id) {
+              deferNextGetForId = null;
+              await new Promise<void>((resolve) => {
+                releaseDeferredGet = resolve;
+              });
+            }
+            const rec = liveRecords[id];
+            if (!rec) {
+              return new Response(JSON.stringify({ ok: false, error: "NOT_FOUND", message: "Not found" }), {
+                status: 404,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            return new Response(JSON.stringify({ ok: true, memory: { ...rec } }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+
+          if (method === "PATCH") {
+            assert.equal(
+              typeof parsedBody?.expected_updated_at,
+              "number",
+              "PATCH must always include numeric expected_updated_at CAS",
+            );
+            assert.ok(Number.isFinite(parsedBody.expected_updated_at));
+            const rec = liveRecords[parsedBody.id];
+            if (!rec) {
+              return new Response(JSON.stringify({ ok: false, error: "NOT_FOUND", message: "Not found" }), {
+                status: 404,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (rec.status !== "active" || parsedBody.expected_updated_at !== rec.updated_at) {
+              return new Response(
+                JSON.stringify({
+                  ok: false,
+                  error: "CONFLICT",
+                  message: "Modified concurrently",
+                  current: { ...rec },
+                }),
+                { status: 409, headers: { "content-type": "application/json" } },
+              );
+            }
+            rec.title = parsedBody.title;
+            rec.kind = parsedBody.kind;
+            rec.scope = parsedBody.scope;
+            rec.applies_when = parsedBody.applies_when;
+            rec.keywords = parsedBody.keywords;
+            rec.pinned = parsedBody.pinned;
+            rec.content = parsedBody.content;
+            rec.updated_at = rec.updated_at + 100;
+            return new Response(
+              JSON.stringify({ ok: true, memory: { ...rec }, revision_id: nextRevisionId++ }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+
+          if (method === "DELETE") {
+            assert.equal(
+              typeof parsedBody?.expected_updated_at,
+              "number",
+              "EVERY DELETE must include numeric expected_updated_at CAS",
+            );
+            assert.ok(
+              Number.isFinite(parsedBody.expected_updated_at),
+              "DELETE expected_updated_at must be finite",
+            );
+            const rec = liveRecords[parsedBody.id];
+            if (!rec) {
+              return new Response(JSON.stringify({ ok: false, error: "NOT_FOUND", message: "Not found" }), {
+                status: 404,
+                headers: { "content-type": "application/json" },
+              });
+            }
+            if (rec.status !== "active" || parsedBody.expected_updated_at !== rec.updated_at) {
+              return new Response(
+                JSON.stringify({
+                  ok: false,
+                  error: "CONFLICT",
+                  message: "Modified concurrently",
+                  current: { ...rec },
+                }),
+                { status: 409, headers: { "content-type": "application/json" } },
+              );
+            }
+            rec.status = "deleted";
+            rec.updated_at = rec.updated_at + 100;
+            return new Response(
+              JSON.stringify({ ok: true, deleted: true, id: rec.id, revision_id: nextRevisionId++ }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+        }
+
+        return new Response("{}", { status: 404 });
+      },
+    });
+
+    const TailComp = mod._internals.createTurnMemoryTailComponent(crudStore);
+    const props = { sessionId: "sess-ui-crud", turn: { turn: 1 }, seq: 1, useChat };
+
+    renderTree(TailComp, props);
+    await crudStore.refresh("sess-ui-crud", { force: true });
+
+    // Open turn-tail card
+    let tree = renderTree(TailComp, props);
+    assert.match(collectText(tree), /记忆活动 · 读 2 条 · 写 3 条/u);
+    const pillBtn = findAllNodes(
+      tree,
+      (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-trigger"),
+    )[0];
+    pillBtn.props.onClick();
+    tree = renderTree(TailComp, props);
+
+    // Expand Read item `mem_edit_1`
+    const readRowBtn = findAllNodes(
+      tree,
+      (n) =>
+        n.type === "div" &&
+        n.props?.["data-memory-id"] === "mem_edit_1",
+    )[0].props.children;
+    const expandMemEditBtn = findAllNodes(readRowBtn, (n) => n.type === "button")[0];
+    expandMemEditBtn.props.onClick();
+    tree = renderTree(TailComp, props);
+
+    // Click Edit -> triggers live GET
+    const editBtn = findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "edit",
+    )[0];
+    assert.ok(editBtn);
+    assert.equal(editBtn.props.disabled, false);
+    editBtn.props.onClick();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = renderTree(TailComp, props);
+
+    // Editor should now be open and prefilled with live record
+    const titleInput = findAllNodes(tree, (n) => n.type === "input" && n.props?.name === "title")[0];
+    const kindSelect = findAllNodes(tree, (n) => n.type === "select" && n.props?.name === "kind")[0];
+    const scopeInput = findAllNodes(tree, (n) => n.type === "input" && n.props?.name === "scope")[0];
+    const appliesInput = findAllNodes(tree, (n) => n.type === "input" && n.props?.name === "applies_when")[0];
+    const keywordsInput = findAllNodes(tree, (n) => n.type === "input" && n.props?.name === "keywords")[0];
+    const contentArea = findAllNodes(tree, (n) => n.type === "textarea" && n.props?.name === "content")[0];
+    const pinnedBox = findAllNodes(tree, (n) => n.type === "input" && n.props?.name === "pinned")[0];
+    assert.equal(titleInput.props.value, "Original preference title");
+    assert.equal(kindSelect.props.value, "preference");
+    assert.equal(pinnedBox.props.checked, false);
+
+    // Simulate a real concurrent server edit bumping updated_at from 1000 -> 1500 before Save!
+    liveRecords.mem_edit_1.title = "Concurrent server title";
+    liveRecords.mem_edit_1.content = "Concurrent server content";
+    liveRecords.mem_edit_1.updated_at = 1500;
+
+    // Modify fields & click Save -> sends expected_updated_at=1000 -> real CAS 409 CONFLICT
+    titleInput.props.onChange({ target: { value: "Updated preference title" } });
+    kindSelect.props.onChange({ target: { value: "fact" } });
+    scopeInput.props.onChange({ target: { value: "repo:/work/ui" } });
+    appliesInput.props.onChange({ target: { value: "all TS edits" } });
+    keywordsInput.props.onChange({ target: { value: "strict ts" } });
+    contentArea.props.onChange({ target: { value: "Updated body content." } });
+    pinnedBox.props.onChange({ target: { checked: true } });
+    tree = renderTree(TailComp, props);
+
+    const saveBtn1 = findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "save-edit",
+    )[0];
+    saveBtn1.props.onClick();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = renderTree(TailComp, props);
+
+    // Verify 409 conflict banner & Reload latest button
+    assert.match(collectText(tree), /版本冲突/u);
+    const reloadBtn = findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "reload-latest",
+    )[0];
+    assert.ok(reloadBtn, "409 conflict must offer Reload latest button");
+
+    // Click Reload latest -> loads concurrent server version + fresh expected_updated_at=1500
+    reloadBtn.props.onClick();
+    tree = renderTree(TailComp, props);
+    const reloadedTitleInput = findAllNodes(tree, (n) => n.type === "input" && n.props?.name === "title")[0];
+    assert.equal(reloadedTitleInput.props.value, "Concurrent server title");
+
+    // Edit again & save -> succeeds!
+    reloadedTitleInput.props.onChange({ target: { value: "Merged final title" } });
+    findAllNodes(tree, (n) => n.type === "input" && n.props?.name === "pinned")[0].props.onChange({
+      target: { checked: true },
+    });
+    findAllNodes(tree, (n) => n.type === "textarea" && n.props?.name === "content")[0].props.onChange({
+      target: { value: "Merged final body." },
+    });
+    tree = renderTree(TailComp, props);
+    findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "save-edit",
+    )[0].props.onClick();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = renderTree(TailComp, props);
+
+    // Displayed row updates immediately with new title, content, 置顶 badge, and brief 已保存 badge!
+    const afterSaveText = collectText(tree);
+    assert.match(afterSaveText, /Merged final title/u);
+    assert.match(afterSaveText, /Merged final body\./u);
+    assert.match(afterSaveText, /置顶/u);
+    assert.match(afterSaveText, /已保存/u);
+
+    // 3. Dead record guard: expand `mem_dead_1` (Title Map entry whose live status is `superseded`)
+    const deadRow = findAllNodes(
+      tree,
+      (n) => n.type === "div" && n.props?.["data-memory-id"] === "mem_dead_1",
+    )[0];
+    findAllNodes(deadRow, (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-row"))[0].props.onClick();
+    tree = renderTree(TailComp, props);
+    findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "edit",
+    )[0].props.onClick();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = renderTree(TailComp, props);
+
+    assert.equal(
+      findAllNodes(tree, (n) => n.props?.["data-litemem-crud"] === "editor").length,
+      0,
+      "Must NOT open editor for superseded/deleted record",
+    );
+    assert.match(collectText(tree), /mem_replacement_9/u);
+    assert.match(collectText(tree), /已覆盖/u);
+    const deadEditBtn = findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "edit",
+    )[0];
+    assert.equal(deadEditBtn.props.disabled, true, "Edit must be disabled on superseded record");
+
+    // 4a. Fresh row Delete (`mem_fresh_del`, never edited):
+    //     Click Delete -> triggers live GET (Confirm disabled while loading) -> resolves with T=3000 ->
+    //     First DELETE sends exact numeric expected_updated_at=3000 -> succeeds cleanly!
+    const freshRow = findAllNodes(
+      tree,
+      (n) => n.type === "div" && n.props?.["data-memory-id"] === "mem_fresh_del",
+    )[0];
+    findAllNodes(freshRow, (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-row"))[0].props.onClick();
+    tree = renderTree(TailComp, props);
+
+    const deleteCallsBeforeFresh = requests.filter((r) => r.method === "DELETE").length;
+    deferNextGetForId = "mem_fresh_del";
+    findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "delete",
+    )[0].props.onClick();
+    tree = renderTree(TailComp, props);
+
+    // While live GET is in-flight, Confirm delete button MUST be disabled and 0 DELETEs sent!
+    const confirmWhileLoading = findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "confirm-delete",
+    )[0];
+    assert.ok(confirmWhileLoading);
+    assert.equal(confirmWhileLoading.props.disabled, true, "Confirm delete must be disabled while live GET is loading");
+    assert.equal(requests.filter((r) => r.method === "DELETE").length, deleteCallsBeforeFresh);
+
+    // Resolve live GET -> Confirm delete becomes enabled
+    releaseDeferredGet!();
+    releaseDeferredGet = null;
+    await new Promise((r) => setTimeout(r, 15));
+    tree = renderTree(TailComp, props);
+    const confirmAfterLoad = findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "confirm-delete",
+    )[0];
+    assert.equal(confirmAfterLoad.props.disabled, false, "Confirm delete must enable once live updated_at is loaded");
+    assert.match(collectText(tree), /确认删除/u);
+
+    // Clicking Cancel dismisses cleanly with 0 DELETE requests
+    findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "cancel-delete",
+    )[0].props.onClick();
+    tree = renderTree(TailComp, props);
+    assert.equal(requests.filter((r) => r.method === "DELETE").length, deleteCallsBeforeFresh);
+
+    // Click Delete again -> live GET resolves -> Confirm sends FIRST DELETE with exact expected_updated_at=3000 -> 200!
+    findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "delete",
+    )[0].props.onClick();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = renderTree(TailComp, props);
+    findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "confirm-delete",
+    )[0].props.onClick();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = renderTree(TailComp, props);
+
+    const freshDeleteReq = requests.filter((r) => r.method === "DELETE" && r.body?.id === "mem_fresh_del");
+    assert.equal(freshDeleteReq.length, 1);
+    assert.equal(freshDeleteReq[0]!.body.expected_updated_at, 3000);
+    const freshDeletedNode = findAllNodes(
+      tree,
+      (n) => n.type === "div" && n.props?.["data-memory-id"] === "mem_fresh_del",
+    )[0];
+    assert.equal(freshDeletedNode.props["data-memory-status"], "deleted");
+    assert.match(collectText(freshDeletedNode), /已删除/u);
+
+    // 4b. Concurrent edit race before Delete on `mem_del_1`:
+    //     Click Delete -> live GET returns T1=2000 -> server concurrently updates to T2=2500 ->
+    //     Confirm sends expected_updated_at=2000 -> real 409 CONFLICT with current (T2=2500) ->
+    //     UI shows conflict + latest title/content -> retry Confirm sends expected_updated_at=2500 -> succeeds!
+    const writeRow = findAllNodes(
+      tree,
+      (n) => n.type === "div" && n.props?.["data-memory-id"] === "mem_del_1",
+    )[0];
+    findAllNodes(writeRow, (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-row"))[0].props.onClick();
+    tree = renderTree(TailComp, props);
+
+    findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "delete",
+    )[0].props.onClick();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = renderTree(TailComp, props);
+
+    // Concurrent background write mutates `mem_del_1` AFTER user opened delete confirmation!
+    liveRecords.mem_del_1.title = "Deletable write fact (concurrently edited)";
+    liveRecords.mem_del_1.content = "Fresh concurrent body from background extractor.";
+    liveRecords.mem_del_1.updated_at = 2500;
+
+    // First Confirm sends expected_updated_at=2000 -> real CAS 409 CONFLICT!
+    findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "confirm-delete",
+    )[0].props.onClick();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = renderTree(TailComp, props);
+
+    const conflictText = collectText(tree);
+    assert.match(conflictText, /版本冲突/u);
+    assert.match(conflictText, /仍要删除/u);
+    assert.match(conflictText, /Deletable write fact \(concurrently edited\)/u);
+    assert.match(conflictText, /Fresh concurrent body from background extractor\./u);
+
+    // Retry Confirm sends refreshed expected_updated_at=2500 -> succeeds!
+    findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "confirm-delete",
+    )[0].props.onClick();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = renderTree(TailComp, props);
+
+    const del1Requests = requests.filter((r) => r.method === "DELETE" && r.body?.id === "mem_del_1");
+    assert.deepEqual(
+      del1Requests.map((r) => r.body.expected_updated_at),
+      [2000, 2500],
+      "Concurrent delete race must send T1=2000 first, then refreshed T2=2500 on retry",
+    );
+
+    const deletedRowNode = findAllNodes(
+      tree,
+      (n) => n.type === "div" && n.props?.["data-memory-id"] === "mem_del_1",
+    )[0];
+    assert.match(String(deletedRowNode.props.className), /litemem-tail-item-deleted/u);
+    assert.equal(deletedRowNode.props["data-memory-status"], "deleted");
+    assert.match(collectText(deletedRowNode), /已删除/u);
+
+    const deletedRowEditBtn = findAllNodes(
+      deletedRowNode,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "edit",
+    )[0];
+    const deletedRowDelBtn = findAllNodes(
+      deletedRowNode,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "delete",
+    )[0];
+    assert.equal(deletedRowEditBtn.props.disabled, true, "Edit must be disabled after delete");
+    assert.equal(deletedRowDelBtn.props.disabled, true, "Delete must be disabled after delete");
+
+    // 4c. Inactive guard on Delete (`mem_already_deleted`, live status === "deleted"):
+    //     Click Delete -> live GET detects status !== "active" -> blocks DELETE (0 DELETE calls),
+    //     shows status notice, marks row 已删除, and disables Edit/Delete!
+    const alreadyDelRow = findAllNodes(
+      tree,
+      (n) => n.type === "div" && n.props?.["data-memory-id"] === "mem_already_deleted",
+    )[0];
+    findAllNodes(alreadyDelRow, (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-row"))[0].props.onClick();
+    tree = renderTree(TailComp, props);
+
+    const deleteCallsBeforeInactive = requests.filter((r) => r.method === "DELETE").length;
+    findAllNodes(
+      tree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "delete",
+    )[0].props.onClick();
+    await new Promise((r) => setTimeout(r, 15));
+    tree = renderTree(TailComp, props);
+
+    assert.equal(
+      requests.filter((r) => r.method === "DELETE").length,
+      deleteCallsBeforeInactive,
+      "Must NEVER send DELETE when live GET shows status !== active",
+    );
+    assert.equal(
+      findAllNodes(tree, (n) => n.props?.["data-litemem-action"] === "confirm-delete").length,
+      0,
+      "Must NOT show confirm-delete button for already-deleted record",
+    );
+    const inactiveNode = findAllNodes(
+      tree,
+      (n) => n.type === "div" && n.props?.["data-memory-id"] === "mem_already_deleted",
+    )[0];
+    assert.equal(inactiveNode.props["data-memory-status"], "deleted");
+    assert.match(collectText(inactiveNode), /该记忆已删除/u);
+    assert.equal(
+      findAllNodes(inactiveNode, (n) => n.type === "button" && n.props?.["data-litemem-action"] === "delete")[0].props
+        .disabled,
+      true,
+    );
+
+    // 5. Abort safety: collapsing card during hanging GET aborts in-flight request cleanly
+    let capturedEditSignal: AbortSignal | undefined;
+    const abortCrudStore = mod._internals.createSessionActivityStore({
+      eventSourceImpl: null,
+      fetchImpl: (url: string, init: RequestInit = {}) => {
+        if (url.startsWith(LITEMEM_SESSION_ACTIVITY_PATH)) {
+          return Promise.resolve(
+            new Response(JSON.stringify(hostActivity), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        capturedEditSignal = init.signal ?? undefined;
+        return new Promise((_resolve, reject) => {
+          init.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+        });
+      },
+    });
+    unmount();
+    const AbortTail = mod._internals.createTurnMemoryTailComponent(abortCrudStore);
+    const abortProps = { sessionId: "sess-abort-crud", turn: { turn: 1 }, seq: 1, useChat };
+    renderTree(AbortTail, abortProps);
+    await abortCrudStore.refresh("sess-abort-crud", { force: true });
+    let abortTree = renderTree(AbortTail, abortProps);
+    findAllNodes(
+      abortTree,
+      (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-trigger"),
+    )[0].props.onClick();
+    abortTree = renderTree(AbortTail, abortProps);
+    const firstRow = findAllNodes(
+      abortTree,
+      (n) => n.type === "div" && n.props?.["data-memory-id"] === "mem_edit_1",
+    )[0];
+    findAllNodes(firstRow, (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-row"))[0].props.onClick();
+    abortTree = renderTree(AbortTail, abortProps);
+    findAllNodes(
+      abortTree,
+      (n) => n.type === "button" && n.props?.["data-litemem-action"] === "delete",
+    )[0].props.onClick();
+    assert.equal(capturedEditSignal?.aborted, false);
+    unmount();
+    assert.equal(capturedEditSignal?.aborted, true, "Unmounting must abort in-flight Delete live GET");
+
+    abortCrudStore.disposeAll();
+    crudStore.disposeAll();
+    disposePlugin();
   });
 });

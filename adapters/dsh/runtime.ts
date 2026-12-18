@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path, { delimiter } from "node:path";
-import { LiteMemClient } from "./client.ts";
+import { LiteMemClient, LiteMemClientError } from "./client.ts";
 import {
   extractAssistantToolCallIds,
   extractCompletePairedPrefix,
@@ -31,11 +31,13 @@ import {
 } from "./shadow-session.ts";
 import { buildUnifiedDshTools, evaluateToolAccess } from "./tools.ts";
 import {
+  LITEMEM_MEMORY_ITEM_PATH,
   LITEMEM_MESSAGE_SOURCE_KIND,
   LITEMEM_SESSION_ACTIVITY_PATH,
   LITEMEM_SESSION_ACTIVITY_STREAM_PATH,
   LITEMEM_TOOL_NAMES,
   type BootstrapResponse,
+  type DeleteParams,
   type DshAgentLike,
   type DshConnectionLike,
   type DshContextLike,
@@ -52,6 +54,7 @@ import {
   type DshToolSchema,
   type ForkRequestSnapshot,
   type LiteMemDshConfig,
+  type MemoryKind,
   type PartialLiteMemDshConfig,
   type ReadWatcherResult,
   type SearchParams,
@@ -62,6 +65,7 @@ import {
   type TurnMemoryActivity,
   type TurnReadActivityItem,
   type TurnWriteActivityItem,
+  type UpdateParams,
   type WriteExtractionSummary,
 } from "./types.ts";
 import { SessionWriteExtractor } from "./write-extractor.ts";
@@ -300,12 +304,74 @@ function writePersistedActivityFile(filePath: string, data: PersistedActivitySto
   }
 }
 
-function jsonHttpResponse(status: number, body: unknown): Response {
+const ALLOWED_MEMORY_KINDS = new Set<MemoryKind>(["preference", "experience", "fact"]);
+const PATCH_MEMORY_ALLOWED_KEYS = new Set([
+  "id",
+  "title",
+  "content",
+  "kind",
+  "scope",
+  "applies_when",
+  "keywords",
+  "pinned",
+  "expected_updated_at",
+  "reason",
+  "sessionId",
+]);
+const DELETE_MEMORY_ALLOWED_KEYS = new Set([
+  "id",
+  "expected_updated_at",
+  "reason",
+  "sessionId",
+]);
+const MAX_MEMORY_ID_LENGTH = 256;
+
+function parseStrictMemoryId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_MEMORY_ID_LENGTH) return null;
+  if (/[\u0000-\u001f\u007f]/u.test(trimmed)) return null;
+  return trimmed;
+}
+
+async function readOptionalJsonObjectBody(
+  request: Request,
+  required: boolean,
+): Promise<
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; status: number; error: string; message: string }
+> {
+  let raw: string;
+  try {
+    raw = (await request.text()).trim();
+  } catch {
+    return { ok: false, status: 400, error: "BAD_REQUEST", message: "Failed to read request body" };
+  }
+  if (raw.length === 0) {
+    if (required) {
+      return { ok: false, status: 400, error: "BAD_REQUEST", message: "Expected JSON object body" };
+    }
+    return { ok: true, value: {} };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { ok: false, status: 400, error: "BAD_REQUEST", message: "Malformed JSON body" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, status: 400, error: "BAD_REQUEST", message: "Expected JSON object body" };
+  }
+  return { ok: true, value: parsed as Record<string, unknown> };
+}
+
+function jsonHttpResponse(status: number, body: unknown, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
+      ...(extraHeaders ?? {}),
     },
   });
 }
@@ -879,6 +945,316 @@ export class LiteMemDshAdapter {
     }
   }
 
+  private memoryItemErrorResponse(err: unknown): Response {
+    if (err instanceof LiteMemClientError) {
+      const status =
+        typeof err.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600
+          ? err.statusCode
+          : err.code === "ABORTED"
+            ? 499
+            : 502;
+      return jsonHttpResponse(status, {
+        ok: false,
+        error: err.code,
+        message: err.message,
+        ...(err.details ?? {}),
+      });
+    }
+    return jsonHttpResponse(502, {
+      ok: false,
+      error: "UPSTREAM_ERROR",
+      message: "Failed to communicate with LiteMem service",
+    });
+  }
+
+  /**
+   * User-initiated out-of-band Memory CRUD endpoint (`GET` / `PATCH` / `DELETE`
+   * `/api/local/litemem-memory/memory`).
+   * Strictly 0 KV-cache impact: NEVER mutates LLM conversation `messages[]`.
+   * Lockless user edits rely on `expected_updated_at` CAS and preserve `409 CONFLICT`
+   * with the latest `current` record on concurrent modification.
+   */
+  private async handleMemoryItemRequest(request: Request): Promise<Response> {
+    const method = (request.method || "GET").toUpperCase();
+    const url = new URL(request.url, "http://localhost");
+
+    try {
+      if (method === "GET") {
+        const id = parseStrictMemoryId(url.searchParams.get("id"));
+        if (!id) {
+          return jsonHttpResponse(400, {
+            ok: false,
+            error: "VALIDATION_ERROR",
+            message: "Valid id query parameter is required",
+          });
+        }
+        const res = await this.client.getMemory(id, request.signal);
+        return jsonHttpResponse(200, { ok: true, memory: res.memory });
+      }
+
+      if (method === "PATCH") {
+        const parsed = await readOptionalJsonObjectBody(request, true);
+        if (!parsed.ok) {
+          return jsonHttpResponse(parsed.status, {
+            ok: false,
+            error: parsed.error,
+            message: parsed.message,
+          });
+        }
+        const body = parsed.value;
+        for (const key of Object.keys(body)) {
+          if (!PATCH_MEMORY_ALLOWED_KEYS.has(key)) {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: `Unsupported field: ${key}`,
+            });
+          }
+        }
+        const id = parseStrictMemoryId(body["id"]);
+        if (!id) {
+          return jsonHttpResponse(400, {
+            ok: false,
+            error: "VALIDATION_ERROR",
+            message: "Valid non-empty id is required",
+          });
+        }
+
+        const updateParams: UpdateParams = { id };
+        let editableFieldCount = 0;
+
+        if (body["title"] !== undefined) {
+          if (typeof body["title"] !== "string" || body["title"].trim().length === 0) {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "title must be a non-empty string",
+            });
+          }
+          updateParams.title = body["title"].trim();
+          editableFieldCount++;
+        }
+        if (body["content"] !== undefined) {
+          if (typeof body["content"] !== "string" || body["content"].trim().length === 0) {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "content must be a non-empty string",
+            });
+          }
+          updateParams.content = body["content"].trim();
+          editableFieldCount++;
+        }
+        if (body["kind"] !== undefined) {
+          if (
+            typeof body["kind"] !== "string" ||
+            !ALLOWED_MEMORY_KINDS.has(body["kind"] as MemoryKind)
+          ) {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "kind must be one of preference, experience, fact",
+            });
+          }
+          updateParams.kind = body["kind"] as MemoryKind;
+          editableFieldCount++;
+        }
+        if (body["scope"] !== undefined) {
+          if (typeof body["scope"] !== "string" || body["scope"].trim().length === 0) {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "scope must be a non-empty string",
+            });
+          }
+          updateParams.scope = body["scope"].trim();
+          editableFieldCount++;
+        }
+        if (body["applies_when"] !== undefined) {
+          if (typeof body["applies_when"] !== "string") {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "applies_when must be a string",
+            });
+          }
+          updateParams.applies_when = body["applies_when"].trim();
+          editableFieldCount++;
+        }
+        if (body["keywords"] !== undefined) {
+          if (typeof body["keywords"] !== "string") {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "keywords must be a string",
+            });
+          }
+          updateParams.keywords = body["keywords"].trim();
+          editableFieldCount++;
+        }
+        if (body["pinned"] !== undefined) {
+          if (typeof body["pinned"] !== "boolean") {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "pinned must be a boolean",
+            });
+          }
+          updateParams.pinned = body["pinned"];
+          editableFieldCount++;
+        }
+        if (body["expected_updated_at"] !== undefined) {
+          if (
+            typeof body["expected_updated_at"] !== "number" ||
+            !Number.isFinite(body["expected_updated_at"])
+          ) {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "expected_updated_at must be a finite number",
+            });
+          }
+          updateParams.expected_updated_at = body["expected_updated_at"];
+        }
+        if (body["reason"] !== undefined) {
+          if (typeof body["reason"] !== "string") {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "reason must be a string",
+            });
+          }
+          if (body["reason"].trim().length > 0) {
+            updateParams.reason = body["reason"].trim();
+          }
+        }
+        let sessionId = "";
+        if (body["sessionId"] !== undefined) {
+          if (typeof body["sessionId"] !== "string") {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "sessionId must be a string",
+            });
+          }
+          sessionId = body["sessionId"].trim();
+        }
+        if (editableFieldCount === 0) {
+          return jsonHttpResponse(400, {
+            ok: false,
+            error: "VALIDATION_ERROR",
+            message: "At least one editable field is required",
+          });
+        }
+        if (!updateParams.reason) {
+          updateParams.reason = "Edited via DSH Web UI";
+        }
+
+        const res = await this.client.update(updateParams, { signal: request.signal });
+        if (sessionId.length > 0) {
+          this.emitSessionActivityEvent(sessionId, 0, this.config.now());
+        }
+        return jsonHttpResponse(200, {
+          ok: true,
+          memory: res.memory,
+          revision_id: res.revision_id,
+        });
+      }
+
+      if (method === "DELETE") {
+        const parsed = await readOptionalJsonObjectBody(request, false);
+        if (!parsed.ok) {
+          return jsonHttpResponse(parsed.status, {
+            ok: false,
+            error: parsed.error,
+            message: parsed.message,
+          });
+        }
+        const body = parsed.value;
+        for (const key of Object.keys(body)) {
+          if (!DELETE_MEMORY_ALLOWED_KEYS.has(key)) {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: `Unsupported field: ${key}`,
+            });
+          }
+        }
+        const rawId = body["id"] !== undefined ? body["id"] : url.searchParams.get("id");
+        const id = parseStrictMemoryId(rawId);
+        if (!id) {
+          return jsonHttpResponse(400, {
+            ok: false,
+            error: "VALIDATION_ERROR",
+            message: "Valid non-empty id is required",
+          });
+        }
+
+        const deleteParams: DeleteParams = { id };
+        if (body["expected_updated_at"] !== undefined) {
+          if (
+            typeof body["expected_updated_at"] !== "number" ||
+            !Number.isFinite(body["expected_updated_at"])
+          ) {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "expected_updated_at must be a finite number",
+            });
+          }
+          deleteParams.expected_updated_at = body["expected_updated_at"];
+        }
+        if (body["reason"] !== undefined) {
+          if (typeof body["reason"] !== "string") {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "reason must be a string",
+            });
+          }
+          if (body["reason"].trim().length > 0) {
+            deleteParams.reason = body["reason"].trim();
+          }
+        }
+        let sessionId = "";
+        if (body["sessionId"] !== undefined) {
+          if (typeof body["sessionId"] !== "string") {
+            return jsonHttpResponse(400, {
+              ok: false,
+              error: "VALIDATION_ERROR",
+              message: "sessionId must be a string",
+            });
+          }
+          sessionId = body["sessionId"].trim();
+        } else {
+          sessionId = url.searchParams.get("sessionId")?.trim() ?? "";
+        }
+        if (!deleteParams.reason) {
+          deleteParams.reason = "Deleted via DSH Web UI";
+        }
+
+        const res = await this.client.delete(deleteParams, { signal: request.signal });
+        if (sessionId.length > 0) {
+          this.emitSessionActivityEvent(sessionId, 0, this.config.now());
+        }
+        return jsonHttpResponse(200, {
+          ok: true,
+          deleted: true,
+          id: res.id,
+          revision_id: res.revision_id,
+        });
+      }
+
+      return jsonHttpResponse(
+        405,
+        { ok: false, error: "METHOD_NOT_ALLOWED", message: `Method ${method} not allowed` },
+        { allow: "GET, PATCH, DELETE" },
+      );
+    } catch (err) {
+      return this.memoryItemErrorResponse(err);
+    }
+  }
+
   private registerHostActivityRoute(): void {
     let routeDisposed = false;
     const currentDisposers: Array<() => void> = [];
@@ -929,6 +1305,18 @@ export class LiteMemDshAdapter {
       if (typeof disposeStream === "function") {
         currentDisposers.push(() => {
           void disposeStream();
+        });
+      }
+
+      const disposeMemoryItem = conn.fetch.register({
+        path: LITEMEM_MEMORY_ITEM_PATH,
+        methods: ["GET", "PATCH", "DELETE"],
+        requestBody: "buffered",
+        fetch: (request: Request) => this.handleMemoryItemRequest(request),
+      });
+      if (typeof disposeMemoryItem === "function") {
+        currentDisposers.push(() => {
+          void disposeMemoryItem();
         });
       }
 

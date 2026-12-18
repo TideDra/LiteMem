@@ -144,6 +144,10 @@ export interface DeleteResponse {
   revision_id?: number;
 }
 
+export interface GetMemoryResponse {
+  memory: MemoryRecord;
+}
+
 export interface WriterLeaseAcquireParams {
   owner?: string;
   ttl_ms?: number;

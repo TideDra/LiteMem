@@ -2,7 +2,8 @@
  * Zero-build DSH Web UI plugin for LiteMem (`@local/dsh-litemem-memory`).
  *
  * Mounted into `conversation.chat.turnTail` — a minimalist per-turn memory
- * activity pill matching DSH's native `记忆来源` style with 0 KV-cache impact.
+ * activity pill ("记忆活动" / "Memory activity") with inline Edit/Delete CRUD
+ * and 0 KV-cache impact.
  *
  * - Reads: parsed directly from `useChat` snapshot nodes for `turn.turn`
  *   (exact `<litemem-bootstrap>`, `<litemem-recall source="recall|fork-watcher">`,
@@ -10,6 +11,8 @@
  * - Writes: fetched from `GET /api/local/litemem-memory/session-activity?sessionId=<id>`
  *   (live per-turn Write Extractor mutations + `/v1/revisions` cold fallback),
  *   plus exact `trigger_memory_update` tool results in the turn.
+ * - Inline CRUD: `GET` / `PATCH` / `DELETE /api/local/litemem-memory/memory`
+ *   with optimistic `expected_updated_at` CAS and 0 LLM conversation mutation.
  */
 (function registerLiteMemWebClient() {
   if (
@@ -30,8 +33,10 @@
       const STYLE_ELEMENT_ID = "dsh-litemem-memory-styles";
       const ACTIVITY_ENDPOINT = "/api/local/litemem-memory/session-activity";
       const ACTIVITY_STREAM_ENDPOINT = "/api/local/litemem-memory/session-activity/stream";
+      const MEMORY_ITEM_ENDPOINT = "/api/local/litemem-memory/memory";
       const FETCH_COOLDOWN_MS = 400;
       const EXPAND_STALE_MS = 2000;
+      const SAVED_NOTICE_MS = 2500;
 
       const CSS = `
 /* ---- LiteMem per-turn memory activity (conversation.chat.turnTail) ------ */
@@ -268,13 +273,194 @@
   color: var(--dsw-alias-label-caption, #9ca3af);
   font-size: 11px;
 }
+.litemem-tail-item-deleted {
+  opacity: 0.68;
+}
+.litemem-tail-item-deleted .litemem-tail-title {
+  text-decoration: line-through;
+  color: var(--dsw-alias-label-tertiary, #8b949e);
+}
+.litemem-tail-badge-pinned {
+  color: var(--dsw-alias-state-warn-primary, #d29922);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 40%, transparent);
+}
+.litemem-tail-badge-deleted {
+  color: var(--dsw-alias-state-error-primary, #f85149);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #f85149) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #f85149) 8%, transparent);
+}
+.litemem-tail-badge-superseded {
+  color: var(--dsw-alias-state-business-primary, #58a6ff);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #58a6ff) 45%, transparent);
+}
+.litemem-tail-detail-bar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.litemem-tail-detail-meta {
+  flex: 1;
+  min-width: 0;
+}
+.litemem-tail-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.litemem-tail-action-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  font: inherit;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-secondary, #57606a);
+  background: transparent;
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.28));
+  border-radius: var(--dsw-radius-sm, 6px);
+  cursor: pointer;
+}
+.litemem-tail-action-btn:hover:not(:disabled) {
+  color: var(--dsw-alias-label-primary, #1f2328);
+  background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.12));
+  border-color: var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.45));
+}
+.litemem-tail-action-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.litemem-tail-action-btn-primary {
+  color: var(--dsw-alias-state-business-primary, #58a6ff);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #58a6ff) 50%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #58a6ff) 10%, transparent);
+}
+.litemem-tail-action-btn-primary:hover:not(:disabled) {
+  color: var(--dsw-alias-state-business-primary, #58a6ff);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #58a6ff) 18%, transparent);
+}
+.litemem-tail-action-btn-danger {
+  color: var(--dsw-alias-state-error-primary, #f85149);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #f85149) 40%, transparent);
+}
+.litemem-tail-action-btn-danger:hover:not(:disabled) {
+  color: var(--dsw-alias-state-error-primary, #f85149);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #f85149) 12%, transparent);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #f85149) 55%, transparent);
+}
+.litemem-tail-saved-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  font-size: 10px;
+  line-height: 15px;
+  border-radius: var(--dsw-radius-sm, 5px);
+  color: var(--dsw-alias-state-success-primary, #3fb950);
+  border: 0.5px solid color-mix(in srgb, var(--dsw-alias-state-success-primary, #3fb950) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #3fb950) 10%, transparent);
+}
+.litemem-tail-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0;
+  padding: 6px 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  border-radius: var(--dsw-radius-sm, 6px);
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.25));
+  background: var(--dsw-alias-markdown-code-block, rgba(127, 127, 127, 0.08));
+  color: var(--dsw-alias-label-secondary, #57606a);
+}
+.litemem-tail-banner-warn {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 10%, transparent);
+  color: var(--dsw-alias-label-primary, #1f2328);
+}
+.litemem-tail-banner-error {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary, #f85149) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #f85149) 10%, transparent);
+  color: var(--dsw-alias-state-error-primary, #f85149);
+}
+.litemem-tail-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.litemem-tail-editor {
+  margin-top: 6px;
+  padding: 8px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.35));
+  border-radius: var(--dsw-radius-md, 8px);
+  background: var(--dsw-alias-markdown-code-block, rgba(127, 127, 127, 0.05));
+}
+.litemem-tail-editor-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 6px;
+}
+.litemem-tail-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 6px;
+}
+.litemem-tail-field:first-child,
+.litemem-tail-editor-grid .litemem-tail-field {
+  margin-top: 0;
+}
+.litemem-tail-field-label {
+  font-size: 10px;
+  line-height: 14px;
+  color: var(--dsw-alias-label-tertiary, #8b949e);
+}
+.litemem-tail-input,
+.litemem-tail-select,
+.litemem-tail-textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-primary, #1f2328);
+  background: var(--dsw-alias-bg-layer-1, #ffffff);
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.38));
+  border-radius: var(--dsw-radius-sm, 5px);
+}
+.litemem-tail-textarea {
+  min-height: 76px;
+  resize: vertical;
+  white-space: pre-wrap;
+}
+.litemem-tail-editor-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+.litemem-tail-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, #57606a);
+  cursor: pointer;
+}
 `;
 
       const STRINGS = {
         zh: {
-          "pill.readOnly": "记忆来源 {reads} 条回忆",
-          "pill.writeOnly": "记忆更新 {writes} 条变更",
-          "pill.both": "记忆来源 · 读 {reads} 条 · 写 {writes} 条",
+          "pill.readOnly": "记忆活动 · 读 {reads} 条",
+          "pill.writeOnly": "记忆活动 · 写 {writes} 条",
+          "pill.both": "记忆活动 · 读 {reads} 条 · 写 {writes} 条",
           "card.title": "本轮记忆活动",
           "card.refresh": "刷新记忆状态",
           "card.close": "关闭",
@@ -306,11 +492,46 @@
           "field.revision": "修订号",
           "detail.titleMapOnly": "仅注入标题地图索引（完整正文需通过 memory_search 读取）。",
           "detail.noContent": "无正文内容。",
+          "badge.pinned": "置顶",
+          "badge.deleted": "已删除",
+          "badge.superseded": "已覆盖",
+          "crud.edit": "编辑",
+          "crud.delete": "删除",
+          "crud.save": "保存",
+          "crud.saving": "保存中…",
+          "crud.cancel": "取消",
+          "crud.confirmDelete": "确认删除",
+          "crud.deleting": "删除中…",
+          "crud.deletePrompt": "确认删除这条记忆？删除后会移出检索。",
+          "crud.deleteAnyway": "仍要删除",
+          "crud.reloadLatest": "加载最新版本",
+          "crud.retry": "重试",
+          "crud.dismiss": "关闭",
+          "crud.loading": "正在加载最新记忆…",
+          "crud.saved": "已保存",
+          "crud.field.title": "标题",
+          "crud.field.kind": "类型",
+          "crud.field.scope": "作用域",
+          "crud.field.appliesWhen": "适用条件",
+          "crud.field.keywords": "关键词",
+          "crud.field.pinned": "置顶此记忆",
+          "crud.field.content": "正文",
+          "crud.validationRequired": "标题、作用域和正文不能为空。",
+          "crud.conflictEdit": "该记忆已被并发修改（版本冲突），请加载最新版本后再保存。",
+          "crud.conflictDelete": "该记忆已被并发修改（版本冲突），请确认最新版本后再删除。",
+          "crud.deadDeleted": "该记忆已删除，无法继续编辑或删除。",
+          "crud.deadSuperseded": "该记忆已被覆盖，无法继续编辑或删除。",
+          "crud.deadSupersededBy": "该记忆已被 {id} 覆盖，无法继续编辑或删除。",
+          "crud.missingVersion": "无法获取有效版本号（updated_at），已阻止删除以防并发覆盖。",
+          "crud.loadError": "加载最新记忆失败。",
+          "crud.saveError": "保存记忆失败。",
+          "crud.deleteError": "删除记忆失败。",
+          "crud.notFound": "未找到该记忆。",
         },
         en: {
-          "pill.readOnly": "Memory sources {reads} recalled",
-          "pill.writeOnly": "Memory updated {writes} changes",
-          "pill.both": "Memory · {reads} read · {writes} written",
+          "pill.readOnly": "Memory activity · {reads} read",
+          "pill.writeOnly": "Memory activity · {writes} written",
+          "pill.both": "Memory activity · {reads} read · {writes} written",
           "card.title": "Turn Memory Activity",
           "card.refresh": "Refresh memory activity",
           "card.close": "Close",
@@ -342,6 +563,41 @@
           "field.revision": "Revision",
           "detail.titleMapOnly": "Title map index entry only (call memory_search for full body).",
           "detail.noContent": "No body content.",
+          "badge.pinned": "Pinned",
+          "badge.deleted": "Deleted",
+          "badge.superseded": "Superseded",
+          "crud.edit": "Edit",
+          "crud.delete": "Delete",
+          "crud.save": "Save",
+          "crud.saving": "Saving…",
+          "crud.cancel": "Cancel",
+          "crud.confirmDelete": "Confirm delete",
+          "crud.deleting": "Deleting…",
+          "crud.deletePrompt": "Delete this memory? It will be removed from retrieval.",
+          "crud.deleteAnyway": "Delete anyway",
+          "crud.reloadLatest": "Reload latest",
+          "crud.retry": "Retry",
+          "crud.dismiss": "Dismiss",
+          "crud.loading": "Loading latest memory…",
+          "crud.saved": "Saved",
+          "crud.field.title": "Title",
+          "crud.field.kind": "Kind",
+          "crud.field.scope": "Scope",
+          "crud.field.appliesWhen": "Applies when",
+          "crud.field.keywords": "Keywords",
+          "crud.field.pinned": "Pin this memory",
+          "crud.field.content": "Content",
+          "crud.validationRequired": "Title, scope, and content are required.",
+          "crud.conflictEdit": "This memory was modified concurrently (version conflict). Reload the latest version before saving.",
+          "crud.conflictDelete": "This memory was modified concurrently (version conflict). Review the latest version before deleting.",
+          "crud.deadDeleted": "This memory has been deleted and can no longer be edited or deleted.",
+          "crud.deadSuperseded": "This memory has been superseded and can no longer be edited or deleted.",
+          "crud.deadSupersededBy": "This memory has been superseded by {id} and can no longer be edited or deleted.",
+          "crud.missingVersion": "Missing valid memory version (updated_at); deletion is disabled to prevent blind overwrites.",
+          "crud.loadError": "Failed to load latest memory.",
+          "crud.saveError": "Failed to save memory.",
+          "crud.deleteError": "Failed to delete memory.",
+          "crud.notFound": "Memory not found.",
         },
       };
 
@@ -939,6 +1195,8 @@
 
       // ---- Shared Per-Session Abort-Safe + SSE-Invalidated Activity Store -
 
+      const EMPTY_MEMORY_OVERRIDES = new Map();
+
       function createSessionActivityStore(options = {}) {
         const fetchImpl =
           options.fetchImpl || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
@@ -963,6 +1221,7 @@
               eventSource: null,
               sseCleanup: null,
               subscribers: new Set(),
+              memoryOverrides: new Map(),
               version: 0,
             };
             entries.set(sessionId, entry);
@@ -979,6 +1238,19 @@
               // Ignore subscriber errors
             }
           }
+        }
+
+        function setMemoryOverride(sessionId, memoryPatch) {
+          if (!sessionId || !memoryPatch || typeof memoryPatch.id !== "string" || !memoryPatch.id) {
+            return;
+          }
+          const entry = entries.get(sessionId);
+          if (!entry) return;
+          const prev = entry.memoryOverrides.get(memoryPatch.id) || {};
+          const nextOverrides = new Map(entry.memoryOverrides);
+          nextOverrides.set(memoryPatch.id, { ...prev, ...memoryPatch });
+          entry.memoryOverrides = nextOverrides;
+          notify(entry);
         }
 
         function closeEventSource(entry) {
@@ -1103,6 +1375,171 @@
           return run;
         }
 
+        async function getMemory(id, signal, sessionId) {
+          if (!fetchImpl) {
+            return { ok: false, status: 0, error: "UNAVAILABLE", message: formatMessage("crud.loadError") };
+          }
+          const url = `${MEMORY_ITEM_ENDPOINT}?id=${encodeURIComponent(id)}`;
+          try {
+            const res = await fetchImpl(url, {
+              method: "GET",
+              credentials: "same-origin",
+              headers: { accept: "application/json" },
+              signal,
+            });
+            const payload = await res.json().catch(() => null);
+            if (signal?.aborted) {
+              return { ok: false, status: 0, aborted: true, error: "ABORTED", message: "" };
+            }
+            if (res.ok && payload && payload.ok === true && payload.memory) {
+              if (sessionId && payload.memory.status && payload.memory.status !== "active") {
+                setMemoryOverride(sessionId, payload.memory);
+              }
+              return { ok: true, status: res.status, memory: payload.memory };
+            }
+            return {
+              ok: false,
+              status: res.status,
+              error: payload?.error || "HTTP_ERROR",
+              message:
+                res.status === 404
+                  ? formatMessage("crud.notFound")
+                  : payload?.message || formatMessage("crud.loadError"),
+              current: payload?.current || null,
+            };
+          } catch (err) {
+            if (signal?.aborted) {
+              return { ok: false, status: 0, aborted: true, error: "ABORTED", message: "" };
+            }
+            return {
+              ok: false,
+              status: 0,
+              error: "NETWORK_ERROR",
+              message: err instanceof Error && err.message ? err.message : formatMessage("crud.loadError"),
+            };
+          }
+        }
+
+        async function patchMemory(body, signal, sessionId) {
+          if (!fetchImpl) {
+            return { ok: false, status: 0, error: "UNAVAILABLE", message: formatMessage("crud.saveError") };
+          }
+          const payloadToSend = {
+            ...body,
+            ...(sessionId ? { sessionId } : {}),
+          };
+          try {
+            const res = await fetchImpl(MEMORY_ITEM_ENDPOINT, {
+              method: "PATCH",
+              credentials: "same-origin",
+              headers: {
+                accept: "application/json",
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(payloadToSend),
+              signal,
+            });
+            const payload = await res.json().catch(() => null);
+            if (signal?.aborted) {
+              return { ok: false, status: 0, aborted: true, error: "ABORTED", message: "" };
+            }
+            if (res.ok && payload && payload.ok === true && payload.memory) {
+              if (sessionId) {
+                setMemoryOverride(sessionId, payload.memory);
+              }
+              return {
+                ok: true,
+                status: res.status,
+                memory: payload.memory,
+                revision_id: payload.revision_id,
+              };
+            }
+            if (res.status === 409 && payload?.current && sessionId && payload.current.status !== "active") {
+              setMemoryOverride(sessionId, payload.current);
+            }
+            return {
+              ok: false,
+              status: res.status,
+              error: payload?.error || "HTTP_ERROR",
+              message:
+                res.status === 404
+                  ? formatMessage("crud.notFound")
+                  : payload?.message || formatMessage("crud.saveError"),
+              current: payload?.current || null,
+            };
+          } catch (err) {
+            if (signal?.aborted) {
+              return { ok: false, status: 0, aborted: true, error: "ABORTED", message: "" };
+            }
+            return {
+              ok: false,
+              status: 0,
+              error: "NETWORK_ERROR",
+              message: err instanceof Error && err.message ? err.message : formatMessage("crud.saveError"),
+            };
+          }
+        }
+
+        async function deleteMemory(body, signal, sessionId) {
+          if (!fetchImpl) {
+            return { ok: false, status: 0, error: "UNAVAILABLE", message: formatMessage("crud.deleteError") };
+          }
+          const payloadToSend = {
+            ...body,
+            ...(sessionId ? { sessionId } : {}),
+          };
+          try {
+            const res = await fetchImpl(MEMORY_ITEM_ENDPOINT, {
+              method: "DELETE",
+              credentials: "same-origin",
+              headers: {
+                accept: "application/json",
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(payloadToSend),
+              signal,
+            });
+            const payload = await res.json().catch(() => null);
+            if (signal?.aborted) {
+              return { ok: false, status: 0, aborted: true, error: "ABORTED", message: "" };
+            }
+            if (res.ok && payload && payload.ok === true) {
+              if (sessionId) {
+                setMemoryOverride(sessionId, { id: payload.id || body.id, status: "deleted" });
+              }
+              return {
+                ok: true,
+                status: res.status,
+                id: payload.id || body.id,
+                revision_id: payload.revision_id,
+              };
+            }
+            if (res.status === 409 && payload?.current && sessionId) {
+              setMemoryOverride(sessionId, payload.current);
+            }
+            return {
+              ok: false,
+              status: res.status,
+              error: payload?.error || "HTTP_ERROR",
+              message:
+                res.status === 404
+                  ? formatMessage("crud.notFound")
+                  : payload?.message || formatMessage("crud.deleteError"),
+              current: payload?.current || null,
+            };
+          } catch (err) {
+            if (signal?.aborted) {
+              return { ok: false, status: 0, aborted: true, error: "ABORTED", message: "" };
+            }
+            return {
+              ok: false,
+              status: 0,
+              error: "NETWORK_ERROR",
+              message: err instanceof Error && err.message ? err.message : formatMessage("crud.deleteError"),
+            };
+          }
+        }
+
         function subscribe(sessionId, listener) {
           const entry = ensureEntry(sessionId);
           const wasEmpty = entry.subscribers.size === 0;
@@ -1121,12 +1558,21 @@
 
         function getSnapshot(sessionId) {
           const entry = entries.get(sessionId);
-          if (!entry) return { data: null, loading: false, lastFetchedAt: 0, version: 0 };
+          if (!entry) {
+            return {
+              data: null,
+              loading: false,
+              lastFetchedAt: 0,
+              version: 0,
+              memoryOverrides: EMPTY_MEMORY_OVERRIDES,
+            };
+          }
           return {
             data: entry.data,
             loading: entry.loading,
             lastFetchedAt: entry.lastFetchedAt,
             version: entry.version,
+            memoryOverrides: entry.memoryOverrides,
           };
         }
 
@@ -1142,6 +1588,10 @@
           subscribe,
           getSnapshot,
           refresh,
+          getMemory,
+          patchMemory,
+          deleteMemory,
+          setMemoryOverride,
           disposeAll,
         };
       }
@@ -1150,19 +1600,444 @@
 
       // ---- UI Components --------------------------------------------------
 
-      function ReadEntryRow({ item, open, onToggle }) {
+      function resolveDisplayedItem(item, override) {
+        if (!override) {
+          return {
+            ...item,
+            liveStatus: "active",
+            pinned: Boolean(item.pinned),
+            supersededBy: null,
+          };
+        }
+        const nextAppliesWhen =
+          typeof override.applies_when === "string" ? override.applies_when : item.appliesWhen;
+        const nextContent = typeof override.content === "string" ? override.content : item.content;
+        return {
+          ...item,
+          ...(typeof override.title === "string" && override.title.trim().length > 0
+            ? { title: override.title }
+            : {}),
+          ...(typeof override.kind === "string" && override.kind ? { kind: override.kind } : {}),
+          ...(typeof override.scope === "string" && override.scope ? { scope: override.scope } : {}),
+          ...(nextAppliesWhen !== undefined ? { appliesWhen: nextAppliesWhen } : {}),
+          ...(nextContent !== undefined ? { content: nextContent } : {}),
+          ...(typeof override.keywords === "string" ? { keywords: override.keywords } : {}),
+          pinned: typeof override.pinned === "boolean" ? override.pinned : Boolean(item.pinned),
+          liveStatus: override.status || "active",
+          supersededBy: override.superseded_by || null,
+          updatedAt: typeof override.updated_at === "number" ? override.updated_at : item.updatedAt,
+        };
+      }
+
+      function renderRowActionButtons({ item, isDead, crudState, justSaved, crudHandlers }) {
+        const busy =
+          crudState &&
+          (crudState.mode === "loading_edit" ||
+            crudState.mode === "deleting" ||
+            Boolean(crudState.loading) ||
+            Boolean(crudState.saving));
+        const disableActions = isDead || Boolean(busy);
+
+        return h(
+          "span",
+          { className: "litemem-tail-row-actions" },
+          justSaved
+            ? h("span", { className: "litemem-tail-saved-badge", "data-litemem-saved": "true" }, formatMessage("crud.saved"))
+            : null,
+          h(
+            "button",
+            {
+              type: "button",
+              className: "litemem-tail-action-btn",
+              "data-litemem-action": "edit",
+              "data-memory-id": item.id,
+              disabled: disableActions,
+              onClick: () => crudHandlers.onStartEdit(),
+            },
+            formatMessage("crud.edit"),
+          ),
+          h(
+            "button",
+            {
+              type: "button",
+              className: "litemem-tail-action-btn litemem-tail-action-btn-danger",
+              "data-litemem-action": "delete",
+              "data-memory-id": item.id,
+              disabled: disableActions,
+              onClick: () => crudHandlers.onStartDelete(),
+            },
+            formatMessage("crud.delete"),
+          ),
+        );
+      }
+
+      function renderCrudPanel({ crudState, crudHandlers }) {
+        if (!crudState) return null;
+
+        if (crudState.mode === "loading_edit") {
+          return h(
+            "div",
+            { className: "litemem-tail-banner", "data-litemem-crud": "loading" },
+            h("span", null, formatMessage("crud.loading")),
+            h(
+              "span",
+              { className: "litemem-tail-banner-actions" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "litemem-tail-action-btn",
+                  "data-litemem-action": "cancel",
+                  onClick: () => crudHandlers.onCancel(),
+                },
+                formatMessage("crud.cancel"),
+              ),
+            ),
+          );
+        }
+
+        if (crudState.mode === "error") {
+          return h(
+            "div",
+            { className: "litemem-tail-banner litemem-tail-banner-error", "data-litemem-crud": "error" },
+            h("span", null, crudState.error || formatMessage("crud.loadError")),
+            h(
+              "span",
+              { className: "litemem-tail-banner-actions" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "litemem-tail-action-btn",
+                  "data-litemem-action": "retry-edit",
+                  onClick: () => crudHandlers.onStartEdit(),
+                },
+                formatMessage("crud.retry"),
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "litemem-tail-action-btn",
+                  "data-litemem-action": "cancel",
+                  onClick: () => crudHandlers.onCancel(),
+                },
+                formatMessage("crud.cancel"),
+              ),
+            ),
+          );
+        }
+
+        if (crudState.mode === "dead_record") {
+          const rec = crudState.deadRecord;
+          let notice;
+          if (rec && rec.status === "superseded") {
+            notice = rec.superseded_by
+              ? formatMessage("crud.deadSupersededBy", { id: rec.superseded_by })
+              : formatMessage("crud.deadSuperseded");
+          } else {
+            notice = formatMessage("crud.deadDeleted");
+          }
+          return h(
+            "div",
+            { className: "litemem-tail-banner litemem-tail-banner-warn", "data-litemem-crud": "dead" },
+            h("span", null, notice),
+            h(
+              "span",
+              { className: "litemem-tail-banner-actions" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "litemem-tail-action-btn",
+                  "data-litemem-action": "dismiss",
+                  onClick: () => crudHandlers.onCancel(),
+                },
+                formatMessage("crud.dismiss"),
+              ),
+            ),
+          );
+        }
+
+        if (crudState.mode === "confirm_delete" || crudState.mode === "deleting") {
+          const loading = Boolean(crudState.loading);
+          const deleting = crudState.mode === "deleting" || Boolean(crudState.saving);
+          const isConflict = Boolean(crudState.isConflict);
+          const hasValidCas =
+            typeof crudState.expectedUpdatedAt === "number" &&
+            Number.isFinite(crudState.expectedUpdatedAt);
+          const conflictCurrent = crudState.conflictCurrent;
+          const bannerMessage = loading
+            ? formatMessage("crud.loading")
+            : crudState.error
+              ? crudState.error
+              : formatMessage("crud.deletePrompt");
+          const canRetryLoad = !loading && !deleting && !hasValidCas && !isConflict;
+
+          return h(
+            "div",
+            {
+              className: `litemem-tail-banner ${isConflict || (!loading && crudState.error) ? "litemem-tail-banner-error" : "litemem-tail-banner-warn"}`,
+              "data-litemem-crud": "confirm-delete",
+              "data-litemem-conflict": isConflict ? "true" : "false",
+            },
+            h(
+              "span",
+              null,
+              bannerMessage,
+              isConflict && conflictCurrent && conflictCurrent.title
+                ? ` (${conflictCurrent.title})`
+                : "",
+            ),
+            h(
+              "span",
+              { className: "litemem-tail-banner-actions" },
+              canRetryLoad
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "litemem-tail-action-btn",
+                      "data-litemem-action": "retry-delete-load",
+                      onClick: () => crudHandlers.onStartDelete(),
+                    },
+                    formatMessage("crud.retry"),
+                  )
+                : null,
+              isConflict && !hasValidCas
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "litemem-tail-action-btn",
+                      "data-litemem-action": "reload-latest",
+                      disabled: deleting,
+                      onClick: () => crudHandlers.onStartDelete(),
+                    },
+                    formatMessage("crud.reloadLatest"),
+                  )
+                : null,
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "litemem-tail-action-btn",
+                  "data-litemem-action": "cancel-delete",
+                  disabled: deleting,
+                  onClick: () => crudHandlers.onCancel(),
+                },
+                formatMessage("crud.cancel"),
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "litemem-tail-action-btn litemem-tail-action-btn-danger",
+                  "data-litemem-action": "confirm-delete",
+                  disabled: loading || deleting || !hasValidCas,
+                  onClick: () => crudHandlers.onConfirmDelete(),
+                },
+                deleting
+                  ? formatMessage("crud.deleting")
+                  : formatMessage(isConflict ? "crud.deleteAnyway" : "crud.confirmDelete"),
+              ),
+            ),
+          );
+        }
+
+        if (crudState.mode === "editing" && crudState.form) {
+          const form = crudState.form;
+          const saving = Boolean(crudState.saving);
+          return h(
+            "div",
+            { className: "litemem-tail-editor", "data-litemem-crud": "editor" },
+            crudState.error
+              ? h(
+                  "div",
+                  {
+                    className: "litemem-tail-banner litemem-tail-banner-error",
+                    "data-litemem-conflict": crudState.isConflict ? "true" : "false",
+                  },
+                  h("span", null, crudState.error),
+                  crudState.isConflict
+                    ? h(
+                        "span",
+                        { className: "litemem-tail-banner-actions" },
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "litemem-tail-action-btn",
+                            "data-litemem-action": "reload-latest",
+                            disabled: saving,
+                            onClick: () => crudHandlers.onReloadLatest(),
+                          },
+                          formatMessage("crud.reloadLatest"),
+                        ),
+                      )
+                    : null,
+                )
+              : null,
+            h(
+              "label",
+              { className: "litemem-tail-field" },
+              h("span", { className: "litemem-tail-field-label" }, formatMessage("crud.field.title")),
+              h("input", {
+                type: "text",
+                className: "litemem-tail-input",
+                name: "title",
+                value: form.title,
+                disabled: saving,
+                onChange: (e) => crudHandlers.onFieldChange("title", e.target.value),
+              }),
+            ),
+            h(
+              "div",
+              { className: "litemem-tail-editor-grid" },
+              h(
+                "label",
+                { className: "litemem-tail-field" },
+                h("span", { className: "litemem-tail-field-label" }, formatMessage("crud.field.kind")),
+                h(
+                  "select",
+                  {
+                    className: "litemem-tail-select",
+                    name: "kind",
+                    value: form.kind,
+                    disabled: saving,
+                    onChange: (e) => crudHandlers.onFieldChange("kind", e.target.value),
+                  },
+                  h("option", { value: "preference" }, formatMessage("kind.preference")),
+                  h("option", { value: "experience" }, formatMessage("kind.experience")),
+                  h("option", { value: "fact" }, formatMessage("kind.fact")),
+                ),
+              ),
+              h(
+                "label",
+                { className: "litemem-tail-field" },
+                h("span", { className: "litemem-tail-field-label" }, formatMessage("crud.field.scope")),
+                h("input", {
+                  type: "text",
+                  className: "litemem-tail-input",
+                  name: "scope",
+                  value: form.scope,
+                  disabled: saving,
+                  onChange: (e) => crudHandlers.onFieldChange("scope", e.target.value),
+                }),
+              ),
+            ),
+            h(
+              "div",
+              { className: "litemem-tail-editor-grid" },
+              h(
+                "label",
+                { className: "litemem-tail-field" },
+                h("span", { className: "litemem-tail-field-label" }, formatMessage("crud.field.appliesWhen")),
+                h("input", {
+                  type: "text",
+                  className: "litemem-tail-input",
+                  name: "applies_when",
+                  value: form.applies_when,
+                  disabled: saving,
+                  onChange: (e) => crudHandlers.onFieldChange("applies_when", e.target.value),
+                }),
+              ),
+              h(
+                "label",
+                { className: "litemem-tail-field" },
+                h("span", { className: "litemem-tail-field-label" }, formatMessage("crud.field.keywords")),
+                h("input", {
+                  type: "text",
+                  className: "litemem-tail-input",
+                  name: "keywords",
+                  value: form.keywords,
+                  disabled: saving,
+                  onChange: (e) => crudHandlers.onFieldChange("keywords", e.target.value),
+                }),
+              ),
+            ),
+            h(
+              "label",
+              { className: "litemem-tail-field" },
+              h("span", { className: "litemem-tail-field-label" }, formatMessage("crud.field.content")),
+              h("textarea", {
+                className: "litemem-tail-textarea",
+                name: "content",
+                rows: 4,
+                value: form.content,
+                disabled: saving,
+                onChange: (e) => crudHandlers.onFieldChange("content", e.target.value),
+              }),
+            ),
+            h(
+              "div",
+              { className: "litemem-tail-editor-foot" },
+              h(
+                "label",
+                { className: "litemem-tail-checkbox-label" },
+                h("input", {
+                  type: "checkbox",
+                  name: "pinned",
+                  checked: Boolean(form.pinned),
+                  disabled: saving,
+                  onChange: (e) => crudHandlers.onFieldChange("pinned", Boolean(e.target.checked)),
+                }),
+                h("span", null, formatMessage("crud.field.pinned")),
+              ),
+              h(
+                "span",
+                { className: "litemem-tail-row-actions" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "litemem-tail-action-btn",
+                    "data-litemem-action": "cancel-edit",
+                    disabled: saving,
+                    onClick: () => crudHandlers.onCancel(),
+                  },
+                  formatMessage("crud.cancel"),
+                ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "litemem-tail-action-btn litemem-tail-action-btn-primary",
+                    "data-litemem-action": "save-edit",
+                    disabled: saving,
+                    onClick: () => crudHandlers.onSaveEdit(),
+                  },
+                  formatMessage(saving ? "crud.saving" : "crud.save"),
+                ),
+              ),
+            ),
+          );
+        }
+
+        return null;
+      }
+
+      function ReadEntryRow({ item, override, open, onToggle, crudState, justSaved, crudHandlers }) {
+        const display = resolveDisplayedItem(item, override);
+        const isDeleted = display.liveStatus === "deleted";
+        const isSuperseded = display.liveStatus === "superseded";
+        const isDead = isDeleted || isSuperseded;
         const sourceKey =
-          item.source === "bootstrap" && item.isTitleMap
+          display.source === "bootstrap" && display.isTitleMap
             ? "source.bootstrapMap"
-            : `source.${item.source}`;
+            : `source.${display.source}`;
         const sourceLabel = formatMessage(sourceKey);
-        const kindLabel = item.kind ? formatMessage(`kind.${item.kind}`) : "";
-        const shortScope = formatScopeShort(item.scope);
-        const preview = !open && item.content ? item.content.trim() : "";
+        const kindLabel = display.kind ? formatMessage(`kind.${display.kind}`) : "";
+        const shortScope = formatScopeShort(display.scope);
+        const preview = !open && display.content ? display.content.trim() : "";
 
         return h(
           "div",
-          { className: `litemem-tail-item${open ? " litemem-tail-item-open" : ""}` },
+          {
+            className: `litemem-tail-item${open ? " litemem-tail-item-open" : ""}${isDeleted ? " litemem-tail-item-deleted" : ""}`,
+            "data-memory-id": display.id,
+            "data-memory-status": display.liveStatus,
+          },
           h(
             "button",
             { type: "button", className: "litemem-tail-row", onClick: onToggle, "aria-expanded": open },
@@ -1170,18 +2045,27 @@
               "span",
               { className: "litemem-tail-line" },
               h("span", { className: "litemem-tail-badge litemem-tail-badge-source" }, sourceLabel),
-              h("span", { className: "litemem-tail-title", title: item.title }, item.title),
-              typeof item.score === "number"
-                ? h("span", { className: "litemem-tail-score" }, item.score.toFixed(2))
+              h("span", { className: "litemem-tail-title", title: display.title }, display.title),
+              typeof display.score === "number"
+                ? h("span", { className: "litemem-tail-score" }, display.score.toFixed(2))
                 : null,
               h("span", { className: "litemem-tail-caret", "aria-hidden": "true" }, open ? "▾" : "▸"),
             ),
             h(
               "span",
               { className: "litemem-tail-meta-tags" },
+              isDeleted
+                ? h("span", { className: "litemem-tail-badge litemem-tail-badge-deleted" }, formatMessage("badge.deleted"))
+                : null,
+              isSuperseded
+                ? h("span", { className: "litemem-tail-badge litemem-tail-badge-superseded" }, formatMessage("badge.superseded"))
+                : null,
+              display.pinned && !isDead
+                ? h("span", { className: "litemem-tail-badge litemem-tail-badge-pinned" }, formatMessage("badge.pinned"))
+                : null,
               kindLabel ? h("span", { className: "litemem-tail-badge" }, kindLabel) : null,
               shortScope
-                ? h("span", { className: "litemem-tail-badge", title: item.scope }, shortScope)
+                ? h("span", { className: "litemem-tail-badge", title: display.scope }, shortScope)
                 : null,
             ),
             preview ? h("span", { className: "litemem-tail-preview" }, preview) : null,
@@ -1191,51 +2075,71 @@
                 "div",
                 { className: "litemem-tail-detail" },
                 h(
-                  "p",
-                  { className: "litemem-tail-kv" },
-                  h("strong", null, `${formatMessage("field.id")}: `),
-                  item.id,
-                  item.scope ? ` · ${formatMessage("field.scope")}: ${item.scope}` : "",
-                ),
-                item.appliesWhen
-                  ? h(
+                  "div",
+                  { className: "litemem-tail-detail-bar" },
+                  h(
+                    "div",
+                    { className: "litemem-tail-detail-meta" },
+                    h(
                       "p",
                       { className: "litemem-tail-kv" },
-                      h("strong", null, `${formatMessage("field.appliesWhen")}: `),
-                      item.appliesWhen,
-                    )
-                  : null,
-                item.query
-                  ? h(
-                      "p",
-                      { className: "litemem-tail-kv" },
-                      h("strong", null, `${formatMessage("field.query")}: `),
-                      item.query,
-                    )
-                  : null,
-                item.content && item.content.trim().length > 0
-                  ? h("pre", null, item.content)
-                  : h(
-                      "p",
-                      { className: "litemem-tail-empty-content" },
-                      formatMessage(item.isTitleMap ? "detail.titleMapOnly" : "detail.noContent"),
+                      h("strong", null, `${formatMessage("field.id")}: `),
+                      display.id,
+                      display.scope ? ` · ${formatMessage("field.scope")}: ${display.scope}` : "",
                     ),
+                    display.appliesWhen
+                      ? h(
+                          "p",
+                          { className: "litemem-tail-kv" },
+                          h("strong", null, `${formatMessage("field.appliesWhen")}: `),
+                          display.appliesWhen,
+                        )
+                      : null,
+                    display.query
+                      ? h(
+                          "p",
+                          { className: "litemem-tail-kv" },
+                          h("strong", null, `${formatMessage("field.query")}: `),
+                          display.query,
+                        )
+                      : null,
+                  ),
+                  renderRowActionButtons({ item: display, isDead, crudState, justSaved, crudHandlers }),
+                ),
+                renderCrudPanel({ crudState, crudHandlers }),
+                crudState?.mode === "editing"
+                  ? null
+                  : display.content && display.content.trim().length > 0
+                    ? h("pre", null, display.content)
+                    : h(
+                        "p",
+                        { className: "litemem-tail-empty-content" },
+                        formatMessage(display.isTitleMap ? "detail.titleMapOnly" : "detail.noContent"),
+                      ),
               )
             : null,
         );
       }
 
-      function WriteEntryRow({ item, open, onToggle }) {
-        const actionLabel = formatMessage(`action.${item.action}`);
-        const triggerLabel = formatMessage(`trigger.${item.triggerReason || "revision"}`);
-        const kindLabel = item.kind ? formatMessage(`kind.${item.kind}`) : "";
-        const shortScope = formatScopeShort(item.scope);
-        const title = item.title && item.title.trim().length > 0 ? item.title : item.id;
-        const preview = !open && item.content ? item.content.trim() : "";
+      function WriteEntryRow({ item, override, open, onToggle, crudState, justSaved, crudHandlers }) {
+        const display = resolveDisplayedItem(item, override);
+        const isDeleted = display.liveStatus === "deleted";
+        const isSuperseded = display.liveStatus === "superseded";
+        const isDead = isDeleted || isSuperseded;
+        const actionLabel = formatMessage(`action.${display.action}`);
+        const triggerLabel = formatMessage(`trigger.${display.triggerReason || "revision"}`);
+        const kindLabel = display.kind ? formatMessage(`kind.${display.kind}`) : "";
+        const shortScope = formatScopeShort(display.scope);
+        const title = display.title && display.title.trim().length > 0 ? display.title : display.id;
+        const preview = !open && display.content ? display.content.trim() : "";
 
         return h(
           "div",
-          { className: `litemem-tail-item${open ? " litemem-tail-item-open" : ""}` },
+          {
+            className: `litemem-tail-item${open ? " litemem-tail-item-open" : ""}${isDeleted ? " litemem-tail-item-deleted" : ""}`,
+            "data-memory-id": display.id,
+            "data-memory-status": display.liveStatus,
+          },
           h(
             "button",
             { type: "button", className: "litemem-tail-row", onClick: onToggle, "aria-expanded": open },
@@ -1244,7 +2148,7 @@
               { className: "litemem-tail-line" },
               h(
                 "span",
-                { className: `litemem-tail-badge litemem-tail-badge-${item.action}` },
+                { className: `litemem-tail-badge litemem-tail-badge-${display.action}` },
                 actionLabel,
               ),
               h("span", { className: "litemem-tail-title", title }, title),
@@ -1253,10 +2157,19 @@
             h(
               "span",
               { className: "litemem-tail-meta-tags" },
+              isDeleted
+                ? h("span", { className: "litemem-tail-badge litemem-tail-badge-deleted" }, formatMessage("badge.deleted"))
+                : null,
+              isSuperseded
+                ? h("span", { className: "litemem-tail-badge litemem-tail-badge-superseded" }, formatMessage("badge.superseded"))
+                : null,
+              display.pinned && !isDead
+                ? h("span", { className: "litemem-tail-badge litemem-tail-badge-pinned" }, formatMessage("badge.pinned"))
+                : null,
               h("span", { className: "litemem-tail-badge litemem-tail-badge-source" }, triggerLabel),
               kindLabel ? h("span", { className: "litemem-tail-badge" }, kindLabel) : null,
               shortScope
-                ? h("span", { className: "litemem-tail-badge", title: item.scope }, shortScope)
+                ? h("span", { className: "litemem-tail-badge", title: display.scope }, shortScope)
                 : null,
             ),
             preview ? h("span", { className: "litemem-tail-preview" }, preview) : null,
@@ -1266,26 +2179,46 @@
                 "div",
                 { className: "litemem-tail-detail" },
                 h(
-                  "p",
-                  { className: "litemem-tail-kv" },
-                  h("strong", null, `${formatMessage("field.id")}: `),
-                  item.id,
-                  item.scope ? ` · ${formatMessage("field.scope")}: ${item.scope}` : "",
-                  typeof item.revisionId === "number"
-                    ? ` · ${formatMessage("field.revision")}: #${item.revisionId}`
-                    : "",
-                ),
-                item.reason
-                  ? h(
+                  "div",
+                  { className: "litemem-tail-detail-bar" },
+                  h(
+                    "div",
+                    { className: "litemem-tail-detail-meta" },
+                    h(
                       "p",
                       { className: "litemem-tail-kv" },
-                      h("strong", null, `${formatMessage("field.reason")}: `),
-                      item.reason,
-                    )
-                  : null,
-                item.content && item.content.trim().length > 0
-                  ? h("pre", null, item.content)
-                  : h("p", { className: "litemem-tail-empty-content" }, formatMessage("detail.noContent")),
+                      h("strong", null, `${formatMessage("field.id")}: `),
+                      display.id,
+                      display.scope ? ` · ${formatMessage("field.scope")}: ${display.scope}` : "",
+                      typeof display.revisionId === "number"
+                        ? ` · ${formatMessage("field.revision")}: #${display.revisionId}`
+                        : "",
+                    ),
+                    display.appliesWhen
+                      ? h(
+                          "p",
+                          { className: "litemem-tail-kv" },
+                          h("strong", null, `${formatMessage("field.appliesWhen")}: `),
+                          display.appliesWhen,
+                        )
+                      : null,
+                    display.reason
+                      ? h(
+                          "p",
+                          { className: "litemem-tail-kv" },
+                          h("strong", null, `${formatMessage("field.reason")}: `),
+                          display.reason,
+                        )
+                      : null,
+                  ),
+                  renderRowActionButtons({ item: display, isDead, crudState, justSaved, crudHandlers }),
+                ),
+                renderCrudPanel({ crudState, crudHandlers }),
+                crudState?.mode === "editing"
+                  ? null
+                  : display.content && display.content.trim().length > 0
+                    ? h("pre", null, display.content)
+                    : h("p", { className: "litemem-tail-empty-content" }, formatMessage("detail.noContent")),
               )
             : null,
         );
@@ -1299,6 +2232,21 @@
           return formatMessage("pill.readOnly", { reads: readCount });
         }
         return formatMessage("pill.writeOnly", { writes: writeCount });
+      }
+
+      function buildEditFormFromRecord(memory) {
+        return {
+          title: typeof memory?.title === "string" ? memory.title : "",
+          kind:
+            memory?.kind === "preference" || memory?.kind === "experience" || memory?.kind === "fact"
+              ? memory.kind
+              : "fact",
+          scope: typeof memory?.scope === "string" && memory.scope ? memory.scope : "global",
+          applies_when: typeof memory?.applies_when === "string" ? memory.applies_when : "",
+          keywords: typeof memory?.keywords === "string" ? memory.keywords : "",
+          pinned: Boolean(memory?.pinned),
+          content: typeof memory?.content === "string" ? memory.content : "",
+        };
       }
 
       function createTurnMemoryTailComponent(store) {
@@ -1324,11 +2272,46 @@
           const [hostState, setHostState] = React.useState(() => store.getSnapshot(sessionId));
           const [open, setOpen] = React.useState(false);
           const [expandedKey, setExpandedKey] = React.useState(null);
+          const [rowCrudState, setRowCrudState] = React.useState(null);
+          const [savedNotice, setSavedNotice] = React.useState(null);
+          const crudAbortRef = React.useRef(null);
+          const savedTimerRef = React.useRef(null);
+          const rowCrudRef = React.useRef(null);
+          rowCrudRef.current = rowCrudState;
+
+          const abortCrud = React.useCallback(() => {
+            if (crudAbortRef.current) {
+              try {
+                crudAbortRef.current.abort();
+              } catch {
+                // Ignore abort errors
+              }
+              crudAbortRef.current = null;
+            }
+          }, []);
+
+          const clearSavedTimer = React.useCallback(() => {
+            if (savedTimerRef.current !== null) {
+              clearTimeout(savedTimerRef.current);
+              savedTimerRef.current = null;
+            }
+          }, []);
 
           React.useEffect(() => {
+            abortCrud();
+            clearSavedTimer();
             setOpen(false);
             setExpandedKey(null);
-          }, [sessionId, turnNumber]);
+            setRowCrudState(null);
+            setSavedNotice(null);
+          }, [sessionId, turnNumber, abortCrud, clearSavedTimer]);
+
+          React.useEffect(() => {
+            return () => {
+              abortCrud();
+              clearSavedTimer();
+            };
+          }, [abortCrud, clearSavedTimer]);
 
           React.useEffect(() => {
             if (!sessionId) return undefined;
@@ -1347,7 +2330,10 @@
           const handleToggleOpen = React.useCallback(() => {
             setOpen((prev) => {
               const next = !prev;
-              if (next && sessionId) {
+              if (!next) {
+                abortCrud();
+                setRowCrudState(null);
+              } else if (sessionId) {
                 const snap = store.getSnapshot(sessionId);
                 if (Date.now() - snap.lastFetchedAt > EXPAND_STALE_MS) {
                   void store.refresh(sessionId, { force: true });
@@ -1355,11 +2341,416 @@
               }
               return next;
             });
-          }, [sessionId]);
+          }, [sessionId, abortCrud]);
+
+          const handleCloseCard = React.useCallback(() => {
+            abortCrud();
+            setRowCrudState(null);
+            setOpen(false);
+          }, [abortCrud]);
+
+          const handleToggleRow = React.useCallback(
+            (key) => {
+              abortCrud();
+              setRowCrudState(null);
+              setExpandedKey((cur) => (cur === key ? null : key));
+            },
+            [abortCrud],
+          );
 
           const handleManualRefresh = React.useCallback(() => {
             if (sessionId) void store.refresh(sessionId, { force: true });
           }, [sessionId]);
+
+          const startEditRow = React.useCallback(
+            (key, memoryId) => {
+              abortCrud();
+              const controller = new AbortController();
+              crudAbortRef.current = controller;
+              setRowCrudState({
+                key,
+                id: memoryId,
+                mode: "loading_edit",
+                saving: false,
+                error: null,
+                isConflict: false,
+                conflictCurrent: null,
+                deadRecord: null,
+                expectedUpdatedAt: undefined,
+                form: null,
+              });
+
+              void store.getMemory(memoryId, controller.signal, sessionId).then((res) => {
+                if (crudAbortRef.current !== controller || controller.signal.aborted) return;
+                crudAbortRef.current = null;
+                if (!res.ok) {
+                  if (res.aborted) return;
+                  setRowCrudState({
+                    key,
+                    id: memoryId,
+                    mode: "error",
+                    saving: false,
+                    error: res.message || formatMessage("crud.loadError"),
+                    isConflict: false,
+                    conflictCurrent: null,
+                    deadRecord: null,
+                    expectedUpdatedAt: undefined,
+                    form: null,
+                  });
+                  return;
+                }
+                const mem = res.memory;
+                if (mem.status !== "active") {
+                  setRowCrudState({
+                    key,
+                    id: memoryId,
+                    mode: "dead_record",
+                    saving: false,
+                    error: null,
+                    isConflict: false,
+                    conflictCurrent: null,
+                    deadRecord: mem,
+                    expectedUpdatedAt: mem.updated_at,
+                    form: null,
+                  });
+                  return;
+                }
+                setRowCrudState({
+                  key,
+                  id: memoryId,
+                  mode: "editing",
+                  saving: false,
+                  error: null,
+                  isConflict: false,
+                  conflictCurrent: null,
+                  deadRecord: null,
+                  expectedUpdatedAt: mem.updated_at,
+                  form: buildEditFormFromRecord(mem),
+                });
+              });
+            },
+            [sessionId, abortCrud],
+          );
+
+          const startDeleteRow = React.useCallback(
+            (key, memoryId) => {
+              abortCrud();
+              const controller = new AbortController();
+              crudAbortRef.current = controller;
+              setRowCrudState({
+                key,
+                id: memoryId,
+                mode: "confirm_delete",
+                loading: true,
+                saving: false,
+                error: null,
+                isConflict: false,
+                conflictCurrent: null,
+                deadRecord: null,
+                expectedUpdatedAt: undefined,
+                form: null,
+              });
+
+              void store.getMemory(memoryId, controller.signal, sessionId).then((res) => {
+                if (crudAbortRef.current !== controller || controller.signal.aborted) return;
+                crudAbortRef.current = null;
+                if (!res.ok) {
+                  if (res.aborted) return;
+                  setRowCrudState({
+                    key,
+                    id: memoryId,
+                    mode: "confirm_delete",
+                    loading: false,
+                    saving: false,
+                    error: res.message || formatMessage("crud.loadError"),
+                    isConflict: false,
+                    conflictCurrent: null,
+                    deadRecord: null,
+                    expectedUpdatedAt: undefined,
+                    form: null,
+                  });
+                  return;
+                }
+                const mem = res.memory;
+                if (mem.status !== "active") {
+                  if (sessionId) {
+                    store.setMemoryOverride(sessionId, mem);
+                  }
+                  setRowCrudState({
+                    key,
+                    id: memoryId,
+                    mode: "dead_record",
+                    loading: false,
+                    saving: false,
+                    error: null,
+                    isConflict: false,
+                    conflictCurrent: null,
+                    deadRecord: mem,
+                    expectedUpdatedAt: mem.updated_at,
+                    form: null,
+                  });
+                  return;
+                }
+                if (typeof mem.updated_at !== "number" || !Number.isFinite(mem.updated_at)) {
+                  setRowCrudState({
+                    key,
+                    id: memoryId,
+                    mode: "confirm_delete",
+                    loading: false,
+                    saving: false,
+                    error: formatMessage("crud.missingVersion"),
+                    isConflict: false,
+                    conflictCurrent: null,
+                    deadRecord: null,
+                    expectedUpdatedAt: undefined,
+                    form: null,
+                  });
+                  return;
+                }
+                if (sessionId) {
+                  store.setMemoryOverride(sessionId, mem);
+                }
+                setRowCrudState({
+                  key,
+                  id: memoryId,
+                  mode: "confirm_delete",
+                  loading: false,
+                  saving: false,
+                  error: null,
+                  isConflict: false,
+                  conflictCurrent: null,
+                  deadRecord: null,
+                  expectedUpdatedAt: mem.updated_at,
+                  form: null,
+                });
+              });
+            },
+            [sessionId, abortCrud],
+          );
+
+          const cancelCrud = React.useCallback(() => {
+            abortCrud();
+            setRowCrudState(null);
+          }, [abortCrud]);
+
+          const handleFieldChange = React.useCallback((field, value) => {
+            setRowCrudState((prev) => {
+              if (!prev || prev.mode !== "editing" || !prev.form) return prev;
+              return {
+                ...prev,
+                form: {
+                  ...prev.form,
+                  [field]: value,
+                },
+              };
+            });
+          }, []);
+
+          const handleSaveEdit = React.useCallback(() => {
+            const cur = rowCrudRef.current;
+            if (!cur || cur.mode !== "editing" || !cur.form || cur.saving) return;
+            const trimmedTitle = cur.form.title.trim();
+            const trimmedScope = cur.form.scope.trim();
+            const trimmedContent = cur.form.content.trim();
+            if (!trimmedTitle || !trimmedScope || !trimmedContent) {
+              setRowCrudState((prev) =>
+                prev ? { ...prev, error: formatMessage("crud.validationRequired"), isConflict: false } : prev,
+              );
+              return;
+            }
+
+            abortCrud();
+            const controller = new AbortController();
+            crudAbortRef.current = controller;
+            setRowCrudState((prev) =>
+              prev ? { ...prev, saving: true, error: null, isConflict: false, conflictCurrent: null } : prev,
+            );
+
+            const body = {
+              id: cur.id,
+              title: trimmedTitle,
+              kind: cur.form.kind,
+              scope: trimmedScope,
+              applies_when: cur.form.applies_when.trim(),
+              keywords: cur.form.keywords.trim(),
+              pinned: Boolean(cur.form.pinned),
+              content: trimmedContent,
+              ...(typeof cur.expectedUpdatedAt === "number"
+                ? { expected_updated_at: cur.expectedUpdatedAt }
+                : {}),
+            };
+
+            void store.patchMemory(body, controller.signal, sessionId).then((res) => {
+              if (crudAbortRef.current !== controller || controller.signal.aborted) return;
+              crudAbortRef.current = null;
+              if (res.ok && res.memory) {
+                setRowCrudState(null);
+                setSavedNotice({ key: cur.key, id: cur.id });
+                clearSavedTimer();
+                savedTimerRef.current = setTimeout(() => {
+                  savedTimerRef.current = null;
+                  setSavedNotice(null);
+                }, SAVED_NOTICE_MS);
+                if (typeof savedTimerRef.current?.unref === "function") {
+                  savedTimerRef.current.unref();
+                }
+                return;
+              }
+              if (res.aborted) return;
+              if (res.status === 409) {
+                if (res.current && res.current.status !== "active") {
+                  setRowCrudState({
+                    key: cur.key,
+                    id: cur.id,
+                    mode: "dead_record",
+                    saving: false,
+                    error: null,
+                    isConflict: true,
+                    conflictCurrent: res.current,
+                    deadRecord: res.current,
+                    expectedUpdatedAt: res.current.updated_at,
+                    form: null,
+                  });
+                  return;
+                }
+                setRowCrudState((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        saving: false,
+                        error: formatMessage("crud.conflictEdit"),
+                        isConflict: true,
+                        conflictCurrent: res.current || null,
+                      }
+                    : prev,
+                );
+                return;
+              }
+              setRowCrudState((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      saving: false,
+                      error: res.message || formatMessage("crud.saveError"),
+                      isConflict: false,
+                    }
+                  : prev,
+              );
+            });
+          }, [sessionId, abortCrud, clearSavedTimer]);
+
+          const handleReloadLatest = React.useCallback(() => {
+            const cur = rowCrudRef.current;
+            if (!cur) return;
+            if (cur.conflictCurrent && cur.conflictCurrent.status === "active") {
+              if (sessionId) {
+                store.setMemoryOverride(sessionId, cur.conflictCurrent);
+              }
+              setRowCrudState({
+                key: cur.key,
+                id: cur.id,
+                mode: "editing",
+                saving: false,
+                error: null,
+                isConflict: false,
+                conflictCurrent: null,
+                deadRecord: null,
+                expectedUpdatedAt: cur.conflictCurrent.updated_at,
+                form: buildEditFormFromRecord(cur.conflictCurrent),
+              });
+              return;
+            }
+            startEditRow(cur.key, cur.id);
+          }, [sessionId, startEditRow]);
+
+          const handleConfirmDelete = React.useCallback(() => {
+            const cur = rowCrudRef.current;
+            if (
+              !cur ||
+              (cur.mode !== "confirm_delete" && cur.mode !== "deleting") ||
+              cur.loading ||
+              cur.saving ||
+              typeof cur.expectedUpdatedAt !== "number" ||
+              !Number.isFinite(cur.expectedUpdatedAt)
+            ) {
+              return;
+            }
+            abortCrud();
+            const controller = new AbortController();
+            crudAbortRef.current = controller;
+            setRowCrudState((prev) =>
+              prev ? { ...prev, mode: "deleting", loading: false, saving: true, error: null } : prev,
+            );
+
+            const body = {
+              id: cur.id,
+              expected_updated_at: cur.expectedUpdatedAt,
+            };
+
+            void store.deleteMemory(body, controller.signal, sessionId).then((res) => {
+              if (crudAbortRef.current !== controller || controller.signal.aborted) return;
+              crudAbortRef.current = null;
+              if (res.ok) {
+                setRowCrudState(null);
+                return;
+              }
+              if (res.aborted) return;
+              if (res.status === 409) {
+                if (res.current?.status === "deleted") {
+                  setRowCrudState(null);
+                  return;
+                }
+                if (res.current?.status === "superseded") {
+                  setRowCrudState({
+                    key: cur.key,
+                    id: cur.id,
+                    mode: "dead_record",
+                    loading: false,
+                    saving: false,
+                    error: null,
+                    isConflict: true,
+                    conflictCurrent: res.current,
+                    deadRecord: res.current,
+                    expectedUpdatedAt: res.current.updated_at,
+                    form: null,
+                  });
+                  return;
+                }
+                const nextCas =
+                  typeof res.current?.updated_at === "number" &&
+                  Number.isFinite(res.current.updated_at)
+                    ? res.current.updated_at
+                    : undefined;
+                setRowCrudState((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        mode: "confirm_delete",
+                        loading: false,
+                        saving: false,
+                        error: formatMessage("crud.conflictDelete"),
+                        isConflict: true,
+                        conflictCurrent: res.current || null,
+                        expectedUpdatedAt: nextCas,
+                      }
+                    : prev,
+                );
+                return;
+              }
+              setRowCrudState((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      mode: "confirm_delete",
+                      loading: false,
+                      saving: false,
+                      error: res.message || formatMessage("crud.deleteError"),
+                      isConflict: false,
+                    }
+                  : prev,
+              );
+            });
+          }, [sessionId, abortCrud]);
 
           const merged = React.useMemo(
             () =>
@@ -1378,6 +2769,17 @@
           }
 
           const pillLabel = formatPillLabel(readCount, writeCount);
+          const memoryOverrides = hostState.memoryOverrides || EMPTY_MEMORY_OVERRIDES;
+
+          const makeRowCrudHandlers = (key, memoryId) => ({
+            onStartEdit: () => startEditRow(key, memoryId),
+            onStartDelete: () => startDeleteRow(key, memoryId),
+            onCancel: cancelCrud,
+            onFieldChange: handleFieldChange,
+            onSaveEdit: handleSaveEdit,
+            onReloadLatest: handleReloadLatest,
+            onConfirmDelete: handleConfirmDelete,
+          });
 
           return h(
             "div",
@@ -1436,7 +2838,7 @@
                           type: "button",
                           className: "litemem-tail-icon-btn",
                           title: formatMessage("card.close"),
-                          onClick: () => setOpen(false),
+                          onClick: handleCloseCard,
                         },
                         "✕",
                       ),
@@ -1454,11 +2856,16 @@
                         ),
                         merged.reads.map((item, idx) => {
                           const key = `r:${item.source}:${item.id}:${item.isTitleMap ? "m" : "f"}:${idx}`;
+                          const override = memoryOverrides.get(item.id) || null;
                           return h(ReadEntryRow, {
                             key,
                             item,
+                            override,
                             open: expandedKey === key,
-                            onToggle: () => setExpandedKey((cur) => (cur === key ? null : key)),
+                            onToggle: () => handleToggleRow(key),
+                            crudState: rowCrudState && rowCrudState.key === key ? rowCrudState : null,
+                            justSaved: Boolean(savedNotice && savedNotice.key === key),
+                            crudHandlers: makeRowCrudHandlers(key, item.id),
                           });
                         }),
                       )
@@ -1475,11 +2882,16 @@
                         ),
                         merged.writes.map((item, idx) => {
                           const key = `w:${item.action}:${item.id}:${item.revisionId ?? idx}`;
+                          const override = memoryOverrides.get(item.id) || null;
                           return h(WriteEntryRow, {
                             key,
                             item,
+                            override,
                             open: expandedKey === key,
-                            onToggle: () => setExpandedKey((cur) => (cur === key ? null : key)),
+                            onToggle: () => handleToggleRow(key),
+                            crudState: rowCrudState && rowCrudState.key === key ? rowCrudState : null,
+                            justSaved: Boolean(savedNotice && savedNotice.key === key),
+                            crudHandlers: makeRowCrudHandlers(key, item.id),
                           });
                         }),
                       )
@@ -1583,6 +2995,7 @@
           STYLE_ELEMENT_ID,
           ACTIVITY_ENDPOINT,
           ACTIVITY_STREAM_ENDPOINT,
+          MEMORY_ITEM_ENDPOINT,
           nodeTurnNumber,
           isLiteMemContextNode,
           unescapeXml,
