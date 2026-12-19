@@ -342,13 +342,14 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
         "memory_delete",
         "memory_search",
         "memory_update",
+        "session_search",
         "trigger_memory_update",
       ]);
       assert.equal(adapter.config.forkReasoningPolicy, "inherit_main_effort");
     } finally {
       await adapter.dispose();
     }
-    assert.equal(host.registeredTools.size, 0, "dispose() must unregister all 5 tools");
+    assert.equal(host.registeredTools.size, 0, "dispose() must unregister all tools");
   });
 
   it("2. Enforces strict 3-role Single-Writer hard interception across Main, Read Watcher, and Write Extractor", async () => {
@@ -358,6 +359,7 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
     try {
       // Role A: Main Agent
       assert.equal((await host.runPreExecute({ name: "memory_search", arguments: {} })).kind, "allow");
+      assert.equal((await host.runPreExecute({ name: "session_search", arguments: {} })).kind, "allow");
       assert.equal((await host.runPreExecute({ name: "trigger_memory_update", arguments: {} })).kind, "allow");
       assert.equal((await host.runPreExecute({ name: "bash", arguments: {} })).kind, "allow");
 
@@ -374,6 +376,7 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
       // Role B: Fork Read Watcher
       assert.equal(evaluateToolAccess("fork_read_watcher", "memory_search").allowed, true);
       for (const blocked of [
+        "session_search",
         "trigger_memory_update",
         "memory_create",
         "memory_update",
@@ -396,7 +399,7 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
           `fork_write_extractor must allow ${allowed}`,
         );
       }
-      for (const blocked of ["trigger_memory_update", "bash", "read_file", "edit_file"]) {
+      for (const blocked of ["session_search", "trigger_memory_update", "bash", "read_file", "edit_file"]) {
         assert.equal(
           evaluateToolAccess("fork_write_extractor", blocked).allowed,
           false,
@@ -749,7 +752,7 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
         description: t.description,
         parameters: t.parameters,
       }));
-      assert.equal(allUnifiedTools.length, 7, "2 host tools + 5 LiteMem tools");
+      assert.equal(allUnifiedTools.length, 8, "2 host tools + 5 LiteMem tools + session_search");
 
       const systemMsg: DshMessage = {
         id: "sys-1",

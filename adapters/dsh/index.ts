@@ -101,10 +101,41 @@ export {
   type ShadowTurnResult,
 } from "./shadow-session.ts";
 export {
+  buildHighlightedSnippet,
+  cropMessageAroundMatch,
+  DEFAULT_SESSION_SEARCH_MAX_TOKENS,
+  DEFAULT_SESSION_SEARCH_SYNC_BUDGET_MS,
+  denoiseSessionText,
+  findBestMatchSpan,
+  MAX_SESSION_SEARCH_MAX_TOKENS,
+  MIN_SESSION_SEARCH_MAX_TOKENS,
+  parseTimeBound,
+  redactSecrets,
+  resolveDefaultSessionSearchDbPath,
+  resolveDefaultSessionsDir,
+  SESSION_SEARCH_SCHEMA_VERSION,
+  SessionSearchIndex,
+  type SessionMessageRole,
+  type SessionSearchBrowseResponse,
+  type SessionSearchDetail,
+  type SessionSearchDiscoveryItem,
+  type SessionSearchDiscoveryResponse,
+  type SessionSearchIndexOptions,
+  type SessionSearchIndexStatus,
+  type SessionSearchMessageView,
+  type SessionSearchParams,
+  type SessionSearchReadResponse,
+  type SessionSearchResponse,
+  type SessionSearchScrollResponse,
+  type SessionSearchSessionMeta,
+  type SessionSearchShape,
+} from "./session-search.ts";
+export {
   buildUnifiedDshTools,
   evaluateToolAccess,
   executeLiteMemForkTool,
   isLiteMemToolName,
+  SESSION_SEARCH_TOOL_SCHEMA,
   UNIFIED_FIVE_TOOL_SCHEMAS,
 } from "./tools.ts";
 export {
@@ -116,5 +147,6 @@ export {
   LITEMEM_MEMORY_ITEM_PATH,
   LITEMEM_SESSION_ACTIVITY_PATH,
   LITEMEM_SESSION_ACTIVITY_STREAM_PATH,
+  SESSION_SEARCH_TOOL_NAME,
 } from "./types.ts";
 export type * from "./types.ts";

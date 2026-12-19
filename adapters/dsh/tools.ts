@@ -1,6 +1,8 @@
 import { LiteMemClientError, type LiteMemClient } from "./client.ts";
+import type { SessionSearchParams, SessionSearchResponse } from "./session-search.ts";
 import {
   LITEMEM_TOOL_NAMES,
+  SESSION_SEARCH_TOOL_NAME,
   type AdapterRole,
   type CreateParams,
   type DeleteParams,
@@ -19,17 +21,17 @@ export interface ToolAccessDecision {
   reason?: string;
 }
 
-const LITEMEM_TOOL_NAME_SET = new Set<string>(LITEMEM_TOOL_NAMES);
+const LITEMEM_TOOL_NAME_SET = new Set<string>([...LITEMEM_TOOL_NAMES, SESSION_SEARCH_TOOL_NAME]);
 
 /**
  * Strict 3-Role Single-Writer Tool Gate per DESIGN.md §4.1:
- * - `main`: allows `memory_search` + `trigger_memory_update` + all host dev tools;
+ * - `main`: allows `memory_search` + `session_search` + `trigger_memory_update` + all host dev tools;
  *   HARD-DENIES `memory_create`, `memory_update`, `memory_delete` and guides Main Agent
  *   to invoke `trigger_memory_update`.
- * - `fork_read_watcher`: allows ONLY `memory_search`; HARD-DENIES all write tools,
+ * - `fork_read_watcher`: allows ONLY `memory_search`; HARD-DENIES `session_search`, all write tools,
  *   `trigger_memory_update`, and every host dev tool.
  * - `fork_write_extractor`: allows ONLY `memory_search`, `memory_create`,
- *   `memory_update`, `memory_delete`; HARD-DENIES `trigger_memory_update` and every
+ *   `memory_update`, `memory_delete`; HARD-DENIES `session_search`, `trigger_memory_update`, and every
  *   host dev tool.
  */
 export function evaluateToolAccess(role: AdapterRole, toolName: string): ToolAccessDecision {
@@ -205,6 +207,85 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
   },
 ] as const;
 
+/**
+ * Compact schema for the read-only `session_search` tool (4 calling shapes inferred from args).
+ * Registered on `ctx.tools` for Main/Subagent/Read-only sessions and explicitly excluded from
+ * `SHADOW_FOUR_TOOL_SCHEMAS` and denied in Fork Read Watcher / Write Extractor roles.
+ */
+export const SESSION_SEARCH_TOOL_SCHEMA: DshToolSchema = {
+  name: SESSION_SEARCH_TOOL_NAME,
+  description:
+    "Search, scroll, read, or browse past DSH session transcripts (read-only local FTS5 cache). " +
+    "Shapes inferred from args: query -> Discovery; session_id + around_seq/around_message_id -> Scroll; " +
+    "session_id -> Read; neither -> Browse recent sessions.",
+  parameters: {
+    type: "object",
+    properties: {
+      query: { type: "string", description: "FTS5 search query (Discovery shape)." },
+      session_id: {
+        type: "string",
+        description: "Target session ID (Read/Scroll, or scope Discovery to one session).",
+      },
+      around_seq: {
+        type: "integer",
+        minimum: 0,
+        description: "Anchor message seq for Scroll shape.",
+      },
+      around_message_id: {
+        type: "integer",
+        minimum: 1,
+        description: "Anchor message id for Scroll shape.",
+      },
+      window: {
+        type: "integer",
+        minimum: 0,
+        maximum: 20,
+        description: "Neighbor message radius (Discovery default 4, Scroll default 5).",
+      },
+      workspace: { type: "string", description: "Filter sessions by cwd path/substring." },
+      role: {
+        type: "string",
+        enum: ["user", "assistant", "tool"],
+        description: "Filter messages by role.",
+      },
+      since: {
+        type: "string",
+        description: "Lower time bound (ISO date, YYYY-MM-DD, or epoch ms).",
+      },
+      until: {
+        type: "string",
+        description: "Upper time bound (ISO date, YYYY-MM-DD, or epoch ms).",
+      },
+      limit: {
+        type: "integer",
+        minimum: 1,
+        maximum: 30,
+        description: "Max sessions (Discovery default 3 max 8; Browse default 10 max 30).",
+      },
+      detail: {
+        type: "string",
+        enum: ["auto", "full", "compact"],
+        description: "Discovery detail level (default 'auto': top-1 full, rest compact).",
+      },
+      max_tokens: {
+        type: "integer",
+        minimum: 200,
+        maximum: 16000,
+        description: "Response token budget (default 3500).",
+      },
+      include_current: {
+        type: "boolean",
+        description: "Include caller's own live session (default false).",
+      },
+      include_subagents: {
+        type: "boolean",
+        description: "Include subagent sessions (default false; auto-enabled on explicit session_id).",
+      },
+    },
+    additionalProperties: false,
+  },
+};
+
 export interface MainToolHandlers {
   client: LiteMemClient;
   resolveScope: (exec: DshToolRunContext) => string;
@@ -216,6 +297,10 @@ export interface MainToolHandlers {
     params: SearchParams,
     result: SearchResponse,
   ) => void;
+  onSessionSearch?: (
+    params: SessionSearchParams,
+    exec: DshToolRunContext,
+  ) => Promise<SessionSearchResponse>;
 }
 
 const GENERIC_OBJECT_OUTPUT_SCHEMA: Record<string, unknown> = {
@@ -331,13 +416,34 @@ export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinit
     },
   });
 
-  return [
+  const tools: DshToolDefinition[] = [
     memorySearchTool,
     triggerUpdateTool,
     makeMainDeniedWriteTool("memory_create"),
     makeMainDeniedWriteTool("memory_update"),
     makeMainDeniedWriteTool("memory_delete"),
   ];
+
+  if (handlers.onSessionSearch) {
+    const onSessionSearch = handlers.onSessionSearch;
+    const sessionSearchTool: DshToolDefinition = {
+      ...SESSION_SEARCH_TOOL_SCHEMA,
+      environment: "independent",
+      timeoutMs: 15_000,
+      isConcurrencySafe: () => true,
+      output: { schema: GENERIC_OBJECT_OUTPUT_SCHEMA, render: jsonTextRender },
+      async execute(args: unknown, exec: DshToolRunContext): Promise<unknown> {
+        const obj =
+          args && typeof args === "object" && !Array.isArray(args)
+            ? (args as SessionSearchParams)
+            : {};
+        return onSessionSearch(obj, exec);
+      },
+    };
+    tools.push(sessionSearchTool);
+  }
+
+  return tools;
 }
 
 /**

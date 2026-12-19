@@ -78,6 +78,8 @@ export const LITEMEM_TOOL_NAMES = [
   "memory_delete",
 ] as const;
 
+export const SESSION_SEARCH_TOOL_NAME = "session_search" as const;
+
 export type LiteMemToolName = (typeof LITEMEM_TOOL_NAMES)[number];
 
 export const LITEMEM_WRITE_TOOL_NAMES: readonly LiteMemToolName[] = [
@@ -489,6 +491,16 @@ export interface LiteMemDshConfig {
    * activity strictly in-memory. Never injected into LLM `messages[]`.
    */
   activityStorePath?: string | null;
+  /** Enable read-only `session_search` tool (env: `LITEMEM_SESSION_SEARCH_ENABLED`). Default: true */
+  enableSessionSearch: boolean;
+  /** DSH sessions archive directory (env: `LITEMEM_DSH_SESSIONS_DIR`). Default: `join(DSH_HOME || ~/.dsh, "sessions")` */
+  sessionsDir: string;
+  /** Isolated derived FTS5 cache path (env: `LITEMEM_SESSION_SEARCH_DB_PATH`). Default: `join(XDG_CACHE_HOME || ~/.cache, "litemem", "sessions-fts.sqlite")` */
+  sessionSearchDbPath: string;
+  /** Default `max_tokens` budget for `session_search` responses. Default: 3500 */
+  sessionSearchDefaultMaxTokens: number;
+  /** Per-call incremental sync time budget in ms for `session_search`. Default: 2500 */
+  sessionSearchSyncBudgetMs: number;
   /** Clock function override (for deterministic tests). */
   now: () => number;
 }

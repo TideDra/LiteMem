@@ -23,6 +23,13 @@ import {
   resolveRepoScope,
 } from "./scope.ts";
 import {
+  DEFAULT_SESSION_SEARCH_MAX_TOKENS,
+  DEFAULT_SESSION_SEARCH_SYNC_BUDGET_MS,
+  resolveDefaultSessionSearchDbPath,
+  resolveDefaultSessionsDir,
+  SessionSearchIndex,
+} from "./session-search.ts";
+import {
   clampCompactionRatios,
   DEFAULT_SHADOW_COMPACTION_TARGET_RATIO,
   DEFAULT_SHADOW_COMPACTION_TRIGGER_RATIO,
@@ -110,6 +117,11 @@ export const DEFAULT_LITEMEM_DSH_CONFIG: LiteMemDshConfig = {
   parallelShadowModelPatterns: ["gemini"],
   shadowCompactionTriggerRatio: DEFAULT_SHADOW_COMPACTION_TRIGGER_RATIO,
   shadowCompactionTargetRatio: DEFAULT_SHADOW_COMPACTION_TARGET_RATIO,
+  enableSessionSearch: true,
+  sessionsDir: resolveDefaultSessionsDir(),
+  sessionSearchDbPath: resolveDefaultSessionSearchDbPath(),
+  sessionSearchDefaultMaxTokens: DEFAULT_SESSION_SEARCH_MAX_TOKENS,
+  sessionSearchSyncBudgetMs: DEFAULT_SESSION_SEARCH_SYNC_BUDGET_MS,
   now: () => Date.now(),
 };
 
@@ -140,6 +152,14 @@ function parseRatioOption(raw: string | number | undefined): number | undefined 
     const parsed = Number(raw.trim());
     return Number.isFinite(parsed) ? parsed : undefined;
   }
+  return undefined;
+}
+
+function parseBooleanEnv(raw: string | undefined): boolean | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "1" || trimmed === "true" || trimmed === "yes" || trimmed === "on") return true;
+  if (trimmed === "0" || trimmed === "false" || trimmed === "no" || trimmed === "off") return false;
   return undefined;
 }
 
@@ -193,6 +213,28 @@ export function resolveAdapterConfig(
   const envShadowTriggerRatio = parseRatioOption(env["LITEMEM_SHADOW_COMPACTION_TRIGGER_RATIO"]);
   const envShadowTargetRatio = parseRatioOption(env["LITEMEM_SHADOW_COMPACTION_TARGET_RATIO"]);
   const envReadOnlyDirs = parseReadOnlyDirsEnv(env["LITEMEM_READ_ONLY_DIRS"]);
+  const envEnableSessionSearch = parseBooleanEnv(env["LITEMEM_SESSION_SEARCH_ENABLED"]);
+  const resolvedSessionsDir =
+    input.sessionsDir !== undefined && input.sessionsDir.trim().length > 0
+      ? input.sessionsDir.trim()
+      : resolveDefaultSessionsDir(env);
+  const resolvedSessionSearchDbPath =
+    input.sessionSearchDbPath !== undefined && input.sessionSearchDbPath.trim().length > 0
+      ? input.sessionSearchDbPath.trim()
+      : resolveDefaultSessionSearchDbPath(env);
+  const resolvedEnableSessionSearch =
+    input.enableSessionSearch !== undefined
+      ? Boolean(input.enableSessionSearch)
+      : (envEnableSessionSearch ?? DEFAULT_LITEMEM_DSH_CONFIG.enableSessionSearch);
+  const resolvedSessionSearchMaxTokens =
+    parsePositiveIntOption(input.sessionSearchDefaultMaxTokens) ??
+    DEFAULT_LITEMEM_DSH_CONFIG.sessionSearchDefaultMaxTokens;
+  const resolvedSessionSearchSyncBudgetMs =
+    typeof input.sessionSearchSyncBudgetMs === "number" &&
+    Number.isFinite(input.sessionSearchSyncBudgetMs) &&
+    input.sessionSearchSyncBudgetMs >= 0
+      ? Math.floor(input.sessionSearchSyncBudgetMs)
+      : DEFAULT_LITEMEM_DSH_CONFIG.sessionSearchSyncBudgetMs;
 
   const resolvedReadOnlyDirectories =
     input.readOnlyDirectories !== undefined
@@ -222,6 +264,11 @@ export function resolveAdapterConfig(
     shadowCompactionTriggerRatio: clampedRatios.triggerRatio,
     shadowCompactionTargetRatio: clampedRatios.targetRatio,
     activityStorePath: resolvedActivityStorePath,
+    enableSessionSearch: resolvedEnableSessionSearch,
+    sessionsDir: resolvedSessionsDir,
+    sessionSearchDbPath: resolvedSessionSearchDbPath,
+    sessionSearchDefaultMaxTokens: resolvedSessionSearchMaxTokens,
+    sessionSearchSyncBudgetMs: resolvedSessionSearchSyncBudgetMs,
     // Always enforce Step 0 KV-Cache probe finding for Fork mode: never downgrade fork reasoning effort.
     forkReasoningPolicy: "inherit_main_effort",
   };
@@ -502,6 +549,7 @@ export class LiteMemDshAdapter {
   >();
   private readonly activeSseCleanups = new Set<() => void>();
   private readonly disposers: Array<() => void> = [];
+  private sessionSearchIndex: SessionSearchIndex | null = null;
   private mounted = false;
 
   constructor(ctx: DshContextLike, input: PartialLiteMemDshConfig = {}, client?: LiteMemClient) {
@@ -561,6 +609,11 @@ export class LiteMemDshAdapter {
   /** Access the per-session ParallelShadowSession (for diagnostics & tests). */
   getShadowSession(sessionId: string): ParallelShadowSession | null {
     return this.sessions.get(sessionId)?.shadowSession ?? null;
+  }
+
+  /** Access the isolated read-only SessionSearchIndex (for diagnostics & tests). */
+  getSessionSearchIndex(): SessionSearchIndex | null {
+    return this.sessionSearchIndex;
   }
 
   /**
@@ -1461,7 +1514,17 @@ export class LiteMemDshAdapter {
     if (this.mounted) return () => this.dispose();
     this.mounted = true;
 
-    // 1. Register unified 5 tools globally (DESIGN.md §4.1)
+    // 1. Initialize isolated SessionSearchIndex (if enabled) & register unified tools globally
+    if (this.config.enableSessionSearch) {
+      this.sessionSearchIndex = new SessionSearchIndex({
+        sessionsDir: this.config.sessionsDir,
+        dbPath: this.config.sessionSearchDbPath,
+        defaultMaxTokens: this.config.sessionSearchDefaultMaxTokens,
+        syncBudgetMs: this.config.sessionSearchSyncBudgetMs,
+        log: (msg) => this.log(msg),
+      });
+    }
+
     if (this.ctx.tools) {
       const tools = buildUnifiedDshTools({
         client: this.client,
@@ -1474,6 +1537,15 @@ export class LiteMemDshAdapter {
             readOnlyDirectories: this.config.readOnlyDirectories,
           });
         },
+        ...(this.sessionSearchIndex
+          ? {
+              onSessionSearch: (params, exec) =>
+                this.sessionSearchIndex!.execute(params, {
+                  currentSessionId: exec.agent?.session?.id,
+                  signal: exec.signal,
+                }),
+            }
+          : {}),
         onTriggerMemoryUpdate: async (exec) => {
           const agent = exec.agent;
           if (!agent?.session) {
@@ -1857,6 +1929,18 @@ export class LiteMemDshAdapter {
     // 9. Optional read-only Host HTTP route for DSH Web UI turn-tail memory activity
     this.registerHostActivityRoute();
 
+    // 10. Lightweight non-blocking background warm-up for session_search FTS5 cache.
+    // Skip automatic warm-up against default host ~/.cache/litemem when running inside Node's test runner.
+    if (this.sessionSearchIndex) {
+      const inTestRunner =
+        Boolean(process.env["NODE_TEST_CONTEXT"]) || process.execArgv.includes("--test");
+      const usingDefaultHostCache =
+        this.config.sessionSearchDbPath === resolveDefaultSessionSearchDbPath();
+      if (!inTestRunner || !usingDefaultHostCache) {
+        this.sessionSearchIndex.startBackgroundWarmup(inTestRunner ? 200 : 1000);
+      }
+    }
+
     // Cordis teardown effect
     this.ctx.effect?.(() => () => this.dispose(), "litememMemory.dispose()");
 
@@ -1908,6 +1992,12 @@ export class LiteMemDshAdapter {
 
     const sessionIds = [...this.sessions.keys()];
     await Promise.all(sessionIds.map((sid) => this.endSession(sid).catch(() => null)));
+
+    if (this.sessionSearchIndex) {
+      const idx = this.sessionSearchIndex;
+      this.sessionSearchIndex = null;
+      await idx.dispose().catch(() => undefined);
+    }
 
     while (this.disposers.length > 0) {
       const fn = this.disposers.pop();
@@ -2259,7 +2349,11 @@ export class LiteMemDshAdapter {
             errorSummary: extractToolErrorSummary(data),
           };
         } else {
-          if (toolName !== "memory_search" && toolName !== "trigger_memory_update") {
+          if (
+            toolName !== "memory_search" &&
+            toolName !== "trigger_memory_update" &&
+            toolName !== "session_search"
+          ) {
             st.recentSuccessfulTools.add(toolName);
           }
           st.stepsSinceLastWatch++;
