@@ -1501,14 +1501,23 @@ export class MemoryStore {
 
   /**
    * POST /v1/bootstrap
-   * Returns active preferences for global + current_scope ordered strictly by:
-   *   pinned DESC, scope priority (current_scope before global), origin='user' priority,
-   *   last_confirmed_at DESC, updated_at DESC
-   * packed in strict priority order (no low-priority short-item jumping) within max_tokens.
-   * Overflowed preferences downgrade into single-line `[preference]` entries in `title_map`
-   * (prioritized ahead of workspace experience/fact entries inside the dynamic `reservedForMap`
-   * budget) and remain EXCLUDED from `included_ids` so `/v1/recall` & Read Watcher can still
-   * surface their full bodies when relevant.
+   * Strict pinned-only full-body preference bootstrap:
+   * - Full-body `preferences` includes ONLY `pinned = 1` active preferences for
+   *   `current_scope` + `global`, ordered strictly by:
+   *     scope priority (current_scope before global), origin='user' priority,
+   *     last_confirmed_at DESC, updated_at DESC
+   *   and packed in strict priority order (no low-priority short-item jumping) within max_tokens.
+   * - Overflowed pinned preferences downgrade into single-line `[preference]` entries in
+   *   `title_map` (prioritized ahead of routine current-scope entries inside `reservedForMap`).
+   * - Non-pinned preferences (`pinned = 0`) are NEVER injected full-body:
+   *   * Current-scope non-pinned preferences are listed in `title_map` alongside current-scope
+   *     `experience`/`fact` entries (prioritized ahead of routine experience/fact entries).
+   *   * Non-pinned `global` preferences are excluded from repo-scoped `title_map` as well so
+   *     domain/scenario-specific global rules (e.g. GPU clusters, benchmarks) never crowd
+   *     unrelated repos and instead surface on demand via `/v1/recall` & Read Watcher.
+   * - Only full-body `preferences` are placed in `included_ids`; all `title_map` items and
+   *   unpinned preferences remain unsurfaced so `/v1/recall` & Read Watcher can surface their
+   *   full bodies when relevant.
    */
   bootstrap(params: BootstrapParams = {}): BootstrapResponse {
     const scope = normalizeScope(params.scope);
@@ -1526,9 +1535,8 @@ export class MemoryStore {
         ? this.db
             .prepare(
               `SELECT * FROM memories
-               WHERE status = 'active' AND kind = 'preference' AND scope = 'global'
-               ORDER BY pinned DESC,
-                        CASE WHEN origin = 'user' THEN 0 ELSE 1 END ASC,
+               WHERE status = 'active' AND kind = 'preference' AND pinned = 1 AND scope = 'global'
+               ORDER BY CASE WHEN origin = 'user' THEN 0 ELSE 1 END ASC,
                         last_confirmed_at DESC,
                         updated_at DESC`,
             )
@@ -1536,9 +1544,8 @@ export class MemoryStore {
         : this.db
             .prepare(
               `SELECT * FROM memories
-               WHERE status = 'active' AND kind = 'preference' AND scope IN (?, 'global')
-               ORDER BY pinned DESC,
-                        CASE WHEN scope = ? THEN 0 ELSE 1 END ASC,
+               WHERE status = 'active' AND kind = 'preference' AND pinned = 1 AND scope IN (?, 'global')
+               ORDER BY CASE WHEN scope = ? THEN 0 ELSE 1 END ASC,
                         CASE WHEN origin = 'user' THEN 0 ELSE 1 END ASC,
                         last_confirmed_at DESC,
                         updated_at DESC`,
@@ -1552,8 +1559,14 @@ export class MemoryStore {
             .prepare(
               `SELECT id, kind, scope, title, applies_when, source_session, updated_at
                FROM memories
-               WHERE status = 'active' AND kind IN ('experience', 'fact') AND scope = ?
-               ORDER BY pinned DESC, updated_at DESC
+               WHERE status = 'active'
+                 AND scope = ?
+                 AND ((kind = 'preference' AND pinned = 0) OR kind IN ('experience', 'fact'))
+               ORDER BY CASE WHEN kind = 'preference' THEN 0 ELSE 1 END ASC,
+                        pinned DESC,
+                        CASE WHEN origin = 'user' THEN 0 ELSE 1 END ASC,
+                        last_confirmed_at DESC,
+                        updated_at DESC
                LIMIT ?`,
             )
             .all(scope, titleMapLimit) as unknown as Array<{

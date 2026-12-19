@@ -2300,8 +2300,13 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
       );
       assert.match(
         prompt,
-        /Set `pinned: true` ONLY when the user expresses a strong, unmistakable preference or an explicit must-follow requirement\/redline/i,
-        `${label} must restrict pinned: true to strong user preferences or explicit must-follow requirements/redlines`,
+        /Set `pinned: true` ONLY for unconditional strong user preferences or explicit must-follow requirements\/redlines/i,
+        `${label} must restrict pinned: true to unconditional strong user preferences or explicit must-follow requirements/redlines`,
+      );
+      assert.match(
+        prompt,
+        /keep scenario-specific `global` rules/i,
+        `${label} must keep scenario-specific global preferences unpinned for on-demand recall`,
       );
     }
 
@@ -2323,8 +2328,13 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
         );
         assert.match(
           pinnedProp?.description ?? "",
-          /Set true ONLY for strong user preferences or explicit must-follow requirements\/redlines/i,
-          `${label}.${toolName}.pinned must restrict true to strong preferences or explicit requirements`,
+          /Set true ONLY for unconditional strong user preferences or explicit must-follow requirements\/redlines/i,
+          `${label}.${toolName}.pinned must restrict true to unconditional strong preferences or explicit requirements`,
+        );
+        assert.match(
+          pinnedProp?.description ?? "",
+          /scenario-specific global preferences false/i,
+          `${label}.${toolName}.pinned must note scenario-specific global preferences stay false`,
         );
       }
     }

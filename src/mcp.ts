@@ -100,7 +100,11 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         content: { type: "string", description: "Self-contained compact body (50-400 chars)." },
         keywords: { type: "string", description: "Key entities, aliases, or identifiers." },
         origin: { type: "string", enum: ["user", "agent"], description: "Source origin." },
-        pinned: { type: "boolean", description: "Pin high-priority memory." },
+        pinned: {
+          type: "boolean",
+          description:
+            "Default false. Set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every session bootstrap (keep domain/scenario-specific global preferences false for on-demand recall).",
+        },
         source_session: { type: "string", description: "Originating session identifier." },
         reason: { type: "string", description: "Optional audit reason." },
         force: {
@@ -127,7 +131,11 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         content: { type: "string" },
         keywords: { type: "string" },
         origin: { type: "string", enum: ["user", "agent"] },
-        pinned: { type: "boolean" },
+        pinned: {
+          type: "boolean",
+          description:
+            "Default false (omit unless changing). Set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every session bootstrap.",
+        },
         source_session: { type: "string" },
         reason: { type: "string" },
         replaces: {

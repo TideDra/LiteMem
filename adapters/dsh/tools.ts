@@ -146,7 +146,7 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
         pinned: {
           type: "boolean",
           description:
-            "Default false (omit or set false for ordinary memories). Set true ONLY for strong user preferences or explicit must-follow requirements/redlines.",
+            "Default false (omit or set false for ordinary memories). Set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every session bootstrap; keep scenario-specific global preferences false for on-demand recall.",
         },
         reason: { type: "string" },
         force: { type: "boolean" },
@@ -173,7 +173,7 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
         pinned: {
           type: "boolean",
           description:
-            "Default false (omit unless changing). Set true ONLY for strong user preferences or explicit must-follow requirements/redlines.",
+            "Default false (omit unless changing). Set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every session bootstrap; keep scenario-specific global preferences false for on-demand recall.",
         },
         reason: { type: "string" },
         replaces: { type: "array", items: { type: "string" } },

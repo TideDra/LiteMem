@@ -34,8 +34,9 @@ class TopicEmbeddingProvider implements EmbeddingProvider {
       if (/gripper|robot|mujoco|libero|夹爪|机械臂/i.test(t)) v[2] = 1;
       if (/hardcoded|magic/i.test(t)) v[3] = 1;
       if (/openviking/i.test(t)) v[4] = 1;
+      if (/gpu|doma/i.test(t)) v[5] = 1;
       // Unrelated short chitchat messages land on orthogonal axes far from stored memories
-      if (v[0] === 0 && v[1] === 0 && v[2] === 0 && v[3] === 0 && v[4] === 0) {
+      if (v[0] === 0 && v[1] === 0 && v[2] === 0 && v[3] === 0 && v[4] === 0 && v[5] === 0) {
         v[6] = 0.2;
         v[7] = 0.98;
       }
@@ -123,6 +124,7 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
           kind: "preference",
           scope: "global",
           origin: "agent",
+          pinned: true,
           title: "Global agent pref",
           content: "Agent inferred general preference for clean logging.",
           force: true,
@@ -134,6 +136,7 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
           kind: "preference",
           scope: "global",
           origin: "user",
+          pinned: true,
           title: "Global user pref",
           content: "User explicit preference: avoid hardcoded magic numbers.",
           force: true,
@@ -145,23 +148,37 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
           kind: "preference",
           scope: "repo:litemem",
           origin: "user",
+          pinned: true,
           title: "Repo user pref",
           content: "LiteMem must stay zero-production-dependency Node 26 TS.",
           force: true,
         },
         12,
       );
-      const pPinned = await createViaMcp(
+      const pGlobalUnpinned = await createViaMcp(
         {
           kind: "preference",
           scope: "global",
-          origin: "agent",
-          pinned: true,
-          title: "Pinned critical pref",
-          content: "Never touch live OpenViking data during LiteMem tests.",
+          origin: "user",
+          pinned: false,
+          title: "Scenario-specific GPU pref",
+          applies_when: "running remote GPU jobs",
+          content: "Never stop doma on GPU nodes.",
           force: true,
         },
         13,
+      );
+      const pRepoUnpinned = await createViaMcp(
+        {
+          kind: "preference",
+          scope: "repo:litemem",
+          origin: "user",
+          pinned: false,
+          title: "LiteMem unpinned repo pref",
+          content: "Prefer compact table output in LiteMem CLI.",
+          force: true,
+        },
+        131,
       );
       const expRepo = await createViaMcp(
         {
@@ -187,8 +204,9 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
         15,
       );
       assert.ok(factOtherRepo.memory);
+      assert.ok(pGlobalUnpinned.memory);
 
-      // 4. POST /v1/bootstrap verifies exact preference ordering & current-repo title map
+      // 4. POST /v1/bootstrap verifies pinned-only preference ordering & current-repo title map
       const boot = await postJson<BootstrapResponse>(`${started.url}/v1/bootstrap`, {
         scope: "repo:litemem",
         max_tokens: 1500,
@@ -196,15 +214,16 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
       assert.equal(boot.status, 200);
       const prefIds = boot.data!.preferences.map((p) => p.id);
       assert.deepEqual(prefIds, [
-        (pPinned.memory as { id: string }).id,
         (pRepoUser.memory as { id: string }).id,
         (pGlobalUser.memory as { id: string }).id,
         (pGlobalAgent.memory as { id: string }).id,
       ]);
       assert.deepEqual(boot.data!.included_ids, prefIds);
-      // Title map contains ONLY repo:litemem experience/fact (not repo:rt_agent, not preferences)
-      assert.equal(boot.data!.title_map.length, 1);
-      assert.equal(boot.data!.title_map[0]!.id, (expRepo.memory as { id: string }).id);
+      // Title map contains current-repo unpinned preference + experience/fact (not repo:rt_agent, not unpinned global)
+      assert.deepEqual(
+        boot.data!.title_map.map((t) => t.id),
+        [(pRepoUnpinned.memory as { id: string }).id, (expRepo.memory as { id: string }).id],
+      );
 
       // Tight max_tokens truncates cleanly
       const bootTight = await postJson<BootstrapResponse>(`${started.url}/v1/bootstrap`, {
@@ -212,7 +231,7 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
         max_tokens: 60,
       });
       assert.equal(bootTight.data!.truncated, true);
-      assert.ok(bootTight.data!.preferences.length < 4);
+      assert.ok(bootTight.data!.preferences.length < 3);
 
       // 5. POST /v1/recall: chitchat naturally filtered without hardcoded wordlist; real queries pass
       for (const chitchat of ["ok", "thanks", "好的", "继续", "   "]) {
@@ -228,12 +247,27 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
       const goodRecall = await postJson<RecallResponse>(`${started.url}/v1/recall`, {
         query: "How should we configure SQLite WAL busy_timeout in LiteMem?",
         scope: "repo:litemem",
+        exclude_ids: boot.data!.included_ids,
       });
       assert.equal(goodRecall.status, 200);
       assert.equal(goodRecall.data!.mode, "hybrid");
       assert.equal(goodRecall.data!.filtered, false);
       assert.equal(goodRecall.data!.results[0]!.memory.id, (expRepo.memory as { id: string }).id);
       assert.ok(goodRecall.data!.latency_ms < 50);
+
+      // Unpinned scenario-specific global preference excluded from bootstrap still surfaces on demand via /v1/recall
+      const gpuRecall = await postJson<RecallResponse>(`${started.url}/v1/recall`, {
+        query: "running remote GPU jobs doma",
+        scope: "repo:litemem",
+        exclude_ids: boot.data!.included_ids,
+      });
+      assert.equal(gpuRecall.status, 200);
+      assert.ok(
+        gpuRecall.data!.results.some(
+          (r) => r.memory.id === (pGlobalUnpinned.memory as { id: string }).id,
+        ),
+        "Unpinned scenario-specific global preference must surface on demand via /v1/recall",
+      );
 
       // exclude_ids suppresses already-surfaced memory
       const excludedRecall = await postJson<RecallResponse>(`${started.url}/v1/recall`, {
@@ -255,14 +289,16 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
         { scope: "repo:litemem" },
       );
       assert.equal(watchAll.status, 200);
-      assert.equal(watchAll.data!.total_active, 6);
-      assert.equal(watchAll.data!.unsurfaced_count, 6);
+      assert.equal(watchAll.data!.total_active, 7);
+      assert.equal(watchAll.data!.unsurfaced_count, 7);
       const watchExcluding = await postJson<{ unsurfaced_count: number; total_active: number }>(
         `${started.url}/v1/watch-candidates`,
         {
           scope: "repo:litemem",
           exclude_ids: [
             ...prefIds,
+            (pGlobalUnpinned.memory as { id: string }).id,
+            (pRepoUnpinned.memory as { id: string }).id,
             (expRepo.memory as { id: string }).id,
             (factOtherRepo.memory as { id: string }).id,
           ],
@@ -270,7 +306,7 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
       );
       assert.equal(watchExcluding.status, 200);
       assert.equal(watchExcluding.data!.unsurfaced_count, 0);
-      assert.equal(watchExcluding.data!.total_active, 6);
+      assert.equal(watchExcluding.data!.total_active, 7);
 
       // 6. MCP update + delete via POST /mcp
       const updateRes = await postJson<{

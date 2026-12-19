@@ -1766,26 +1766,21 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
     assert.equal(overrideCfg.bootstrap.defaultMaxTokens, 2100);
     assert.equal(overrideCfg.bootstrap.titleMapReservedTokens, 420);
 
-    // 2. Strict 5-key priority ordering:
-    //    pinned DESC > current_repo > global > origin='user' > last_confirmed_at DESC > updated_at DESC
+    // 2. Strict pinned-only full-body bootstrap & priority ordering:
+    //    ONLY pinned=true preferences enter full-body `preferences`, ordered strictly by:
+    //      current_repo > global > origin='user' > last_confirmed_at DESC > updated_at DESC
+    //    Non-pinned current-repo preferences appear in `title_map` (not full-body, not included_ids);
+    //    Non-pinned global preferences are excluded from BOTH full-body AND repo title_map (0 waste, on-demand recall).
     const store = new MemoryStore({
       config: { dbPath: ":memory:", embedding: { enabled: false } },
     });
 
     try {
-      const pPinnedOld = await store.create({
-        kind: "preference",
-        scope: "global",
-        origin: "agent",
-        pinned: true,
-        title: "Pinned safety redline",
-        content: "Never push directly to production without explicit sign-off.",
-        force: true,
-      });
       const pRepoUserConfirmedNew = await store.create({
         kind: "preference",
         scope: "repo:alpha",
         origin: "user",
+        pinned: true,
         title: "Repo user recently confirmed",
         content: "Prefer strict TypeScript checks in alpha.",
         force: true,
@@ -1794,6 +1789,7 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
         kind: "preference",
         scope: "repo:alpha",
         origin: "user",
+        pinned: true,
         title: "Repo user mid confirmed newer updated",
         content: "Use vitest single-thread flags for deterministic runs.",
         force: true,
@@ -1802,6 +1798,7 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
         kind: "preference",
         scope: "repo:alpha",
         origin: "user",
+        pinned: true,
         title: "Repo user mid confirmed older updated",
         content: "Keep alpha fixtures self-contained.",
         force: true,
@@ -1810,6 +1807,7 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
         kind: "preference",
         scope: "repo:alpha",
         origin: "agent",
+        pinned: true,
         title: "Repo agent convention",
         content: "Format alpha logs as JSON lines.",
         force: true,
@@ -1818,6 +1816,7 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
         kind: "preference",
         scope: "global",
         origin: "user",
+        pinned: true,
         title: "Global user habit",
         content: "Keep summaries concise and actionable.",
         force: true,
@@ -1826,30 +1825,53 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
         kind: "preference",
         scope: "global",
         origin: "agent",
+        pinned: true,
         title: "Global agent note",
         content: "Check git status before committing.",
         force: true,
       });
+      const pRepoUnpinned = await store.create({
+        kind: "preference",
+        scope: "repo:alpha",
+        origin: "user",
+        pinned: false,
+        title: "Alpha optional style preference",
+        applies_when: "formatting alpha CLI tables",
+        keywords: "alpha cli tables formatting",
+        content: "Align numeric columns to the right in alpha CLI tables.",
+        force: true,
+      });
+      const pGlobalScenarioUnpinned = await store.create({
+        kind: "preference",
+        scope: "global",
+        origin: "user",
+        pinned: false,
+        title: "InfiniBand RDMA multi-node training rule",
+        applies_when: "launching multi-node MI300X ZeRO-3 training",
+        keywords: "infiniband rdma mi300x zero-3 multi-node",
+        content: "Never run multi-node ZeRO-3 over plain TCP; require verified InfiniBand RDMA.",
+        force: true,
+      });
 
       // Set exact deterministic timestamps to verify last_confirmed_at DESC beats updated_at DESC,
-      // and updated_at DESC breaks equal last_confirmed_at ties.
+      // and updated_at DESC breaks equal last_confirmed_at ties, while current_repo ALWAYS beats global.
       const setTimes = store.db.prepare(
         "UPDATE memories SET last_confirmed_at = ?, updated_at = ? WHERE id = ?",
       );
-      setTimes.run(1000, 1000, pPinnedOld.memory!.id);
       setTimes.run(5000, 2000, pRepoUserConfirmedNew.memory!.id); // higher last_confirmed_at, lower updated_at
       setTimes.run(4000, 9000, pRepoUserConfirmedMidUpdatedNew.memory!.id); // lower last_confirmed_at, higher updated_at
       setTimes.run(4000, 3000, pRepoUserConfirmedMidUpdatedOld.memory!.id); // same last_confirmed_at, lower updated_at
       setTimes.run(8000, 8000, pRepoAgent.memory!.id);
       setTimes.run(9000, 9000, pGlobalUser.memory!.id);
       setTimes.run(9500, 9500, pGlobalAgent.memory!.id);
+      setTimes.run(9900, 9900, pRepoUnpinned.memory!.id);
+      setTimes.run(9950, 9950, pGlobalScenarioUnpinned.memory!.id);
 
       const fullBoot = store.bootstrap({ scope: "repo:alpha" });
       assert.equal(fullBoot.truncated, false);
       assert.deepEqual(
         fullBoot.preferences.map((p) => p.id),
         [
-          pPinnedOld.memory!.id,
           pRepoUserConfirmedNew.memory!.id,
           pRepoUserConfirmedMidUpdatedNew.memory!.id,
           pRepoUserConfirmedMidUpdatedOld.memory!.id,
@@ -1857,8 +1879,33 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
           pGlobalUser.memory!.id,
           pGlobalAgent.memory!.id,
         ],
+        "Only pinned preferences enter full-body bootstrap, with current_repo strictly ahead of global",
       );
+      assert.ok(!fullBoot.included_ids.includes(pRepoUnpinned.memory!.id));
+      assert.ok(!fullBoot.included_ids.includes(pGlobalScenarioUnpinned.memory!.id));
+      // Unpinned current-repo preference lands in title_map; unpinned global preference does NOT crowd repo title_map
+      assert.deepEqual(fullBoot.title_map_ids, [pRepoUnpinned.memory!.id]);
+      assert.equal(fullBoot.title_map[0]!.kind, "preference");
       assert.ok(fullBoot.estimated_tokens <= 5000);
+
+      // Unpinned scenario-specific global preference remains recallable on demand when relevant
+      const scenarioRecall = await store.recall({
+        query: "multi-node MI300X ZeRO-3 training InfiniBand RDMA",
+        scope: "repo:alpha",
+        exclude_ids: fullBoot.included_ids,
+      });
+      assert.ok(
+        scenarioRecall.results.some((r) => r.memory.id === pGlobalScenarioUnpinned.memory!.id),
+        "Unpinned global scenario preference must remain recallable on demand",
+      );
+
+      // When scope === "global", unpinned global preferences appear in global title_map (still not full-body)
+      const globalBoot = store.bootstrap({ scope: "global" });
+      assert.deepEqual(
+        globalBoot.preferences.map((p) => p.id),
+        [pGlobalUser.memory!.id, pGlobalAgent.memory!.id],
+      );
+      assert.deepEqual(globalBoot.title_map_ids, [pGlobalScenarioUnpinned.memory!.id]);
     } finally {
       store.close();
     }
@@ -1883,6 +1930,7 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
         kind: "preference",
         scope: "repo:alpha",
         origin: "user",
+        pinned: true,
         title: "Alpha quantum_scheduler concurrency rule",
         applies_when: "tuning quantum_scheduler workers",
         keywords: "quantum_scheduler concurrency workers alpha",
@@ -1894,10 +1942,18 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
         kind: "preference",
         scope: "global",
         origin: "agent",
+        pinned: true,
         title: "Short global note",
         content: "Use UTC.",
         force: true,
       });
+      // Set p1Pinned newer than p2HighLong so p1Pinned packs first and p2HighLong overflows before p3LowTiny
+      const setOverflowTimes = overflowStore.db.prepare(
+        "UPDATE memories SET last_confirmed_at = ?, updated_at = ? WHERE id = ?",
+      );
+      setOverflowTimes.run(5000, 5000, p1Pinned.memory!.id);
+      setOverflowTimes.run(4000, 4000, p2HighLong.memory!.id);
+      setOverflowTimes.run(9000, 9000, p3LowTiny.memory!.id);
       const expWorkspace = await overflowStore.create({
         kind: "experience",
         scope: "repo:alpha",

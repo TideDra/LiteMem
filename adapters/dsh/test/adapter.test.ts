@@ -1293,12 +1293,13 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
     assert.match(writePrompt, /one cohesive topic per memory/u);
     assert.match(writePrompt, /preserving all still-valid, non-conflicting details/u);
     assert.match(writePrompt, /expected_updated_at/u);
-    // Explicit pinned policy: default false; true ONLY for strong user preferences or explicit must-follow requirements/redlines
+    // Explicit pinned policy: default false; true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines
     assert.match(writePrompt, /`pinned`: default `false`/u);
     assert.match(
       writePrompt,
-      /Set `pinned: true` ONLY when the user expresses a strong, unmistakable preference or an explicit must-follow requirement\/redline/u,
+      /Set `pinned: true` ONLY for unconditional strong user preferences or explicit must-follow requirements\/redlines/u,
     );
+    assert.match(writePrompt, /keep scenario-specific `global` rules/u);
     for (const toolName of ["memory_create", "memory_update"] as const) {
       const schema = UNIFIED_FIVE_TOOL_SCHEMAS.find((s) => s.name === toolName);
       assert.ok(schema, `Missing schema for ${toolName}`);
@@ -1309,8 +1310,9 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
       assert.match(pinnedProp.description, /Default false/i);
       assert.match(
         pinnedProp.description,
-        /Set true ONLY for strong user preferences or explicit must-follow requirements\/redlines/i,
+        /Set true ONLY for unconditional strong user preferences or explicit must-follow requirements\/redlines/i,
       );
+      assert.match(pinnedProp.description, /scenario-specific global preferences false/i);
     }
 
     assert.match(formatForkRoundBudgetNotice(1, 5) ?? "", /Round 1\/5 completed; 4 rounds remaining/u);

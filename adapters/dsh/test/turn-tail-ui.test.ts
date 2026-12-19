@@ -435,6 +435,7 @@ describe("DSH Web Turn-Tail Memory Activity: Host Tracker, Persistence & SSE", (
       const prefRes = await store.create({
         kind: "preference",
         scope: "global",
+        pinned: true,
         title: "Use strict TypeScript",
         content: "Always enable strict mode and avoid any.",
       });
