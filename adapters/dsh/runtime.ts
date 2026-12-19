@@ -438,6 +438,20 @@ function summarizeSearchQuery(params: SearchParams): string | undefined {
   return undefined;
 }
 
+function normalizeRetrievalChannels(raw: unknown): Array<"bm25" | "vector"> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  let hasBm25 = false;
+  let hasVector = false;
+  for (const ch of raw) {
+    if (ch === "bm25") hasBm25 = true;
+    else if (ch === "vector") hasVector = true;
+  }
+  const out: Array<"bm25" | "vector"> = [];
+  if (hasBm25) out.push("bm25");
+  if (hasVector) out.push("vector");
+  return out.length > 0 ? out : undefined;
+}
+
 function bootstrapToReadItems(resp: BootstrapResponse, nowMs: number): TurnReadActivityItem[] {
   const items: TurnReadActivityItem[] = [];
   for (const pref of resp.preferences) {
@@ -773,7 +787,10 @@ export class LiteMemDshAdapter {
         if (!entry) continue;
         clonedTurns.push({
           turn: entry.turn,
-          reads: entry.reads.map((r) => ({ ...r })),
+          reads: entry.reads.map((r) => ({
+            ...r,
+            ...(r.channels ? { channels: [...r.channels] } : {}),
+          })),
           writes: entry.writes.map((w) => ({ ...w })),
           updatedAt: entry.updatedAt,
         });
@@ -1476,9 +1493,22 @@ export class LiteMemDshAdapter {
           Boolean(r.isTitleMap) === Boolean(item.isTitleMap),
       );
       if (existingIdx !== -1) {
+        const existing = turnRec.reads[existingIdx]!;
+        const mergedChannels = normalizeRetrievalChannels([
+          ...(existing.channels ?? []),
+          ...(item.channels ?? []),
+        ]);
+        const nextVectorScore =
+          typeof item.vectorScore === "number" && Number.isFinite(item.vectorScore)
+            ? item.vectorScore
+            : typeof existing.vectorScore === "number" && Number.isFinite(existing.vectorScore)
+              ? existing.vectorScore
+              : undefined;
         turnRec.reads[existingIdx] = {
-          ...turnRec.reads[existingIdx]!,
+          ...existing,
           ...item,
+          ...(nextVectorScore !== undefined ? { vectorScore: nextVectorScore } : {}),
+          ...(mergedChannels !== undefined ? { channels: mergedChannels } : {}),
         };
       } else {
         if (turnRec.reads.length >= MAX_TRACKED_ITEMS_PER_TURN) {
@@ -1606,20 +1636,29 @@ export class LiteMemDshAdapter {
           this.recordTurnReads(
             st.sessionId,
             this.activeTurnNumber(st),
-            result.results.map((r) => ({
-              source: "memory_search" as const,
-              id: r.memory.id,
-              kind: r.memory.kind,
-              scope: r.memory.scope,
-              title: r.memory.title,
-              ...(r.memory.applies_when.trim().length > 0
-                ? { appliesWhen: r.memory.applies_when }
-                : {}),
-              content: r.memory.content,
-              score: r.score,
-              ...(query !== undefined ? { query } : {}),
-              timestamp: nowMs,
-            })),
+            result.results.map((r) => {
+              const vectorScore =
+                typeof r.vector_score === "number" && Number.isFinite(r.vector_score)
+                  ? r.vector_score
+                  : undefined;
+              const channels = normalizeRetrievalChannels(r.channels);
+              return {
+                source: "memory_search" as const,
+                id: r.memory.id,
+                kind: r.memory.kind,
+                scope: r.memory.scope,
+                title: r.memory.title,
+                ...(r.memory.applies_when.trim().length > 0
+                  ? { appliesWhen: r.memory.applies_when }
+                  : {}),
+                content: r.memory.content,
+                score: r.score,
+                ...(vectorScore !== undefined ? { vectorScore } : {}),
+                ...(channels !== undefined ? { channels } : {}),
+                ...(query !== undefined ? { query } : {}),
+                timestamp: nowMs,
+              };
+            }),
           );
         },
       });
@@ -1804,20 +1843,29 @@ export class LiteMemDshAdapter {
               this.recordTurnReads(
                 st.sessionId,
                 this.activeTurnNumber(st),
-                freshRecallHits.map((r) => ({
-                  source: "recall" as const,
-                  id: r.memory.id,
-                  kind: r.memory.kind,
-                  scope: r.memory.scope,
-                  title: r.memory.title,
-                  ...(r.memory.applies_when.trim().length > 0
-                    ? { appliesWhen: r.memory.applies_when }
-                    : {}),
-                  content: r.memory.content,
-                  score: r.score,
-                  query: humanPrompt,
-                  timestamp: nowMs,
-                })),
+                freshRecallHits.map((r) => {
+                  const vectorScore =
+                    typeof r.vector_score === "number" && Number.isFinite(r.vector_score)
+                      ? r.vector_score
+                      : undefined;
+                  const channels = normalizeRetrievalChannels(r.channels);
+                  return {
+                    source: "recall" as const,
+                    id: r.memory.id,
+                    kind: r.memory.kind,
+                    scope: r.memory.scope,
+                    title: r.memory.title,
+                    ...(r.memory.applies_when.trim().length > 0
+                      ? { appliesWhen: r.memory.applies_when }
+                      : {}),
+                    content: r.memory.content,
+                    score: r.score,
+                    ...(vectorScore !== undefined ? { vectorScore } : {}),
+                    ...(channels !== undefined ? { channels } : {}),
+                    query: humanPrompt,
+                    timestamp: nowMs,
+                  };
+                }),
               );
             }
           } catch (err) {

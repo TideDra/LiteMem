@@ -471,6 +471,9 @@
           "source.recall": "Recall",
           "source.fork-watcher": "Read Watcher",
           "source.memory_search": "Search",
+          "score.vectorHybrid": "向量相似度 {pct}%（BM25 + 向量）",
+          "score.vectorOnly": "向量相似度 {pct}%",
+          "score.bm25Only": "关键词匹配 (BM25)",
           "action.create": "新增",
           "action.update": "更新",
           "action.supersede": "覆盖",
@@ -542,6 +545,9 @@
           "source.recall": "Recall",
           "source.fork-watcher": "Read Watcher",
           "source.memory_search": "Search",
+          "score.vectorHybrid": "Vector similarity {pct}% (BM25 + Vector)",
+          "score.vectorOnly": "Vector similarity {pct}%",
+          "score.bm25Only": "Keyword match (BM25)",
           "action.create": "Created",
           "action.update": "Updated",
           "action.supersede": "Superseded",
@@ -867,6 +873,31 @@
         return undefined;
       }
 
+      function normalizeChannels(raw) {
+        if (!Array.isArray(raw)) return undefined;
+        let hasBm25 = false;
+        let hasVector = false;
+        for (const ch of raw) {
+          if (ch === "bm25") hasBm25 = true;
+          else if (ch === "vector") hasVector = true;
+        }
+        const out = [];
+        if (hasBm25) out.push("bm25");
+        if (hasVector) out.push("vector");
+        return out.length > 0 ? out : undefined;
+      }
+
+      function extractVectorScore(item) {
+        if (!item || typeof item !== "object") return undefined;
+        if (typeof item.vectorScore === "number" && Number.isFinite(item.vectorScore)) {
+          return item.vectorScore;
+        }
+        if (typeof item.vector_score === "number" && Number.isFinite(item.vector_score)) {
+          return item.vector_score;
+        }
+        return undefined;
+      }
+
       function inspectToolCallBlock(block, out) {
         if (!block || typeof block !== "object") return;
         const toolName =
@@ -884,6 +915,18 @@
               for (const item of results) {
                 const mem = item && typeof item === "object" ? item.memory : null;
                 if (!mem || typeof mem.id !== "string" || !mem.id.trim()) continue;
+                const vectorScore = extractVectorScore(item);
+                let channels = normalizeChannels(item.channels);
+                if (channels === undefined && item.channels === undefined) {
+                  const inferred = [];
+                  if (typeof item.bm25_score === "number" && Number.isFinite(item.bm25_score)) {
+                    inferred.push("bm25");
+                  }
+                  if (vectorScore !== undefined) {
+                    inferred.push("vector");
+                  }
+                  if (inferred.length > 0) channels = inferred;
+                }
                 out.reads.push({
                   source: "memory_search",
                   id: mem.id.trim(),
@@ -897,6 +940,8 @@
                   ...(typeof item.score === "number" && Number.isFinite(item.score)
                     ? { score: item.score }
                     : {}),
+                  ...(vectorScore !== undefined ? { vectorScore } : {}),
+                  ...(channels !== undefined ? { channels } : {}),
                   ...(query ? { query } : {}),
                   isTitleMap: false,
                 });
@@ -1047,7 +1092,10 @@
         }
 
         const signature = out.reads
-          .map((r) => `${r.source}:${r.id}:${r.isTitleMap ? 1 : 0}:${r.title}`)
+          .map(
+            (r) =>
+              `${r.source}:${r.id}:${r.isTitleMap ? 1 : 0}:${r.title}:${typeof r.vectorScore === "number" ? r.vectorScore : ""}:${Array.isArray(r.channels) ? r.channels.join(",") : ""}`,
+          )
           .join("|");
         return {
           reads: out.reads,
@@ -1085,6 +1133,61 @@
         return { turns, latestTurn, signature: turns.join(",") };
       }
 
+      function mergeReadItem(existing, item) {
+        const incomingVectorScore = extractVectorScore(item);
+        const incomingChannels = normalizeChannels(item?.channels);
+        if (!existing) {
+          const normalized = { ...item };
+          if (incomingVectorScore !== undefined) {
+            normalized.vectorScore = incomingVectorScore;
+          } else {
+            delete normalized.vectorScore;
+          }
+          if (incomingChannels !== undefined) {
+            normalized.channels = incomingChannels;
+          } else {
+            delete normalized.channels;
+          }
+          return normalized;
+        }
+        const existingVectorScore = extractVectorScore(existing);
+        const mergedVectorScore =
+          existingVectorScore !== undefined ? existingVectorScore : incomingVectorScore;
+        const mergedChannels = normalizeChannels([
+          ...(Array.isArray(existing.channels) ? existing.channels : []),
+          ...(incomingChannels || []),
+        ]);
+        const merged = {
+          ...existing,
+          ...(existing.kind ? {} : item.kind ? { kind: item.kind } : {}),
+          ...(existing.scope ? {} : item.scope ? { scope: item.scope } : {}),
+          ...(existing.title && existing.title !== existing.id
+            ? {}
+            : item.title
+              ? { title: item.title }
+              : {}),
+          ...(existing.appliesWhen ? {} : item.appliesWhen ? { appliesWhen: item.appliesWhen } : {}),
+          ...(existing.content ? {} : item.content ? { content: item.content } : {}),
+          ...(typeof existing.score === "number" && Number.isFinite(existing.score)
+            ? {}
+            : typeof item.score === "number" && Number.isFinite(item.score)
+              ? { score: item.score }
+              : {}),
+          ...(existing.query ? {} : item.query ? { query: item.query } : {}),
+        };
+        if (mergedVectorScore !== undefined) {
+          merged.vectorScore = mergedVectorScore;
+        } else {
+          delete merged.vectorScore;
+        }
+        if (mergedChannels !== undefined) {
+          merged.channels = mergedChannels;
+        } else {
+          delete merged.channels;
+        }
+        return merged;
+      }
+
       function mergeTurnActivity({ turnNumber, chatActivity, hostPayload }) {
         // 1. Merge reads: useChat snapshot is exact primary source; Host reads enrich/backfill
         const readMap = new Map();
@@ -1095,27 +1198,10 @@
           const key = `${item.source}:${item.id}:${item.isTitleMap ? "map" : "full"}`;
           const existing = readMap.get(key);
           if (!existing) {
-            readMap.set(key, { ...item });
+            readMap.set(key, mergeReadItem(null, item));
             readOrder.push(key);
           } else {
-            readMap.set(key, {
-              ...existing,
-              ...(existing.kind ? {} : item.kind ? { kind: item.kind } : {}),
-              ...(existing.scope ? {} : item.scope ? { scope: item.scope } : {}),
-              ...(existing.title && existing.title !== existing.id
-                ? {}
-                : item.title
-                  ? { title: item.title }
-                  : {}),
-              ...(existing.appliesWhen ? {} : item.appliesWhen ? { appliesWhen: item.appliesWhen } : {}),
-              ...(existing.content ? {} : item.content ? { content: item.content } : {}),
-              ...(typeof existing.score === "number"
-                ? {}
-                : typeof item.score === "number"
-                  ? { score: item.score }
-                  : {}),
-              ...(existing.query ? {} : item.query ? { query: item.query } : {}),
-            });
+            readMap.set(key, mergeReadItem(existing, item));
           }
         };
 
@@ -2017,6 +2103,25 @@
         return null;
       }
 
+      function resolveReadScoreIndicator(display) {
+        if (!display || typeof display !== "object") return null;
+        if (typeof display.vectorScore === "number" && Number.isFinite(display.vectorScore)) {
+          const pct = Math.round(Math.max(0, Math.min(1, display.vectorScore)) * 100);
+          const hasBm25 = Array.isArray(display.channels) && display.channels.includes("bm25");
+          return {
+            text: `${pct}%`,
+            title: formatMessage(hasBm25 ? "score.vectorHybrid" : "score.vectorOnly", { pct }),
+          };
+        }
+        if (Array.isArray(display.channels) && display.channels.includes("bm25")) {
+          return {
+            text: "BM25",
+            title: formatMessage("score.bm25Only"),
+          };
+        }
+        return null;
+      }
+
       function ReadEntryRow({ item, override, open, onToggle, crudState, justSaved, crudHandlers }) {
         const display = resolveDisplayedItem(item, override);
         const isDeleted = display.liveStatus === "deleted";
@@ -2030,6 +2135,7 @@
         const kindLabel = display.kind ? formatMessage(`kind.${display.kind}`) : "";
         const shortScope = formatScopeShort(display.scope);
         const preview = !open && display.content ? display.content.trim() : "";
+        const scoreIndicator = resolveReadScoreIndicator(display);
 
         return h(
           "div",
@@ -2046,8 +2152,8 @@
               { className: "litemem-tail-line" },
               h("span", { className: "litemem-tail-badge litemem-tail-badge-source" }, sourceLabel),
               h("span", { className: "litemem-tail-title", title: display.title }, display.title),
-              typeof display.score === "number"
-                ? h("span", { className: "litemem-tail-score" }, display.score.toFixed(2))
+              scoreIndicator
+                ? h("span", { className: "litemem-tail-score", title: scoreIndicator.title }, scoreIndicator.text)
                 : null,
               h("span", { className: "litemem-tail-caret", "aria-hidden": "true" }, open ? "▾" : "▸"),
             ),
@@ -3003,7 +3109,9 @@
           parseLiteMemXmlBlocks,
           extractTurnChatActivity,
           collectLoadedTurns,
+          mergeReadItem,
           mergeTurnActivity,
+          resolveReadScoreIndicator,
           formatScopeShort,
           formatPillLabel,
           createSessionActivityStore,

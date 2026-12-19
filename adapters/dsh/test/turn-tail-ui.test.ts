@@ -2737,4 +2737,637 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
     crudStore.disposeAll();
     disposePlugin();
   });
+
+  it("displays intuitive vector similarity % / BM25 badge (never raw RRF decimals) with localized ZH/EN tooltips & clamping", async () => {
+    const { ReactStub, renderTree, unmount } = createMiniReact();
+    const { mod } = loadClientModule(ReactStub);
+
+    let activeLocale = "zh-CN";
+    const localeSubs = new Set<() => void>();
+    const setLocale = (nextLocale: string) => {
+      activeLocale = nextLocale;
+      for (const fn of [...localeSubs]) fn();
+    };
+
+    const disposePlugin = mod.apply({
+      slots: {
+        inject(_slotName: string, factory: () => () => void) {
+          return factory();
+        },
+        register() {
+          return () => {};
+        },
+      },
+      inject(services: string[], cb: (scope: any) => any) {
+        if (services.includes("locale")) {
+          const cleanup = cb({
+            get: () => ({
+              getSnapshot: () => ({ active: activeLocale }),
+              subscribe: (fn: () => void) => {
+                localeSubs.add(fn);
+                return () => localeSubs.delete(fn);
+              },
+            }),
+          });
+          return { dispose: () => cleanup?.() };
+        }
+        return { dispose: () => {} };
+      },
+    });
+
+    const now = 1_700_400_000_000;
+    const turnLoc = (turn: number) => ({ kind: "turn", turn: { turn } });
+    const stepLoc = (turn: number, step: number) => ({ kind: "step", turn: { turn }, step });
+
+    const bootstrapText = renderBootstrapBlock(
+      {
+        scope: "repo:/work/score-ui",
+        preferences: [
+          {
+            id: "mem_boot_pref",
+            kind: "preference",
+            scope: "global",
+            title: "Use concise replies",
+            applies_when: "always",
+            content: "Keep responses concise.",
+            keywords: "concise",
+            origin: "user",
+            pinned: true,
+            status: "active",
+            superseded_by: null,
+            content_hash: "h_boot",
+            source_session: "s0",
+            created_at: now,
+            updated_at: now,
+            last_confirmed_at: now,
+          },
+        ],
+        title_map: [],
+        included_ids: ["mem_boot_pref"],
+        title_map_ids: [],
+        estimated_tokens: 40,
+        truncated: false,
+      },
+      now,
+    )!;
+
+    const watcherText = renderRecallBlock(
+      [
+        {
+          id: "mem_watcher_1",
+          kind: "experience",
+          scope: "repo:/work/score-ui",
+          title: "Watcher experience item",
+          applies_when: "debugging",
+          content: "Check logs first.",
+          keywords: "logs",
+          origin: "agent",
+          pinned: false,
+          status: "active",
+          superseded_by: null,
+          content_hash: "h_watch",
+          source_session: "s0",
+          created_at: now,
+          updated_at: now,
+          last_confirmed_at: now,
+        },
+      ],
+      "fork-watcher",
+      now,
+    )!;
+
+    const nodes = new Map<string, any>([
+      [
+        "ctx:boot",
+        {
+          kind: "context",
+          location: { kind: "session" },
+          data: {
+            kind: "context",
+            time: now - 100,
+            source: { kind: "litemem-memory", stage: "bootstrap" },
+            content: [{ type: "text", text: bootstrapText }],
+          },
+        },
+      ],
+      [
+        "t1:user",
+        {
+          kind: "user",
+          location: turnLoc(1),
+          data: { time: now, content: [{ type: "text", text: "Check search scores" }] },
+        },
+      ],
+      [
+        "t1:watcher",
+        {
+          kind: "context",
+          location: stepLoc(1, 1),
+          data: {
+            kind: "context",
+            time: now + 10,
+            source: { kind: "litemem-memory", stage: "fork-watcher" },
+            content: [{ type: "text", text: watcherText }],
+          },
+        },
+      ],
+      [
+        "t1:search",
+        {
+          kind: "tool-call",
+          location: stepLoc(1, 2),
+          data: {
+            root: {
+              kind: "tool-result",
+              name: "memory_search",
+              call: { name: "memory_search", argsRaw: JSON.stringify({ query: "hybrid search" }) },
+              isError: false,
+              time: now + 20,
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    mode: "hybrid",
+                    results: [
+                      {
+                        score: 0.0328,
+                        bm25_score: 5.12,
+                        vector_score: 0.6292,
+                        channels: ["bm25", "vector"],
+                        memory: {
+                          id: "mem_hybrid",
+                          kind: "fact",
+                          scope: "repo:/work/score-ui",
+                          title: "Hybrid vector + BM25 hit",
+                          applies_when: "hybrid",
+                          content: "Matched both channels.",
+                        },
+                      },
+                      {
+                        score: 0.0164,
+                        bm25_score: 4.08,
+                        vector_score: null,
+                        channels: ["bm25"],
+                        memory: {
+                          id: "mem_bm25_only",
+                          kind: "fact",
+                          scope: "repo:/work/score-ui",
+                          title: "BM25 keyword fallback hit",
+                          applies_when: "bm25",
+                          content: "Matched BM25 only.",
+                        },
+                      },
+                      {
+                        score: 0.0328,
+                        memory: {
+                          id: "mem_legacy_rrf",
+                          kind: "fact",
+                          scope: "repo:/work/score-ui",
+                          title: "Legacy raw RRF score item",
+                          applies_when: "legacy",
+                          content: "Old tool result carrying only score.",
+                        },
+                      },
+                      {
+                        score: 0.0161,
+                        bm25_score: null,
+                        vector_score: -0.1,
+                        channels: ["vector"],
+                        memory: {
+                          id: "mem_clamp_low",
+                          kind: "fact",
+                          scope: "repo:/work/score-ui",
+                          title: "Negative vector score clamped to 0%",
+                          applies_when: "clamp low",
+                          content: "Low boundary.",
+                        },
+                      },
+                      {
+                        score: 0.0163,
+                        bm25_score: null,
+                        vector_score: 1.05,
+                        channels: ["vector"],
+                        memory: {
+                          id: "mem_clamp_high",
+                          kind: "fact",
+                          scope: "repo:/work/score-ui",
+                          title: "Over-1 vector score clamped to 100%",
+                          applies_when: "clamp high",
+                          content: "High boundary.",
+                        },
+                      },
+                    ],
+                  }),
+                },
+              ],
+              subCalls: [],
+            },
+          },
+        },
+      ],
+      [
+        "t1:tail",
+        {
+          kind: "turn-tail",
+          location: turnLoc(1),
+          data: { turn: 1, time: now + 50 },
+        },
+      ],
+    ]);
+
+    const snapshot = {
+      order: [...nodes.keys()],
+      nodes,
+      timeline: { turnOrder: [1] },
+      locations: {
+        getTurn(t: number) {
+          return t === 1 ? ["t1:user", "t1:watcher", "t1:search", "t1:tail"] : [];
+        },
+      },
+    };
+    const useChat = (selector: (snap: any) => any) => selector(snapshot);
+
+    // Host activity adds a legacy persisted/in-memory item with ONLY raw RRF score (no vectorScore/channels)
+    // AND verifies deduplication preserves vectorScore/channels when merging useChat + Host reads!
+    const hostPayload: SessionMemoryActivityResponse = {
+      ok: true,
+      sessionId: "sess-score-ui",
+      turns: [
+        {
+          turn: 1,
+          reads: [
+            {
+              source: "memory_search",
+              id: "mem_hybrid",
+              kind: "fact",
+              scope: "repo:/work/score-ui",
+              title: "Hybrid vector + BM25 hit",
+              content: "Matched both channels.",
+              score: 0.0328,
+              // Intentionally omit vectorScore/channels here to ensure mergeReadItem preserves useChat values!
+              timestamp: now + 20,
+            },
+            {
+              source: "recall",
+              id: "mem_host_legacy",
+              kind: "fact",
+              scope: "repo:/work/score-ui",
+              title: "Legacy host recall with raw RRF only",
+              content: "Only has legacy RRF score.",
+              score: 0.0245,
+              timestamp: now + 15,
+            },
+          ],
+          writes: [],
+          updatedAt: now + 20,
+        },
+      ],
+      unattributedWrites: [],
+      updatedAt: now + 20,
+    };
+
+    const scoreStore = mod._internals.createSessionActivityStore({
+      eventSourceImpl: null,
+      fetchImpl: async () =>
+        new Response(JSON.stringify(hostPayload), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+
+    const TailComp = mod._internals.createTurnMemoryTailComponent(scoreStore);
+    const props = { sessionId: "sess-score-ui", turn: { turn: 1 }, seq: 1, useChat };
+
+    renderTree(TailComp, props);
+    await scoreStore.refresh("sess-score-ui", { force: true });
+    let tree = renderTree(TailComp, props);
+
+    // Open the turn-tail card
+    const pillBtn = findAllNodes(
+      tree,
+      (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-trigger"),
+    )[0];
+    pillBtn.props.onClick();
+    tree = renderTree(TailComp, props);
+
+    const scoreNodeFor = (root: any, memoryId: string) => {
+      const row = findAllNodes(
+        root,
+        (n) => n.type === "div" && n.props?.["data-memory-id"] === memoryId,
+      )[0];
+      assert.ok(row, `Row for ${memoryId} should exist`);
+      return findAllNodes(
+        row,
+        (n) => n.type === "span" && String(n.props?.className || "").includes("litemem-tail-score"),
+      );
+    };
+
+    // 1. Verify ZH rendering and tooltips
+    const hybridScoresZh = scoreNodeFor(tree, "mem_hybrid");
+    assert.equal(hybridScoresZh.length, 1);
+    assert.equal(collectText(hybridScoresZh[0]), "63%");
+    assert.equal(hybridScoresZh[0].props.title, "向量相似度 63%（BM25 + 向量）");
+
+    const bm25ScoresZh = scoreNodeFor(tree, "mem_bm25_only");
+    assert.equal(bm25ScoresZh.length, 1);
+    assert.equal(collectText(bm25ScoresZh[0]), "BM25");
+    assert.equal(bm25ScoresZh[0].props.title, "关键词匹配 (BM25)");
+
+    // Legacy items (both useChat and Host) + Bootstrap + Read Watcher MUST render NO .litemem-tail-score!
+    assert.equal(scoreNodeFor(tree, "mem_legacy_rrf").length, 0);
+    assert.equal(scoreNodeFor(tree, "mem_host_legacy").length, 0);
+    assert.equal(scoreNodeFor(tree, "mem_boot_pref").length, 0);
+    assert.equal(scoreNodeFor(tree, "mem_watcher_1").length, 0);
+
+    // Boundary clamping: -0.1 -> 0%, 1.05 -> 100%
+    const lowScoresZh = scoreNodeFor(tree, "mem_clamp_low");
+    assert.equal(lowScoresZh.length, 1);
+    assert.equal(collectText(lowScoresZh[0]), "0%");
+    assert.equal(lowScoresZh[0].props.title, "向量相似度 0%");
+
+    const highScoresZh = scoreNodeFor(tree, "mem_clamp_high");
+    assert.equal(highScoresZh.length, 1);
+    assert.equal(collectText(highScoresZh[0]), "100%");
+    assert.equal(highScoresZh[0].props.title, "向量相似度 100%");
+
+    // NEVER display raw RRF decimals anywhere in rendered card text!
+    const fullCardTextZh = collectText(tree);
+    assert.equal(fullCardTextZh.includes("0.03"), false, "Must NEVER display raw RRF decimal 0.03");
+    assert.equal(fullCardTextZh.includes("0.02"), false, "Must NEVER display raw RRF decimal 0.02");
+
+    // 2. Switch locale to EN and verify localized tooltips update cleanly
+    setLocale("en-US");
+    tree = renderTree(TailComp, props);
+
+    const hybridScoresEn = scoreNodeFor(tree, "mem_hybrid");
+    assert.equal(collectText(hybridScoresEn[0]), "63%");
+    assert.equal(hybridScoresEn[0].props.title, "Vector similarity 63% (BM25 + Vector)");
+
+    const bm25ScoresEn = scoreNodeFor(tree, "mem_bm25_only");
+    assert.equal(collectText(bm25ScoresEn[0]), "BM25");
+    assert.equal(bm25ScoresEn[0].props.title, "Keyword match (BM25)");
+
+    const lowScoresEn = scoreNodeFor(tree, "mem_clamp_low");
+    assert.equal(collectText(lowScoresEn[0]), "0%");
+    assert.equal(lowScoresEn[0].props.title, "Vector similarity 0%");
+
+    const highScoresEn = scoreNodeFor(tree, "mem_clamp_high");
+    assert.equal(collectText(highScoresEn[0]), "100%");
+    assert.equal(highScoresEn[0].props.title, "Vector similarity 100%");
+
+    // 3. Unit checks on mergeReadItem and resolveReadScoreIndicator edge cases
+    const mergedFromHost = mod._internals.mergeReadItem(
+      { source: "recall", id: "m1", title: "XML Recall", content: "Body" },
+      { source: "recall", id: "m1", title: "XML Recall", score: 0.0328, vectorScore: 0.6292, channels: ["bm25", "vector"] },
+    );
+    assert.equal(mergedFromHost.vectorScore, 0.6292);
+    assert.deepEqual([...mergedFromHost.channels], ["bm25", "vector"]);
+
+    const mergedInvalid = mod._internals.mergeReadItem(null, {
+      source: "memory_search",
+      id: "m2",
+      title: "NaN vector",
+      score: 0.02,
+      vectorScore: Number.NaN,
+      channels: ["bm25"],
+    });
+    assert.equal("vectorScore" in mergedInvalid, false);
+    assert.equal(mod._internals.resolveReadScoreIndicator(mergedInvalid)?.text, "BM25");
+    assert.equal(
+      mod._internals.resolveReadScoreIndicator({ source: "memory_search", id: "m3", score: 0.0328 }),
+      null,
+    );
+
+    unmount();
+    scoreStore.disposeAll();
+    disposePlugin();
+  });
+
+  it("propagates Recall vectorScore + channels through Host /api/local/litemem-memory/session-activity into TurnMemoryTail UI", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-recall-score-"));
+    const dbPath = path.join(tmpDir, "memory.sqlite");
+    const targetCosine = 0.6292;
+    const orthogonalComp = Math.sqrt(1 - targetCosine * targetCosine);
+
+    // Deterministic vector embedding provider so /v1/recall returns exact hybrid vector_score (~0.6292)
+    // and channels: ["bm25", "vector"]!
+    const stubEmbedding = {
+      enabled: true,
+      model: "stub-deterministic-vec",
+      async embed(texts: string[]): Promise<Float32Array[]> {
+        return texts.map((text) => {
+          if (text.includes("Staging canary deploy port 9443")) {
+            return new Float32Array([1, 0, 0, 0]);
+          }
+          if (text.includes("canary deploy port 9443")) {
+            return new Float32Array([targetCosine, orthogonalComp, 0, 0]);
+          }
+          return new Float32Array([0, 0, 1, 0]);
+        });
+      },
+    };
+
+    const store = new MemoryStore({
+      config: { dbPath },
+      embeddingProvider: stubEmbedding,
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    let clock = 1_700_500_000_000;
+
+    try {
+      const repoScope = "repo:/work/canary";
+      const created = await store.create({
+        kind: "fact",
+        scope: repoScope,
+        title: "Staging canary deploy port 9443",
+        applies_when: "deploying canary to staging",
+        content: "Always connect to staging canary on port 9443 with mTLS.",
+        keywords: "staging canary deploy port 9443",
+        origin: "agent",
+      });
+      assert.equal(created.status, "created");
+      const memId = created.memory!.id;
+
+      const llm = createScriptedLlm(() => textStopChunks("ok"));
+      const host = createMockHost({ llm, withConnection: true, useCordisInject: true });
+      const client = new LiteMemClient({ baseUrl: srv.url });
+      const adapter = new LiteMemDshAdapter(
+        host.ctx,
+        {
+          baseUrl: srv.url,
+          activityStorePath: null,
+          idleFlushMs: 0,
+          now: () => (clock += 100),
+        },
+        client,
+      );
+      adapter.mount();
+
+      const activityRoute = host.registeredRoutes.get(LITEMEM_SESSION_ACTIVITY_PATH);
+      assert.ok(activityRoute, "session-activity route must be registered");
+
+      const { session, agent } = createMockSession("sess-recall-score", "/work/canary");
+      host.emitSessionEvent(session, { type: "turn/start", data: { turn: 1 } });
+
+      const userPrompt = makeUserMessage("What is the staging canary deploy port 9443?", "u1");
+      const decision = await host.runPreStep({
+        agent,
+        messages: [userPrompt],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+      });
+      assert.equal(decision.kind, "enter");
+      assert.equal(decision.messages.length, 2, "Recall should inject <litemem-recall> context message");
+
+      // Fetch real Host /api/local/litemem-memory/session-activity HTTP response
+      const httpRes = await activityRoute.fetch(
+        new Request(`http://localhost${LITEMEM_SESSION_ACTIVITY_PATH}?sessionId=sess-recall-score`),
+      );
+      assert.equal(httpRes.status, 200);
+      const activity = (await httpRes.json()) as SessionMemoryActivityResponse;
+      assert.equal(activity.turns.length, 1);
+      const recallRead = activity.turns[0]!.reads.find((r) => r.source === "recall" && r.id === memId);
+      assert.ok(recallRead, "Host session-activity must record Recall turn read");
+      assert.equal(typeof recallRead.vectorScore, "number");
+      assert.ok(
+        Math.abs(recallRead.vectorScore! - targetCosine) < 1e-4,
+        `Expected vectorScore ~${targetCosine}, got ${recallRead.vectorScore}`,
+      );
+      assert.deepEqual(recallRead.channels, ["bm25", "vector"]);
+
+      // Also verify memory_search propagates vectorScore + channels through Host session-activity
+      const searchTool = host.registeredTools.get("memory_search")!;
+      await searchTool.execute({ query: "canary deploy port 9443" }, { agent });
+      const httpRes2 = await activityRoute.fetch(
+        new Request(`http://localhost${LITEMEM_SESSION_ACTIVITY_PATH}?sessionId=sess-recall-score`),
+      );
+      const activity2 = (await httpRes2.json()) as SessionMemoryActivityResponse;
+      const searchRead = activity2.turns[0]!.reads.find(
+        (r) => r.source === "memory_search" && r.id === memId,
+      );
+      assert.ok(searchRead, "Host session-activity must record memory_search turn read");
+      assert.ok(Math.abs(searchRead.vectorScore! - targetCosine) < 1e-4);
+      assert.deepEqual(searchRead.channels, ["bm25", "vector"]);
+
+      // Now mount TurnMemoryTail with ONLY the XML-injected <litemem-recall> in useChat (no score in XML!)
+      // plus the real Host /api/local/litemem-memory/session-activity route response, and verify UI renders 63%!
+      const recallBlockText = decision.messages[1]!.content
+        .filter((b): b is { type: "text"; text: string } => b.type === "text")
+        .map((b) => b.text)
+        .join("\n");
+
+      const { ReactStub, renderTree, unmount } = createMiniReact();
+      const { mod } = loadClientModule(ReactStub);
+      const disposePlugin = mod.apply({
+        slots: {
+          inject(_slotName: string, factory: () => () => void) {
+            return factory();
+          },
+          register() {
+            return () => {};
+          },
+        },
+        inject(services: string[], cb: (scope: any) => any) {
+          if (services.includes("locale")) {
+            const cleanup = cb({
+              get: () => ({
+                getSnapshot: () => ({ active: "zh-CN" }),
+                subscribe: () => () => {},
+              }),
+            });
+            return { dispose: () => cleanup?.() };
+          }
+          return { dispose: () => {} };
+        },
+      });
+
+      const nodes = new Map<string, any>([
+        [
+          "t1:user",
+          {
+            kind: "user",
+            location: { kind: "turn", turn: { turn: 1 } },
+            data: { time: clock, content: [{ type: "text", text: "What is the staging canary deploy port 9443?" }] },
+          },
+        ],
+        [
+          "t1:recall",
+          {
+            kind: "context",
+            location: { kind: "step", turn: { turn: 1 }, step: 1 },
+            data: {
+              kind: "context",
+              time: clock + 5,
+              source: { kind: "litemem-memory", stage: "recall" },
+              content: [{ type: "text", text: recallBlockText }],
+            },
+          },
+        ],
+        [
+          "t1:tail",
+          {
+            kind: "turn-tail",
+            location: { kind: "turn", turn: { turn: 1 } },
+            data: { turn: 1, time: clock + 10 },
+          },
+        ],
+      ]);
+      const snapshot = {
+        order: [...nodes.keys()],
+        nodes,
+        timeline: { turnOrder: [1] },
+        locations: {
+          getTurn(t: number) {
+            return t === 1 ? ["t1:user", "t1:recall", "t1:tail"] : [];
+          },
+        },
+      };
+      const useChat = (selector: (snap: any) => any) => selector(snapshot);
+
+      const uiStore = mod._internals.createSessionActivityStore({
+        eventSourceImpl: null,
+        fetchImpl: async (url: string) => activityRoute.fetch(new Request(`http://localhost${url}`)),
+      });
+      const TailComp = mod._internals.createTurnMemoryTailComponent(uiStore);
+      const props = { sessionId: "sess-recall-score", turn: { turn: 1 }, seq: 1, useChat };
+
+      renderTree(TailComp, props);
+      await uiStore.refresh("sess-recall-score", { force: true });
+      let tree = renderTree(TailComp, props);
+
+      const pillBtn = findAllNodes(
+        tree,
+        (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-trigger"),
+      )[0];
+      pillBtn.props.onClick();
+      tree = renderTree(TailComp, props);
+
+      const recallRows = findAllNodes(
+        tree,
+        (n) => n.type === "div" && n.props?.["data-memory-id"] === memId,
+      );
+      assert.ok(recallRows.length >= 1, "Recall row must be rendered in TurnMemoryTail");
+      const scoreBadges = findAllNodes(
+        recallRows[0],
+        (n) => n.type === "span" && String(n.props?.className || "").includes("litemem-tail-score"),
+      );
+      assert.equal(scoreBadges.length, 1);
+      assert.equal(collectText(scoreBadges[0]), "63%");
+      assert.equal(scoreBadges[0].props.title, "向量相似度 63%（BM25 + 向量）");
+
+      const allText = collectText(tree);
+      assert.equal(allText.includes("0.03"), false, "Recall UI must NEVER show raw RRF decimal 0.03");
+      assert.equal(allText.includes("0.02"), false, "Recall UI must NEVER show raw RRF decimal 0.02");
+
+      unmount();
+      uiStore.disposeAll();
+      disposePlugin();
+      adapter.dispose();
+    } finally {
+      await srv.close();
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

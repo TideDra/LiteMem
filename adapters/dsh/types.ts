@@ -554,6 +554,8 @@ export interface TurnReadActivityItem {
   readonly appliesWhen?: string;
   readonly content?: string;
   readonly score?: number;
+  readonly vectorScore?: number;
+  readonly channels?: readonly ("bm25" | "vector")[];
   readonly query?: string;
   readonly isTitleMap?: boolean;
   readonly timestamp: number;
