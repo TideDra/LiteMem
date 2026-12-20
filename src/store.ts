@@ -7,6 +7,7 @@ import {
   extractMarkdownSections,
   float32ToBlob,
   formatEmbeddingInput,
+  formatQueryForEmbedding,
   OpenAIEmbeddingClient,
   type EmbeddingProvider,
 } from "./embedding.ts";
@@ -807,7 +808,10 @@ export class MemoryStore {
     // Batch-embed all queries in one HTTP call when vector cache has active vectors
     let queryVectors: Float32Array[] | null = null;
     if (this.embeddingProvider.enabled && this.vectorCache.size > 0) {
-      queryVectors = await this.embedSafe(rawQueries, {
+      const embedQueries = rawQueries.map((q) =>
+        formatQueryForEmbedding(q, this.config.embedding.queryInstruction),
+      );
+      queryVectors = await this.embedSafe(embedQueries, {
         timeoutMs: options?.embeddingTimeoutMs,
       });
       this.syncVectorCacheIfExternallyModified();

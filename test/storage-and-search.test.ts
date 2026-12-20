@@ -2938,4 +2938,155 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
       store.close();
     }
   });
+
+  it("applies embedding.queryInstruction ONLY to search()/recall() queries, never to create()/update()/reindex()/Conflict Guard documents", async () => {
+    const makeSpyProvider = (): {
+      provider: EmbeddingProvider;
+      calls: string[][];
+    } => {
+      const calls: string[][] = [];
+      const provider: EmbeddingProvider = {
+        enabled: true,
+        model: "Qwen/Qwen3-Embedding-0.6B",
+        async embed(texts: string[]): Promise<Float32Array[]> {
+          calls.push([...texts]);
+          return texts.map(() => new Float32Array([1, 0, 0, 0]));
+        },
+      };
+      return { provider, calls };
+    };
+
+    // 1. Empty queryInstruction leaves search() and recall() queries verbatim
+    const spyEmpty = makeSpyProvider();
+    const storeEmpty = new MemoryStore({
+      config: {
+        dbPath: ":memory:",
+        embedding: {
+          enabled: true,
+          model: "Qwen/Qwen3-Embedding-0.6B",
+          queryInstruction: "",
+        },
+      },
+      embeddingProvider: spyEmpty.provider,
+    });
+    try {
+      const created = await storeEmpty.create({
+        kind: "experience",
+        scope: "repo:litemem",
+        title: "SQLite WAL busy_timeout setting",
+        applies_when: "opening SQLite connections",
+        keywords: "sqlite wal busy_timeout",
+        content: "Set busy_timeout = 5000 before enabling WAL mode.",
+      });
+      assert.equal(created.status, "created");
+
+      spyEmpty.calls.length = 0;
+      await storeEmpty.search({ query: "sqlite wal timeout", scope: "repo:litemem" });
+      await storeEmpty.recall({ query: "sqlite wal timeout", scope: "repo:litemem" });
+      assert.deepEqual(spyEmpty.calls, [["sqlite wal timeout"], ["sqlite wal timeout"]]);
+    } finally {
+      storeEmpty.close();
+    }
+
+    // 2. Non-empty queryInstruction prefixes ONLY search()/recall() queries, keeping all doc embeddings unprefixed
+    const inst = "Given a user query, retrieve relevant memories that answer the query";
+    const spyInst = makeSpyProvider();
+    const storeInst = new MemoryStore({
+      config: {
+        dbPath: ":memory:",
+        embedding: {
+          enabled: true,
+          model: "Qwen/Qwen3-Embedding-0.6B",
+          queryInstruction: inst,
+        },
+      },
+      embeddingProvider: spyInst.provider,
+    });
+    try {
+      // 2a. create() embeds document unprefixed
+      const created = await storeInst.create({
+        kind: "experience",
+        scope: "repo:litemem",
+        title: "MI300X GPU OOM mitigation",
+        applies_when: "running distributed PyTorch training",
+        keywords: "mi300x oom fsdp",
+        content: "Enable expandable_segments and gradient checkpointing.",
+      });
+      assert.equal(created.status, "created");
+      assert.equal(spyInst.calls.length, 1);
+      assert.equal(spyInst.calls[0]!.length, 1);
+      assert.ok(
+        !spyInst.calls[0]![0]!.startsWith("Instruct:"),
+        `create() doc embedding must NOT carry queryInstruction, got: ${spyInst.calls[0]![0]}`,
+      );
+      assert.ok(spyInst.calls[0]![0]!.startsWith("[experience] [repo:litemem] MI300X GPU OOM mitigation"));
+
+      // 2b. Conflict Guard during create() (non-force) embeds candidate document unprefixed and compares doc-to-doc
+      spyInst.calls.length = 0;
+      const conflictRes = await storeInst.create({
+        kind: "experience",
+        scope: "repo:litemem",
+        title: "Distinct lexical title about ROCm memory",
+        applies_when: "debugging memory spikes",
+        content: "Use activation offloading on AMD accelerators.",
+      });
+      // Spy returns identical [1,0,0,0] unit vector -> cosine 1.0 triggers vector Conflict Guard
+      assert.equal(conflictRes.status, "similar_exists");
+      assert.equal(conflictRes.similar?.[0]?.match_type, "vector");
+      assert.equal(spyInst.calls.length, 1);
+      assert.ok(
+        !spyInst.calls[0]![0]!.startsWith("Instruct:"),
+        `Conflict Guard doc embedding must NOT carry queryInstruction, got: ${spyInst.calls[0]![0]}`,
+      );
+
+      // 2c. update() embeds updated document unprefixed
+      spyInst.calls.length = 0;
+      await storeInst.update({
+        id: created.memory!.id,
+        content: "Enable expandable_segments, gradient checkpointing, and activation offloading.",
+      });
+      assert.equal(spyInst.calls.length, 1);
+      assert.ok(
+        !spyInst.calls[0]![0]!.startsWith("Instruct:"),
+        `update() doc embedding must NOT carry queryInstruction, got: ${spyInst.calls[0]![0]}`,
+      );
+
+      // 2d. reindex({ force: true }) embeds stored documents unprefixed
+      spyInst.calls.length = 0;
+      const reindexRes = await storeInst.reindex({ force: true });
+      assert.equal(reindexRes.embeddings_updated, 1);
+      assert.equal(spyInst.calls.length, 1);
+      assert.ok(
+        !spyInst.calls[0]![0]!.startsWith("Instruct:"),
+        `reindex() doc embedding must NOT carry queryInstruction, got: ${spyInst.calls[0]![0]}`,
+      );
+
+      // 2e. search() (single & batch queries) embeds queries WITH Instruct: <inst>\nQuery: <q>
+      spyInst.calls.length = 0;
+      const sRes = await storeInst.search({
+        queries: ["MI300X OOM", "gradient checkpointing"],
+        scope: "repo:litemem",
+      });
+      assert.equal(sRes.mode, "hybrid");
+      assert.equal(sRes.results.length, 1);
+      assert.deepEqual(spyInst.calls, [
+        [
+          `Instruct: ${inst}\nQuery: MI300X OOM`,
+          `Instruct: ${inst}\nQuery: gradient checkpointing`,
+        ],
+      ]);
+
+      // 2f. recall() embeds query WITH Instruct: <inst>\nQuery: <q> while keeping raw query for BM25/title coverage
+      spyInst.calls.length = 0;
+      const rRes = await storeInst.recall({
+        query: "MI300X OOM",
+        scope: "repo:litemem",
+      });
+      assert.equal(rRes.mode, "hybrid");
+      assert.equal(rRes.results.length, 1);
+      assert.deepEqual(spyInst.calls, [[`Instruct: ${inst}\nQuery: MI300X OOM`]]);
+    } finally {
+      storeInst.close();
+    }
+  });
 });

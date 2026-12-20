@@ -135,6 +135,11 @@ export function resolveConfig(
         "",
       timeoutMs: overrides.embedding?.timeoutMs ?? parsePositiveInt(env.LITEMEM_EMBEDDING_TIMEOUT_MS, 5000),
       batchSize: overrides.embedding?.batchSize ?? parsePositiveInt(env.LITEMEM_EMBEDDING_BATCH_SIZE, 32),
+      queryInstruction: (
+        overrides.embedding?.queryInstruction ??
+        env.LITEMEM_EMBEDDING_QUERY_INSTRUCTION ??
+        ""
+      ).trim(),
     },
     retrieval: {
       rrfK: overrides.retrieval?.rrfK ?? parsePositiveInt(env.LITEMEM_RRF_K, 60),

@@ -50,6 +50,7 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
 - `memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE`
 - `model TEXT NOT NULL`、`dim INTEGER NOT NULL`、`vector BLOB NOT NULL`（预 L2 归一化 `Float32Array`）、`content_hash TEXT NOT NULL`、`updated_at INTEGER NOT NULL`
 - 嵌入文本带上下文前缀：`preference`/`experience`/`fact` 为 `[${kind}] [${scope}] ${title}\nWhen: ${applies_when}\n${content}`；`skill` 采用标题聚焦表示（`title + applies_when + keywords + Markdown #/##/### 章节标题 + ~600 字导语`）防长 SOP 稀释语义向量，同时 FTS5 仍索引全文 `content` 保障精确 CLI 参数/错误码 BM25 命中。
+- 可选非对称查询指令（`embedding.queryInstruction` / 环境变量 `LITEMEM_EMBEDDING_QUERY_INSTRUCTION`，默认 `""`）：为空时查询原样直传（对 OpenAI 等对称模型零行为变更）；非空时仅在检索查询侧（`search`/`recall` 的向量嵌入输入）经 `formatQueryForEmbedding` 包装为 `Instruct: <inst>\nQuery: <query>`（适配 `Qwen3-Embedding` 等指令感知模型），而 FTS5 BM25 仍使用原始查询，且所有文档侧嵌入（`create`/`update`/`reindex` 及 Conflict Guard 文档-文档相似度校验）严格不加查询指令前缀。
 - 启动时全量加载 `active` 向量到内存，全库精确点积 `< 2ms`。
 
 ### 2.4 `memory_revisions`（静默兜底快照表）

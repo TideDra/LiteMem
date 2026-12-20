@@ -293,6 +293,7 @@ export interface EmbeddingConfig {
   apiKey: string;
   timeoutMs: number;
   batchSize: number;
+  queryInstruction?: string;
 }
 
 export interface RetrievalConfig {

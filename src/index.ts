@@ -11,6 +11,7 @@ export {
   extractMarkdownSections,
   float32ToBlob,
   formatEmbeddingInput,
+  formatQueryForEmbedding,
   MAX_SECTION_HEADING_CHARS,
   MAX_SKILL_SECTIONS,
   MAX_TOTAL_SECTIONS_CHARS,

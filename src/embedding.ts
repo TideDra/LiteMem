@@ -169,6 +169,21 @@ export function formatEmbeddingInput(input: {
 }
 
 /**
+ * Optional asymmetric query instruction wrapper for instruction-aware embedding models
+ * (e.g., Qwen3-Embedding). When `queryInstruction` is empty or whitespace-only, returns
+ * `query` verbatim so symmetric models (e.g., OpenAI text-embedding-3-*) have zero behavior change.
+ * Applied ONLY to retrieval queries (`search`/`recall`), NEVER to stored document vectors
+ * or Conflict Guard doc-to-doc similarity.
+ */
+export function formatQueryForEmbedding(query: string, queryInstruction?: string): string {
+  const inst = (queryInstruction ?? "").trim();
+  if (inst.length === 0) {
+    return query;
+  }
+  return `Instruct: ${inst}\nQuery: ${query}`;
+}
+
+/**
  * L2-normalize a numeric vector into a Float32Array.
  */
 export function normalizeVector(values: ArrayLike<number>): Float32Array {
