@@ -25,7 +25,7 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
 - `scope TEXT NOT NULL DEFAULT 'global'` — 单值：`'global'` 或 `'repo:<canonical-path>'`（本地规范化绝对路径，不依赖 `git remote`）
 - `title TEXT NOT NULL` — 一句话主题
 - `applies_when TEXT NOT NULL DEFAULT ''` — 触发/适用条件
-- `content TEXT NOT NULL` — `preference`/`experience`/`fact` 保持自包含紧凑正文（建议 50–400 字）；`skill` 存储完整多节 Markdown SOP/Runbook（可引用外部脚本路径）
+- `content TEXT NOT NULL` — `preference`/`experience`/`fact` 保持自包含紧凑正文（建议 50–400 字）；`skill` 存储完整多节 Markdown SOP/Runbook（引用外部脚本时必须使用持久化绝对路径：仓库技能置于对应仓库内，跨仓库 `global` 技能助手脚本/模板统一置于 `~/.local/share/litemem/skill-assets/<skill-slug>/`，运行时按 `LITEMEM_SKILL_ASSETS_DIR` → `dirname(LITEMEM_DB_PATH)/skill-assets` → `$XDG_DATA_HOME/litemem/skill-assets` → `~/.local/share/litemem/skill-assets` 动态解析并注入全部工具 Schema 与提取提示词，严禁引用临时 `/tmp` 路径）
 - `keywords TEXT NOT NULL DEFAULT ''` — 关键实体/别名/标识符
 - `origin TEXT NOT NULL DEFAULT 'agent' CHECK (origin IN ('user', 'agent'))`
 - `pinned INTEGER NOT NULL DEFAULT 0`
@@ -126,7 +126,7 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
 所有写入由 **Fork / Parallel Shadow Write Extractor**（增量消息游标 + Single-flight Latest-wins 合并 + 服务端独占 Writer Lease 串行化 + `expected_updated_at` 乐观锁 CAS）统一执行；Fork 与 Parallel Shadow（含滚动压缩摘要）提取提示词保持一致：明确 `pinned` 策略——默认 `false`（普通偏好/经验/事实省略或设为 `false`），**仅当用户表达无条件生效的明确强烈偏好或硬性必遵红线/要求**（如 `"never..."`、`"always..."`、应常驻所有匹配会话 Bootstrap 的硬工作流/安全规则）时才设为 `true`，而带明确领域/场景前提的跨仓库 `global` 偏好（如 GPU 集群、特定评测/工具规则）保持 `pinned: false` 走按需召回；排除易从当前仓库源码读取的常规代码结构、无复用价值的琐碎/例行补丁日志（如机械的 `"Outcome: fixed/edited X in file Y"` 变更流水）、测试/验证未通过的未验证修复与猜测根因、临时进度与密钥；明确允许并捕获**有实质影响的单 PR/Bugfix 成果**（重要架构/契约变更、非显而易见的不变量、硬核根因教训、值得跨会话回忆的已验证行为变更）、**独立可复用的仓库构建/测试/工具链工作流与环境坑**（包管理器、精准测试命令参数、已知既有失败用例，单独提炼为 `experience` 而非埋进 PR 摘要），以及**跨会话/跨项目持久化架构决策、带关键指标与产物/报告路径的已验证实验结论与开发里程碑**：
 - 启动 Fork LLM 循环前先通过 `/v1/writer-lease/acquire` 获取全局独占 Writer Lease（运行期通过 `X-LiteMem-Writer-Lease` 头与心跳自动续租，`finally` 必释放；等待期间响应调用方 `AbortSignal` 零写入退出，等待超时保留冻结快照与脏标记待重试）；更新/删除携带 `expected_updated_at`，遇 `409 CONFLICT` 时基于返回的 `current` 合并重试。
 - 覆盖 4 个触发入口：
-1. **显式触发**：主 Agent 调用 `trigger_memory_update()` → 立即 Fork 查重写入并返回真实执行摘要，同时推进游标；
+1. **显式触发**：主 Agent 调用 `trigger_memory_update()` → 立即 Fork 查重写入并返回真实执行摘要，同时推进游标（若主 Agent 为跨仓库 `global` `skill` 创建了持久化助手脚本/模板，应先保存至 `~/.local/share/litemem/skill-assets/<skill-slug>/`，仓库专用脚本留在仓库内、严禁依赖 `/tmp`，再调用 `trigger_memory_update()`；Write Extractor 始终严格仅限记忆工具、零文件系统写权限，零 Bootstrap Token 额外开销）；
 2. **`TurnEnd` 节流触发**：游标后累计 ≥ 5 轮用户对话（不统计工具调用次数）；
 3. **空闲静置触发**：`turn/end` 后空闲 1 小时（`3,600,000 ms`）且游标后有未处理内容；
 4. **防漏兜底**：`PreCompact` & `SessionEnd` 绕过节流立即提取。

@@ -1,3 +1,4 @@
+import { formatSkillAssetsPlaceholder } from "../../src/config.ts";
 import {
   consumeStreamTurn,
   extractToolResultCallId,
@@ -13,7 +14,7 @@ import {
   isHumanUserMessage,
   messageText,
 } from "./render.ts";
-import { UNIFIED_FIVE_TOOL_SCHEMAS } from "./tools.ts";
+import { buildShadowToolSchemas } from "./tools.ts";
 import {
   LITEMEM_MESSAGE_SOURCE_KIND,
   type DshContentBlock,
@@ -47,9 +48,7 @@ const COPILOT_PROVIDERS = new Set(["github-copilot-live", "github-copilot"]);
  * of the Parallel Shadow Memory Agent (excludes `trigger_memory_update` to prevent
  * recursive triggers while keeping Shadow's own KV-Cache prefix 100% invariant).
  */
-export const SHADOW_FOUR_TOOL_SCHEMAS: readonly DshToolSchema[] = Object.freeze(
-  UNIFIED_FIVE_TOOL_SCHEMAS.filter((tool) => tool.name !== "trigger_memory_update"),
-);
+export const SHADOW_FOUR_TOOL_SCHEMAS: readonly DshToolSchema[] = buildShadowToolSchemas();
 
 /**
  * CJK / non-ASCII-aware deterministic token estimator (A2b, zero external dependencies):
@@ -316,10 +315,12 @@ export function resolveSupportedReasoningEffort(
 }
 
 /**
- * Static system prompt placed at index 0 of Shadow's append-only conversation and NEVER mutated.
- * Establishes the dual `[WATCH]` (read-only) and `[EXTRACT]` (single-writer) contract.
+ * Build the static system prompt placed at index 0 of Shadow's append-only conversation
+ * (never mutated across turns), parameterized by the instance's resolved `skillAssetsDir`.
  */
-export const SHADOW_SYSTEM_PROMPT = [
+export function buildShadowSystemPrompt(skillAssetsDir?: string): string {
+  const skillAssetsPlaceholder = formatSkillAssetsPlaceholder(skillAssetsDir);
+  return [
   "You are the LiteMem Parallel Shadow Memory Agent, observing the Main Agent's conversation incrementally via append-only transcript deltas.",
   "Visible Main Agent reasoning summaries are provided verbatim as `[Thinking Summary]` blocks so full intent is preserved without model-specific encrypted signatures.",
   "Your tool list is fixed across all turns. Each user message ends with an explicit mode header: `[WATCH]` or `[EXTRACT]`.",
@@ -338,7 +339,7 @@ export const SHADOW_SYSTEM_PROMPT = [
   "  * `preference`: user rules, redlines, and workflow/style preferences (`origin: \"user\"` when stated by the user; `scope: \"global\"` for cross-project habits, current `repo:...` for project-specific conventions).",
   "  * `experience`: verified reusable debugging pitfalls, hard-won root-cause lessons & non-obvious invariants from substantial bugfixes/PRs, workarounds, distilled workflows for recurring tasks, engineering/experimental lessons, and standalone reusable repository build/test/toolchain workflows & environment quirks (package manager, targeted test flags, build/typecheck prerequisites, known pre-existing failing tests — dedicated memory rather than buried in PR summaries).",
   "  * `fact`: verified non-obvious external/project facts not visible in code (hosts/IPs/SSH/storage paths, ports, domain rules), plus cross-session durable architectural decisions, verified experimental conclusions (key metrics & artifact/report paths), completed development milestones, and substantial / high-impact single-PR or bugfix work introducing contract or verified behavior changes.",
-  "  * `skill`: durable multi-step SOP/playbook/runbook (structured `#`/`##` markdown sections, exact commands/flags, parameter tables, verification steps, optional external script paths; `scope: \"repo:...\"` for repo procedures or `\"global\"` for cross-repo procedures).",
+  `  * \`skill\`: durable multi-step SOP/playbook/runbook (structured \`#\`/\`##\` markdown sections, exact commands/flags, parameter tables, verification steps, exact durable absolute script paths—repo path or \`${skillAssetsPlaceholder}\` for global helpers, never \`/tmp\`; \`scope: "repo:..."\` for repo procedures or \`"global"\` for cross-repo procedures).`,
   "- What NOT to save:",
   "  * Routine code structure, function signatures, or docs easily derivable from current repo files or `git log`.",
   "  * Trivial/routine patch changelogs (minor localized diffs or mechanical edit summaries with no reusable lesson), unverified fixes whose tests/verifications did NOT pass, ephemeral step-by-step progress, transient chatter, or secrets, API keys, tokens, or passwords.",
@@ -352,13 +353,20 @@ export const SHADOW_SYSTEM_PROMPT = [
   "  2. SKILL ANTI-SHRINKAGE: `memory_search` returns truncated summaries (`content_mode: \"summary\"`) for long skills. Before calling `memory_update` on ANY existing `skill`, ALWAYS call `memory_get(id)` first to fetch its full untruncated content; apply targeted incremental additions/corrections only and NEVER compress or drop still-valid commands, CLI flags, checklists, or parameter tables.",
   "  3. Update/consolidate matching topics via `memory_update(..., replaces: [...], expected_updated_at)` preserving all still-valid details; on `CONFLICT`, merge with `current` and retry with `current.updated_at`. Soft-delete contradicted/obsolete memories via `memory_delete(..., expected_updated_at)`.",
   "  4. Batch `memory_search(queries: [...])` and issue independent writes in parallel to stay within round budget. Reply with a brief 1-sentence acknowledgement when finished.",
-].join("\n");
+  ].join("\n");
+}
 
-function createShadowSystemMessage(): DshMessage {
+/**
+ * Static system prompt placed at index 0 of Shadow's append-only conversation and NEVER mutated.
+ * Establishes the dual `[WATCH]` (read-only) and `[EXTRACT]` (single-writer) contract.
+ */
+export const SHADOW_SYSTEM_PROMPT = buildShadowSystemPrompt();
+
+function createShadowSystemMessage(systemPrompt: string = SHADOW_SYSTEM_PROMPT): DshMessage {
   return Object.freeze({
     id: "litemem-shadow-system-v1",
     role: "system" as const,
-    content: Object.freeze([Object.freeze({ type: "text" as const, text: SHADOW_SYSTEM_PROMPT })]),
+    content: Object.freeze([Object.freeze({ type: "text" as const, text: systemPrompt })]),
     source: Object.freeze({
       kind: "system-prompt",
       plugin: "@litemem/dsh-adapter",
@@ -637,6 +645,8 @@ export type ShadowModelLimitsResolver = (
 ) => Promise<DshResolvedModelInfo | undefined> | DshResolvedModelInfo | undefined;
 
 export interface ShadowSessionOptions {
+  /** Resolved global `skill` helper script/asset directory advertised in Shadow prompt & tool schemas. */
+  skillAssetsDir?: string;
   /** Maximum characters per individual `role === "tool"` result (default: 32768). */
   maxToolResultChars?: number;
   /** Optional explicit override for Shadow's effective input token budget (`shadowMaxContextTokens`). */
@@ -1304,6 +1314,9 @@ export class ParallelShadowSession {
   private readonly modelLimitsTimeoutMs: number;
   private readonly resolveModelLimits?: ShadowModelLimitsResolver;
   private readonly log?: (message: string) => void;
+  private readonly systemMessage: DshMessage;
+  private readonly toolSchemas: readonly DshToolSchema[];
+  private readonly toolSchemasTokenOverhead: number;
 
   private conversation: DshMessage[];
   private ingestedMessageIndex = 0;
@@ -1346,7 +1359,20 @@ export class ParallelShadowSession {
     this.resolveModelLimits = options.resolveModelLimits;
     this.log = options.log;
     this.effectiveInputBudget = this.maxContextTokens ?? null;
-    this.conversation = [createShadowSystemMessage()];
+    const systemPrompt =
+      options.skillAssetsDir !== undefined
+        ? buildShadowSystemPrompt(options.skillAssetsDir)
+        : SHADOW_SYSTEM_PROMPT;
+    this.systemMessage = createShadowSystemMessage(systemPrompt);
+    this.toolSchemas =
+      options.skillAssetsDir !== undefined
+        ? buildShadowToolSchemas(options.skillAssetsDir)
+        : SHADOW_FOUR_TOOL_SCHEMAS;
+    this.toolSchemasTokenOverhead =
+      options.skillAssetsDir !== undefined
+        ? estimateShadowTextTokens(JSON.stringify(this.toolSchemas))
+        : SHADOW_TOOL_SCHEMAS_ESTIMATED_TOKENS;
+    this.conversation = [this.systemMessage];
   }
 
   getGeneration(): number {
@@ -1389,7 +1415,7 @@ export class ParallelShadowSession {
 
   /** Reset Shadow conversation & cursor cleanly (e.g., on model switch or compaction). */
   reset(): void {
-    this.conversation = [createShadowSystemMessage()];
+    this.conversation = [this.systemMessage];
     this.ingestedMessageIndex = 0;
     this.ingestedMessageIds = [];
     this.verbatimCoveredFromIndex = 0;
@@ -1800,7 +1826,7 @@ export class ParallelShadowSession {
     useObservedBaseline: boolean = true,
   ): { projectedBase: number; observedScale: number } {
     const fullBaseEstimate =
-      estimateShadowMessagesTokens(baseMessages) + SHADOW_TOOL_SCHEMAS_ESTIMATED_TOKENS;
+      estimateShadowMessagesTokens(baseMessages) + this.toolSchemasTokenOverhead;
     if (
       !useObservedBaseline ||
       this.lastObservedPromptTokens === null ||
@@ -1812,7 +1838,7 @@ export class ParallelShadowSession {
 
     const observedPrefixEstimate =
       estimateShadowMessagesTokens(baseMessages.slice(0, this.lastObservedMessageCount)) +
-      SHADOW_TOOL_SCHEMAS_ESTIMATED_TOKENS;
+      this.toolSchemasTokenOverhead;
     const observedScale =
       observedPrefixEstimate > 0
         ? Math.max(1, this.lastObservedPromptTokens / observedPrefixEstimate)
@@ -1851,7 +1877,7 @@ export class ParallelShadowSession {
     const fullTotal =
       estimateShadowMessagesTokens(baseMessages) +
       deltaTokens +
-      SHADOW_TOOL_SCHEMAS_ESTIMATED_TOKENS;
+      this.toolSchemasTokenOverhead;
     const { projectedBase, observedScale } = this.computeObservedBaseTokens(
       baseMessages,
       useObservedBaseline,
@@ -2149,9 +2175,9 @@ export class ParallelShadowSession {
       missingEarlierUnextracted,
     } = args;
 
-    const sysMsg = createShadowSystemMessage();
+    const sysMsg = this.systemMessage;
     const fixedOverhead =
-      estimateShadowMessageTokens(sysMsg) + SHADOW_TOOL_SCHEMAS_ESTIMATED_TOKENS;
+      estimateShadowMessageTokens(sysMsg) + this.toolSchemasTokenOverhead;
     const availableHistoryBudget =
       targetBudget > fixedOverhead + 128
         ? targetBudget - fixedOverhead
@@ -2187,9 +2213,9 @@ export class ParallelShadowSession {
       const tier1Projected =
         estimateShadowMessagesTokens(tier1Base) +
         estimateShadowMessageTokens(deltaUserMsg) +
-        SHADOW_TOOL_SCHEMAS_ESTIMATED_TOKENS;
+        this.toolSchemasTokenOverhead;
       const estimatedCurrentBase =
-        estimateShadowMessagesTokens(currentBase) + SHADOW_TOOL_SCHEMAS_ESTIMATED_TOKENS;
+        estimateShadowMessagesTokens(currentBase) + this.toolSchemasTokenOverhead;
       const estimatedCurrentTotal = estimatedCurrentBase + estimateShadowMessageTokens(deltaUserMsg);
       const { observedScale } = this.computeObservedBaseTokens(currentBase, currentBaseIsLive);
       const scaledTier1Projected = Math.ceil(tier1Projected * observedScale);
@@ -3053,7 +3079,7 @@ export class ParallelShadowSession {
         ...(routeToUse.reasoningEffort !== undefined
           ? { reasoningEffort: routeToUse.reasoningEffort }
           : {}),
-        tools: SHADOW_FOUR_TOOL_SCHEMAS,
+        tools: this.toolSchemas,
         sessionId: this.shadowSessionId,
         baseMessages: base,
         enforcePairedPrefix: false,
@@ -3065,7 +3091,7 @@ export class ParallelShadowSession {
         budgetLabel: "LiteMem Shadow Budget",
         ...(roundBudget !== null ? { roundInputBudgetTokens: roundBudget } : {}),
         maxToolResultChars: this.maxToolResultChars,
-        toolSchemasTokenOverhead: SHADOW_TOOL_SCHEMAS_ESTIMATED_TOKENS,
+        toolSchemasTokenOverhead: this.toolSchemasTokenOverhead,
         onInvalidToolArguments: params.onInvalidToolArguments,
         executeTool: trackedExecuteTool,
       });
@@ -3290,9 +3316,9 @@ export class ParallelShadowSession {
       return makeAbortedResult(true, unextractedStart);
     }
 
-    const sysMsg = createShadowSystemMessage();
+    const sysMsg = this.systemMessage;
     const fixedOverhead =
-      estimateShadowMessageTokens(sysMsg) + SHADOW_TOOL_SCHEMAS_ESTIMATED_TOKENS;
+      estimateShadowMessageTokens(sysMsg) + this.toolSchemasTokenOverhead;
 
     const startCharOffset = Math.max(0, Math.floor(params.unextractedCharOffset ?? 0));
 
@@ -3406,7 +3432,7 @@ export class ParallelShadowSession {
         ...(routeToUse.reasoningEffort !== undefined
           ? { reasoningEffort: routeToUse.reasoningEffort }
           : {}),
-        tools: SHADOW_FOUR_TOOL_SCHEMAS,
+        tools: this.toolSchemas,
         sessionId: isolatedSessionId,
         baseMessages: [sysMsg],
         enforcePairedPrefix: false,
@@ -3418,7 +3444,7 @@ export class ParallelShadowSession {
         budgetLabel: "LiteMem Shadow Budget",
         ...(roundBudget !== null ? { roundInputBudgetTokens: roundBudget } : {}),
         maxToolResultChars: this.maxToolResultChars,
-        toolSchemasTokenOverhead: SHADOW_TOOL_SCHEMAS_ESTIMATED_TOKENS,
+        toolSchemasTokenOverhead: this.toolSchemasTokenOverhead,
         onInvalidToolArguments: params.onInvalidToolArguments,
         executeTool: trackedExecuteTool,
       });

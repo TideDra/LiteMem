@@ -34,14 +34,90 @@ function parseBool(raw: string | undefined, fallback: boolean): boolean {
   return fallback;
 }
 
+function isConcreteDbFilePath(dbPath: string | undefined): dbPath is string {
+  if (!dbPath) return false;
+  const trimmed = dbPath.trim();
+  return trimmed.length > 0 && trimmed !== ":memory:" && !trimmed.startsWith("file:");
+}
+
+/**
+ * Dynamically resolve the canonical root directory for global `kind='skill'` external helper
+ * scripts/assets without any hardcoded user home path:
+ * 1. `LITEMEM_SKILL_ASSETS_DIR` override
+ * 2. `path.join(path.dirname(path.resolve(dbPath)), "skill-assets")` when an explicit/env concrete DB path is configured
+ * 3. `path.join(XDG_DATA_HOME, "litemem", "skill-assets")`
+ * 4. `path.join(os.homedir(), ".local", "share", "litemem", "skill-assets")`
+ */
+export function resolveDefaultSkillAssetsDir(
+  env: NodeJS.ProcessEnv = process.env,
+  explicitDbPath?: string,
+): string {
+  const envOverride = env.LITEMEM_SKILL_ASSETS_DIR?.trim();
+  if (envOverride) return envOverride;
+
+  const candidateDbPath =
+    explicitDbPath !== undefined ? explicitDbPath.trim() : env.LITEMEM_DB_PATH?.trim();
+  if (isConcreteDbFilePath(candidateDbPath)) {
+    return path.join(path.dirname(path.resolve(candidateDbPath)), "skill-assets");
+  }
+
+  const xdgDataHome = env.XDG_DATA_HOME?.trim();
+  const dataRoot =
+    xdgDataHome && xdgDataHome.length > 0
+      ? xdgDataHome
+      : path.join(os.homedir(), ".local", "share");
+  return path.join(dataRoot, "litemem", "skill-assets");
+}
+
+export const DEFAULT_SKILL_ASSETS_PLACEHOLDER =
+  "~/.local/share/litemem/skill-assets/<skill-slug>/";
+
+/**
+ * Format a resolved `skillAssetsDir` as a canonical `<dir>/<skill-slug>/` placeholder for
+ * tool schemas and extraction prompts. Preserves portable `~/.local/share/litemem/skill-assets/<skill-slug>/`
+ * when matching the standard default path, and displays any custom override / XDG / dbPath
+ * sibling path verbatim without trailing-slash duplication.
+ */
+export function formatSkillAssetsPlaceholder(
+  skillAssetsDir?: string,
+  env?: NodeJS.ProcessEnv,
+): string {
+  const explicit = skillAssetsDir?.trim();
+  const resolved =
+    explicit && explicit.length > 0
+      ? explicit
+      : env !== undefined
+        ? resolveDefaultSkillAssetsDir(env)
+        : undefined;
+  if (!resolved) {
+    return DEFAULT_SKILL_ASSETS_PLACEHOLDER;
+  }
+
+  const normalized = resolved.replace(/[\\/]+$/, "");
+  if (normalized.length === 0) {
+    return "/<skill-slug>/";
+  }
+
+  const defaultDir = path.join(os.homedir(), ".local", "share", "litemem", "skill-assets");
+  if (normalized === defaultDir || path.resolve(normalized) === path.resolve(defaultDir)) {
+    return DEFAULT_SKILL_ASSETS_PLACEHOLDER;
+  }
+  return `${normalized}/<skill-slug>/`;
+}
+
 export function resolveConfig(
   overrides: PartialLiteMemConfig = {},
   env: NodeJS.ProcessEnv = process.env,
 ): LiteMemConfig {
   const defaultDbPath = path.join(os.homedir(), ".litemem", "litemem.db");
+  const explicitSkillAssetsDir = overrides.skillAssetsDir?.trim();
 
   return {
     dbPath: overrides.dbPath ?? env.LITEMEM_DB_PATH ?? defaultDbPath,
+    skillAssetsDir:
+      explicitSkillAssetsDir && explicitSkillAssetsDir.length > 0
+        ? explicitSkillAssetsDir
+        : resolveDefaultSkillAssetsDir(env, overrides.dbPath),
     host: overrides.host ?? env.LITEMEM_HOST ?? "127.0.0.1",
     port: overrides.port ?? parseNonNegativeInt(env.LITEMEM_PORT, 1940),
     maxBodyBytes: overrides.maxBodyBytes ?? parsePositiveInt(env.LITEMEM_MAX_BODY_BYTES, 2 * 1024 * 1024),

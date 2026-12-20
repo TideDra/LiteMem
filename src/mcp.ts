@@ -1,3 +1,4 @@
+import { formatSkillAssetsPlaceholder } from "./config.ts";
 import { LiteMemError, type MemoryStore, type WriteFenceOptions } from "./store.ts";
 import type {
   CreateParams,
@@ -44,7 +45,11 @@ export interface McpToolDefinition {
   inputSchema: Record<string, unknown>;
 }
 
-export const MCP_TOOLS: readonly McpToolDefinition[] = [
+export function buildMcpToolDefinitions(
+  skillAssetsDir?: string,
+): readonly McpToolDefinition[] {
+  const assetsPlaceholder = formatSkillAssetsPlaceholder(skillAssetsDir);
+  return Object.freeze([
   {
     name: "memory_search",
     description:
@@ -113,7 +118,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         content: {
           type: "string",
           description:
-            "Memory body: compact self-contained text (50-400 chars) for preference/experience/fact, or full multi-section markdown SOP/runbook for kind='skill'.",
+            `Memory body: compact self-contained text (50-400 chars) for preference/experience/fact, or full multi-section markdown SOP/runbook for kind='skill' (cite durable absolute script paths: repo path for repo skills, ${assetsPlaceholder} for global helper scripts; never /tmp).`,
         },
         keywords: { type: "string", description: "Key entities, aliases, or identifiers." },
         origin: { type: "string", enum: ["user", "agent"], description: "Source origin." },
@@ -145,7 +150,11 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         scope: { type: "string" },
         title: { type: "string" },
         applies_when: { type: "string" },
-        content: { type: "string" },
+        content: {
+          type: "string",
+          description:
+            `Updated body text (for kind='skill': full markdown SOP citing durable absolute script paths—repo path for repo skills, ${assetsPlaceholder} for global helper scripts; never /tmp).`,
+        },
         keywords: { type: "string" },
         origin: { type: "string", enum: ["user", "agent"] },
         pinned: {
@@ -188,7 +197,10 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       additionalProperties: false,
     },
   },
-] as const;
+  ]);
+}
+
+export const MCP_TOOLS: readonly McpToolDefinition[] = buildMcpToolDefinitions();
 
 function makeError(
   id: string | number | null,
@@ -213,9 +225,11 @@ function makeResult(id: string | number | null, result: unknown): JsonRpcRespons
 
 export class McpHandler {
   private readonly store: MemoryStore;
+  private readonly tools: readonly McpToolDefinition[];
 
   constructor(store: MemoryStore) {
     this.store = store;
+    this.tools = buildMcpToolDefinitions(store.config.skillAssetsDir);
   }
 
   async handlePayload(
@@ -290,7 +304,7 @@ export class McpHandler {
 
       case "tools/list": {
         return makeResult(id, {
-          tools: MCP_TOOLS,
+          tools: this.tools,
         });
       }
 

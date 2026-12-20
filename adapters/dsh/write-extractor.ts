@@ -1,3 +1,4 @@
+import { formatSkillAssetsPlaceholder } from "../../src/config.ts";
 import { LiteMemClientError, type LiteMemClient } from "./client.ts";
 import {
   extractCompletePairedPrefix,
@@ -38,6 +39,7 @@ export interface WriteExtractorOptions {
   sessionId: string;
   client: LiteMemClient;
   provider: WriteExtractorContextProvider;
+  skillAssetsDir?: string;
   maxRounds: number;
   timeoutMs: number;
   writerLeaseTtlMs?: number;
@@ -94,7 +96,9 @@ export function buildWriteExtractorPrompt(params: {
   totalMessages: number;
   truncatedTailSummary?: string;
   maxRounds?: number;
+  skillAssetsDir?: string;
 }): string {
+  const skillAssetsPlaceholder = formatSkillAssetsPlaceholder(params.skillAssetsDir);
   const lines: string[] = [
     "[LiteMem Fork Write Extractor — Single-Writer Memory Persistence]",
     `Current scope: ${params.scope}`,
@@ -120,7 +124,7 @@ export function buildWriteExtractorPrompt(params: {
     "- `preference`: user rules, redlines, and workflow/style preferences (`origin: \"user\"` when stated by the user; `scope: \"global\"` for cross-project habits, current `repo:...` for project-specific conventions).",
     "- `experience`: verified reusable debugging pitfalls, hard-won root-cause lessons & non-obvious invariants from substantial bugfixes/PRs, workarounds, distilled workflows for recurring tasks, engineering/experimental lessons, and **standalone reusable repository build/test/toolchain workflows & environment quirks** (exact package manager, targeted test command flags, build/typecheck prerequisites, known pre-existing failing tests — distill these into their own dedicated memory rather than burying them inside PR summaries).",
     "- `fact`: verified non-obvious external/project facts not visible in code (hosts/IPs/SSH/storage paths, ports, domain rules), plus cross-session durable architectural/contract decisions, verified experimental conclusions (key metrics & artifact/report paths), completed development milestones, and substantial single-PR/bugfix work that introduces important contract changes or verified behavior changes worth recalling in future sessions.",
-    "- `skill`: durable multi-step SOP/playbook/runbook (structured `#`/`##` markdown sections, exact commands/flags, parameter tables, verification steps, optional external script paths; `scope: \"repo:...\"` for repo procedures or `\"global\"` for cross-repo procedures).",
+    `- \`skill\`: durable multi-step SOP/playbook/runbook (structured \`#\`/\`##\` markdown sections, exact commands/flags, parameter tables, verification steps, exact durable absolute script paths—repo path for \`repo:...\` skills or \`${skillAssetsPlaceholder}\` for \`global\` helpers, never ephemeral \`/tmp\` paths; \`scope: "repo:..."\` for repo procedures or \`"global"\` for cross-repo procedures).`,
     "What NOT to save:",
     "- Routine code structure, function signatures, or docs easily derivable from current repo files or `git log`.",
     "- Trivial/routine patch changelogs — minor localized diffs or mechanical `\"Outcome: fixed/edited X in file Y\"` summaries (including raw test pass counts) with no reusable lesson or broader impact already captured in `git log` (DO still capture substantial / high-impact single-PR or bugfix work when it introduces important architectural/contract changes, non-obvious invariants, hard-won root-cause lessons, or verified behavior changes worth recalling in future sessions, as well as cross-session architectural decisions, verified experimental conclusions with key metrics & artifact/report paths, and completed development milestones).",
@@ -1289,6 +1293,9 @@ export class SessionWriteExtractor {
           totalMessages: prefixMessages.length,
           truncatedTailSummary,
           maxRounds: this.opts.maxRounds,
+          ...(this.opts.skillAssetsDir !== undefined
+            ? { skillAssetsDir: this.opts.skillAssetsDir }
+            : {}),
         });
 
         loopResult = await runForkLlmLoop({

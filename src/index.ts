@@ -1,4 +1,9 @@
-export { resolveConfig } from "./config.ts";
+export {
+  DEFAULT_SKILL_ASSETS_PLACEHOLDER,
+  formatSkillAssetsPlaceholder,
+  resolveConfig,
+  resolveDefaultSkillAssetsDir,
+} from "./config.ts";
 export { openDatabase, SCHEMA_VERSION, withTransaction } from "./db.ts";
 export {
   blobToFloat32,
@@ -17,6 +22,7 @@ export {
 } from "./embedding.ts";
 export { computeContentHash, estimateTokens, generateMemoryId } from "./id.ts";
 export {
+  buildMcpToolDefinitions,
   DEFAULT_MCP_PROTOCOL_VERSION,
   isSupportedMcpProtocolVersion,
   LITEMEM_VERSION,

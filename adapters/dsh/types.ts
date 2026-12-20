@@ -498,6 +498,12 @@ export interface LiteMemDshConfig {
   activityStorePath?: string | null;
   /** Enable read-only `session_search` tool (env: `LITEMEM_SESSION_SEARCH_ENABLED`). Default: true */
   enableSessionSearch: boolean;
+  /**
+   * Canonical root directory for cross-repo global `kind='skill'` external helper scripts/assets
+   * (env: `LITEMEM_SKILL_ASSETS_DIR`, else `dirname(LITEMEM_DB_PATH)/skill-assets`, else
+   * `$XDG_DATA_HOME/litemem/skill-assets`, defaulting to `~/.local/share/litemem/skill-assets`).
+   */
+  skillAssetsDir: string;
   /** DSH sessions archive directory (env: `LITEMEM_DSH_SESSIONS_DIR`). Default: `join(DSH_HOME || ~/.dsh, "sessions")` */
   sessionsDir: string;
   /** Isolated derived FTS5 cache path (env: `LITEMEM_SESSION_SEARCH_DB_PATH`). Default: `join(XDG_CACHE_HOME || ~/.cache, "litemem", "sessions-fts.sqlite")` */

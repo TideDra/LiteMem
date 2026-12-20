@@ -334,6 +334,7 @@ export interface BootstrapConfig {
 
 export interface LiteMemConfig {
   dbPath: string;
+  skillAssetsDir: string;
   host: string;
   port: number;
   maxBodyBytes: number;
@@ -346,6 +347,7 @@ export interface LiteMemConfig {
 
 export interface PartialLiteMemConfig {
   dbPath?: string;
+  skillAssetsDir?: string;
   host?: string;
   port?: number;
   maxBodyBytes?: number;

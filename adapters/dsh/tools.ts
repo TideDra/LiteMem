@@ -1,3 +1,4 @@
+import { formatSkillAssetsPlaceholder } from "../../src/config.ts";
 import { LiteMemClientError, type LiteMemClient } from "./client.ts";
 import type { SessionSearchParams, SessionSearchResponse } from "./session-search.ts";
 import {
@@ -95,11 +96,12 @@ export function isLiteMemToolName(name: string): boolean {
 }
 
 /**
- * Compact unified LiteMem tool schemas registered identically across the
- * entire session so Main Agent and all Forks share 100% byte-identical `tools[]`.
- * (Exported as `UNIFIED_FIVE_TOOL_SCHEMAS` for backward compatibility; now includes `memory_get`.)
+ * Build compact unified LiteMem tool schemas parameterized by the resolved `skillAssetsDir`,
+ * registered identically across Main Agent and all Forks so they share 100% byte-identical `tools[]`.
  */
-export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
+export function buildUnifiedToolSchemas(skillAssetsDir?: string): readonly DshToolSchema[] {
+  const assetsPlaceholder = formatSkillAssetsPlaceholder(skillAssetsDir);
+  return Object.freeze([
   {
     name: "memory_search",
     description:
@@ -137,7 +139,7 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
   {
     name: "trigger_memory_update",
     description:
-      "Request background Write Extractor to persist/update durable preferences, experiences, facts, or skills.",
+      `Request background Write Extractor to persist/update durable preferences, experiences, facts, or skills. When creating durable helper scripts/templates for cross-repo global skill memories, save them under ${assetsPlaceholder} (keep repo-specific scripts inside that repo; never rely on /tmp), then call trigger_memory_update().`,
     parameters: {
       type: "object",
       properties: {},
@@ -156,7 +158,11 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
         scope: { type: "string" },
         title: { type: "string" },
         applies_when: { type: "string" },
-        content: { type: "string" },
+        content: {
+          type: "string",
+          description:
+            `Body text (for skill: full markdown SOP citing durable absolute script paths—repo path or ${assetsPlaceholder} for global helpers; never /tmp).`,
+        },
         keywords: { type: "string" },
         origin: { type: "string", enum: ["user", "agent"] },
         pinned: {
@@ -183,7 +189,11 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
         scope: { type: "string" },
         title: { type: "string" },
         applies_when: { type: "string" },
-        content: { type: "string" },
+        content: {
+          type: "string",
+          description:
+            `Body text (for skill: full markdown SOP citing durable absolute script paths—repo path or ${assetsPlaceholder} for global helpers; never /tmp).`,
+        },
         keywords: { type: "string" },
         origin: { type: "string", enum: ["user", "agent"] },
         pinned: {
@@ -221,7 +231,27 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
       additionalProperties: false,
     },
   },
-] as const;
+  ]);
+}
+
+/**
+ * Build the fixed Shadow Memory Agent tool schemas (excludes `trigger_memory_update`)
+ * parameterized by the resolved `skillAssetsDir`.
+ */
+export function buildShadowToolSchemas(skillAssetsDir?: string): readonly DshToolSchema[] {
+  return Object.freeze(
+    buildUnifiedToolSchemas(skillAssetsDir).filter(
+      (tool) => tool.name !== "trigger_memory_update",
+    ),
+  );
+}
+
+/**
+ * Compact unified LiteMem tool schemas registered identically across the
+ * entire session so Main Agent and all Forks share 100% byte-identical `tools[]`.
+ * (Exported as `UNIFIED_FIVE_TOOL_SCHEMAS` for backward compatibility; now includes `memory_get`.)
+ */
+export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = buildUnifiedToolSchemas();
 
 /**
  * Compact schema for the read-only `session_search` tool (4 calling shapes inferred from args).
@@ -304,6 +334,7 @@ export const SESSION_SEARCH_TOOL_SCHEMA: DshToolSchema = {
 
 export interface MainToolHandlers {
   client: LiteMemClient;
+  skillAssetsDir?: string;
   resolveScope: (exec: DshToolRunContext) => string;
   onTriggerMemoryUpdate: (
     exec: DshToolRunContext,
@@ -339,7 +370,11 @@ function jsonTextRender(_args: unknown, value: unknown): DshContentBlock[] {
  * Main Agent single-writer refusal directly inside `execute()` as defense-in-depth.
  */
 export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinition[] {
-  const byName = new Map(UNIFIED_FIVE_TOOL_SCHEMAS.map((s) => [s.name, s]));
+  const schemas =
+    handlers.skillAssetsDir !== undefined
+      ? buildUnifiedToolSchemas(handlers.skillAssetsDir)
+      : UNIFIED_FIVE_TOOL_SCHEMAS;
+  const byName = new Map(schemas.map((s) => [s.name, s]));
 
   const schemaOf = (name: string): DshToolSchema => {
     const found = byName.get(name);

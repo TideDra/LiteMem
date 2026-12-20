@@ -66,8 +66,11 @@ export {
 } from "./render.ts";
 export {
   DEFAULT_LITEMEM_DSH_CONFIG,
+  DEFAULT_SKILL_ASSETS_PLACEHOLDER,
+  formatSkillAssetsPlaceholder,
   LiteMemDshAdapter,
   resolveAdapterConfig,
+  resolveDefaultSkillAssetsDir,
   resolveSidecarRoute,
 } from "./runtime.ts";
 export {
@@ -78,6 +81,7 @@ export {
   type ResolveRepoScopeOptions,
 } from "./scope.ts";
 export {
+  buildShadowSystemPrompt,
   clampCompactionRatios,
   DEFAULT_COPILOT_SHADOW_MODEL,
   DEFAULT_COPILOT_SHADOW_REASONING_EFFORT,
@@ -135,7 +139,9 @@ export {
   type SessionSearchShape,
 } from "./session-search.ts";
 export {
+  buildShadowToolSchemas,
   buildUnifiedDshTools,
+  buildUnifiedToolSchemas,
   evaluateToolAccess,
   executeLiteMemForkTool,
   isLiteMemToolName,

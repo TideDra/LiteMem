@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { resolveConfig } from "../../../src/config.ts";
+import {
+  DEFAULT_SKILL_ASSETS_PLACEHOLDER,
+  formatSkillAssetsPlaceholder,
+  resolveConfig,
+  resolveDefaultSkillAssetsDir,
+} from "../../../src/config.ts";
 import { startHttpServer, type StartedServer } from "../../../src/server.ts";
 import { MemoryStore } from "../../../src/store.ts";
 import * as plugin from "../index.ts";
@@ -1028,6 +1033,78 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
     assert.equal(DEFAULT_LITEMEM_DSH_CONFIG.writeThrottleUserTurns, 5);
     assert.equal(DEFAULT_LITEMEM_DSH_CONFIG.idleFlushMs, 3_600_000);
 
+    // Dynamic global skill-assets path helper (env override -> dbPath sibling -> XDG_DATA_HOME -> ~/.local/share/litemem/skill-assets)
+    const defaultAssetsDir = join(homedir(), ".local", "share", "litemem", "skill-assets");
+    assert.equal(resolveDefaultSkillAssetsDir({}), defaultAssetsDir);
+    assert.equal(resolveConfig({}, {}).skillAssetsDir, defaultAssetsDir);
+    assert.equal(resolveAdapterConfig({}, {}).skillAssetsDir, defaultAssetsDir);
+    assert.equal(
+      resolveDefaultSkillAssetsDir({ XDG_DATA_HOME: "/custom/xdg-data" }),
+      join("/custom/xdg-data", "litemem", "skill-assets"),
+    );
+    assert.equal(
+      resolveAdapterConfig({}, { XDG_DATA_HOME: "/custom/xdg-data" }).skillAssetsDir,
+      join("/custom/xdg-data", "litemem", "skill-assets"),
+    );
+    assert.equal(
+      resolveDefaultSkillAssetsDir({
+        LITEMEM_DB_PATH: "/var/data/litemem/memory.sqlite",
+        XDG_DATA_HOME: "/custom/xdg-data",
+      }),
+      join("/var/data/litemem", "skill-assets"),
+    );
+    assert.equal(
+      resolveConfig({ dbPath: "/srv/mem/litemem.sqlite" }, {}).skillAssetsDir,
+      join("/srv/mem", "skill-assets"),
+    );
+    assert.equal(
+      resolveDefaultSkillAssetsDir({
+        LITEMEM_DB_PATH: ":memory:",
+        XDG_DATA_HOME: "/custom/xdg-data",
+      }),
+      join("/custom/xdg-data", "litemem", "skill-assets"),
+    );
+    assert.equal(
+      resolveConfig(
+        { dbPath: ":memory:" },
+        { LITEMEM_DB_PATH: "/var/data/litemem/memory.sqlite" },
+      ).skillAssetsDir,
+      defaultAssetsDir,
+    );
+    assert.equal(
+      resolveDefaultSkillAssetsDir({
+        LITEMEM_SKILL_ASSETS_DIR: "/opt/litemem/custom-assets",
+        LITEMEM_DB_PATH: "/var/data/litemem/memory.sqlite",
+        XDG_DATA_HOME: "/custom/xdg-data",
+      }),
+      "/opt/litemem/custom-assets",
+    );
+    assert.equal(
+      resolveAdapterConfig(
+        { skillAssetsDir: "/explicit/adapter-assets" },
+        { LITEMEM_SKILL_ASSETS_DIR: "/opt/litemem/custom-assets" },
+      ).skillAssetsDir,
+      "/explicit/adapter-assets",
+    );
+    assert.equal(
+      resolveDefaultSkillAssetsDir({ LITEMEM_SKILL_ASSETS_DIR: "   ", XDG_DATA_HOME: "  " }),
+      defaultAssetsDir,
+    );
+    assert.equal(formatSkillAssetsPlaceholder(), DEFAULT_SKILL_ASSETS_PLACEHOLDER);
+    assert.equal(formatSkillAssetsPlaceholder(defaultAssetsDir), DEFAULT_SKILL_ASSETS_PLACEHOLDER);
+    assert.equal(
+      formatSkillAssetsPlaceholder("/opt/custom-assets/"),
+      "/opt/custom-assets/<skill-slug>/",
+    );
+    assert.equal(
+      formatSkillAssetsPlaceholder(undefined, { LITEMEM_SKILL_ASSETS_DIR: "/opt/custom-assets" }),
+      "/opt/custom-assets/<skill-slug>/",
+    );
+    assert.equal(
+      formatSkillAssetsPlaceholder(undefined, { XDG_DATA_HOME: "/custom/xdg" }),
+      "/custom/xdg/litemem/skill-assets/<skill-slug>/",
+    );
+
     const host = new FakeDshHost();
     const adapter = new LiteMemDshAdapter(host.ctx, {
       baseUrl,
@@ -1305,9 +1382,8 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
     for (const toolName of ["memory_create", "memory_update"] as const) {
       const schema = UNIFIED_FIVE_TOOL_SCHEMAS.find((s) => s.name === toolName);
       assert.ok(schema, `Missing schema for ${toolName}`);
-      const pinnedProp = (
-        schema.parameters["properties"] as Record<string, { description?: string }>
-      )["pinned"];
+      const props = schema.parameters["properties"] as Record<string, { description?: string }>;
+      const pinnedProp = props["pinned"];
       assert.ok(pinnedProp?.description, `${toolName}.pinned must include policy description`);
       assert.match(pinnedProp.description, /Default false/i);
       assert.match(
@@ -1315,7 +1391,27 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
         /Set true ONLY for unconditional strong user preferences or explicit must-follow requirements\/redlines/i,
       );
       assert.match(pinnedProp.description, /scenario-specific global preferences false/i);
+      const contentProp = props["content"];
+      assert.ok(contentProp?.description, `${toolName}.content must document skill-assets path convention`);
+      assert.match(contentProp.description, /~\/\.local\/share\/litemem\/skill-assets\/<skill-slug>\//u);
+      assert.match(contentProp.description, /never \/tmp/i);
     }
+
+    const triggerSchema = UNIFIED_FIVE_TOOL_SCHEMAS.find((s) => s.name === "trigger_memory_update");
+    assert.ok(triggerSchema, "Missing schema for trigger_memory_update");
+    assert.match(
+      triggerSchema.description,
+      /~\/\.local\/share\/litemem\/skill-assets\/<skill-slug>\//u,
+    );
+    assert.match(triggerSchema.description, /repo-specific scripts inside that repo/i);
+    assert.match(triggerSchema.description, /never rely on \/tmp/i);
+
+    // Fork Write Extractor prompt documents canonical skill-assets path convention & /tmp prohibition
+    // while keeping Write Extractor strictly memory-tools-only (zero filesystem write tools).
+    assert.match(writePrompt, /~\/\.local\/share\/litemem\/skill-assets\/<skill-slug>\//u);
+    assert.match(writePrompt, /never ephemeral `\/tmp` paths/i);
+    assert.equal(evaluateToolAccess("fork_write_extractor", "write_file").allowed, false);
+    assert.equal(evaluateToolAccess("fork_write_extractor", "run_command").allowed, false);
 
     assert.match(formatForkRoundBudgetNotice(1, 5) ?? "", /Round 1\/5 completed; 4 rounds remaining/u);
     assert.match(formatForkRoundBudgetNotice(3, 5) ?? "", /2 rounds remaining/u);
@@ -1576,5 +1672,111 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
       rendered.length < 1500,
       `End-to-end <litemem-skill-summary> must stay strictly < 1.5KB, got ${rendered.length}`,
     );
+  });
+
+  it("propagates overridden skillAssetsDir dynamically into Main Agent tools and Fork Write Extractor runtime prompt/tools", async () => {
+    const customDir = "/opt/custom-assets";
+    const expectedPlaceholder = "/opt/custom-assets/<skill-slug>/";
+    const envCfg = resolveAdapterConfig(
+      { baseUrl, sidecarMode: "fork", idleFlushMs: 0 },
+      { LITEMEM_SKILL_ASSETS_DIR: customDir },
+    );
+    assert.equal(envCfg.skillAssetsDir, customDir);
+
+    // Direct Fork prompt builder honors skillAssetsDir override
+    const directForkPrompt = buildWriteExtractorPrompt({
+      scope: "global",
+      reason: "explicit_tool",
+      cursorFromMessageIndex: 0,
+      totalMessages: 2,
+      skillAssetsDir: customDir,
+    });
+    assert.ok(directForkPrompt.includes(expectedPlaceholder));
+    assert.ok(!directForkPrompt.includes("~/.local/share/litemem/skill-assets"));
+
+    const capturedForkCalls: DshGenerateOptions[] = [];
+    const host = new FakeDshHost(async function* (options) {
+      if (options.purpose === "litemem-fork-write-extractor") {
+        capturedForkCalls.push(options);
+      }
+      yield { type: "text-delta", index: 0, text: "No durable updates." };
+      yield { type: "finish", reason: { kind: "stop" } };
+    });
+
+    const adapter = new LiteMemDshAdapter(host.ctx, {
+      ...envCfg,
+      skillAssetsDir: customDir,
+    });
+    adapter.mount();
+
+    try {
+      // 1. Main Agent registered tools advertise /opt/custom-assets/<skill-slug>/
+      const triggerTool = host.registeredTools.get("trigger_memory_update")!;
+      assert.ok(triggerTool.description.includes(expectedPlaceholder));
+      assert.ok(!triggerTool.description.includes("~/.local/share/litemem/skill-assets"));
+      for (const toolName of ["memory_create", "memory_update"] as const) {
+        const contentDesc = (
+          host.registeredTools.get(toolName)!.parameters["properties"] as Record<
+            string,
+            { description?: string }
+          >
+        )["content"]?.description ?? "";
+        assert.ok(contentDesc.includes(expectedPlaceholder), `${toolName} must use custom skillAssetsDir`);
+        assert.ok(!contentDesc.includes("~/.local/share/litemem/skill-assets"));
+      }
+
+      // 2. Runtime Fork extraction call receives /opt/custom-assets/<skill-slug>/ in BOTH prompt & tools[]
+      const session = new FakeSession("sess-custom-assets-fork");
+      const agent = makeFakeAgent(host, session, {
+        provider: "github-copilot-live",
+        model: "gpt-6.3-astra",
+        reasoningEffort: "high",
+      });
+      session.pushMessage(makeHumanMessage("u1", "Remember this global deployment skill"));
+      session.pushMessage({
+        id: "a1",
+        role: "assistant",
+        content: [{ type: "text", text: "Saved helper script and triggering memory update." }],
+      });
+      host.emitSessionEvent(session, { type: "turn/start", data: { turn: 1 } });
+      host.emitSessionEvent(session, {
+        type: "user/message",
+        data: { message: session.deriveMessages()[0] },
+      });
+
+      // Capture Main snapshot via a main llm/stream call
+      for await (const _chunk of host.llm.stream({
+        provider: "github-copilot-live",
+        model: "gpt-6.3-astra",
+        reasoningEffort: "high",
+        sessionId: session.id,
+        messages: session.deriveMessages(),
+        tools: [...host.registeredTools.values()].map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        })),
+      })) {
+        // drain
+      }
+
+      await triggerTool.execute({}, { agent });
+      assert.equal(capturedForkCalls.length, 1);
+      const forkCall = capturedForkCalls[0]!;
+      const forkPromptText = forkCall.messages
+        .map((m) =>
+          m.content
+            .map((b) => (b.type === "text" && typeof b["text"] === "string" ? b["text"] : ""))
+            .join("\n"),
+        )
+        .join("\n");
+      assert.ok(forkPromptText.includes(expectedPlaceholder));
+      assert.ok(!forkPromptText.includes("~/.local/share/litemem/skill-assets"));
+      const forkTriggerSchema = forkCall.tools?.find((t) => t.name === "trigger_memory_update");
+      assert.ok(forkTriggerSchema?.description.includes(expectedPlaceholder));
+      assert.ok(!forkTriggerSchema?.description.includes("~/.local/share/litemem/skill-assets"));
+    } finally {
+      await adapter.dispose();
+    }
   });
 });

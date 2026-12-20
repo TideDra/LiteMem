@@ -8,7 +8,13 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  formatSkillAssetsPlaceholder,
+  resolveConfig,
+  resolveDefaultSkillAssetsDir,
+} from "../src/config.ts";
 import { normalizeVector, type EmbeddingProvider } from "../src/embedding.ts";
+import { MCP_TOOLS } from "../src/mcp.ts";
 import { runMcpStdio } from "../src/mcp-stdio.ts";
 import { createHttpServer, startHttpServer } from "../src/server.ts";
 import { MemoryStore } from "../src/store.ts";
@@ -1402,6 +1408,59 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
         (tools.get("memory_update")!.inputSchema.properties!.kind as { enum: string[] }).enum,
         ["preference", "experience", "fact", "skill"],
       );
+      const expectedDbSiblingPlaceholder = `${path.join(dir, "skill-assets")}/<skill-slug>/`;
+      for (const toolName of ["memory_create", "memory_update"] as const) {
+        const contentProp = tools.get(toolName)!.inputSchema.properties!.content as {
+          description?: string;
+        };
+        assert.ok(
+          contentProp?.description,
+          `MCP ${toolName}.content must document skill external script path convention`,
+        );
+        assert.ok(
+          contentProp.description.includes(expectedDbSiblingPlaceholder),
+          `MCP ${toolName}.content must dynamically advertise dbPath sibling ${expectedDbSiblingPlaceholder}`,
+        );
+        assert.ok(!contentProp.description.includes("~/.local/share/litemem/skill-assets"));
+        assert.match(contentProp.description, /never \/tmp/i);
+
+        // Static default MCP_TOOLS still advertises portable ~/.local/share/litemem/skill-assets/<skill-slug>/
+        const defaultContentProp = (
+          MCP_TOOLS.find((t) => t.name === toolName)!.inputSchema.properties as Record<
+            string,
+            { description?: string }
+          >
+        )["content"];
+        assert.match(
+          defaultContentProp?.description ?? "",
+          /~\/\.local\/share\/litemem\/skill-assets\/<skill-slug>\//u,
+        );
+      }
+
+      // Dynamic skill-assets path helper: env override, dbPath sibling, XDG_DATA_HOME, and homedir default
+      const xdgDefault = path.join(os.homedir(), ".local", "share", "litemem", "skill-assets");
+      assert.equal(resolveDefaultSkillAssetsDir({}), xdgDefault);
+      assert.equal(
+        resolveDefaultSkillAssetsDir({ XDG_DATA_HOME: "/xdg/data" }),
+        path.join("/xdg/data", "litemem", "skill-assets"),
+      );
+      assert.equal(
+        resolveDefaultSkillAssetsDir({ LITEMEM_DB_PATH: "/data/litemem/memory.sqlite" }),
+        path.join("/data/litemem", "skill-assets"),
+      );
+      assert.equal(
+        resolveDefaultSkillAssetsDir({
+          LITEMEM_SKILL_ASSETS_DIR: "/override/skill-assets",
+          LITEMEM_DB_PATH: "/data/litemem/memory.sqlite",
+          XDG_DATA_HOME: "/xdg/data",
+        }),
+        "/override/skill-assets",
+      );
+      assert.equal(
+        resolveConfig({ skillAssetsDir: "/explicit/skill-assets" }, { LITEMEM_SKILL_ASSETS_DIR: "/env/ignored" })
+          .skillAssetsDir,
+        "/explicit/skill-assets",
+      );
 
       // 2. Create a long skill SOP (>320 chars) via MCP memory_create
       const fullSkillContent = [
@@ -1569,6 +1628,56 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
       assert.equal(mcpGetDeleted.data!.result.structuredContent.found, false);
       assert.equal(mcpGetDeleted.data!.result.structuredContent.status, "deleted");
       assert.equal(mcpGetDeleted.data!.result.structuredContent.memory, null);
+    } finally {
+      await started.close();
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates LITEMEM_SKILL_ASSETS_DIR override into live HTTP MCP tools/list schemas", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-mcp-assets-override-"));
+    const dbPath = path.join(dir, "memory.sqlite");
+    const customAssetsDir = "/opt/custom-assets";
+    const resolvedCfg = resolveConfig(
+      { dbPath },
+      { LITEMEM_SKILL_ASSETS_DIR: `${customAssetsDir}/` },
+    );
+    assert.equal(
+      formatSkillAssetsPlaceholder(resolvedCfg.skillAssetsDir),
+      "/opt/custom-assets/<skill-slug>/",
+    );
+
+    const store = new MemoryStore({
+      config: resolvedCfg,
+      embeddingProvider: new TopicEmbeddingProvider(),
+    });
+    const started = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+
+    try {
+      const listRes = await postJson<{
+        result: {
+          tools: Array<{
+            name: string;
+            inputSchema: { properties?: Record<string, { description?: string }> };
+          }>;
+        };
+      }>(`${started.url}/mcp`, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+      });
+      assert.equal(listRes.status, 200);
+      const tools = new Map(listRes.data!.result.tools.map((t) => [t.name, t]));
+      for (const toolName of ["memory_create", "memory_update"] as const) {
+        const desc = tools.get(toolName)!.inputSchema.properties!.content?.description ?? "";
+        assert.ok(
+          desc.includes("/opt/custom-assets/<skill-slug>/"),
+          `Live MCP ${toolName} must advertise /opt/custom-assets/<skill-slug>/`,
+        );
+        assert.ok(!desc.includes("~/.local/share/litemem/skill-assets"));
+        assert.match(desc, /never \/tmp/i);
+      }
     } finally {
       await started.close();
       store.close();

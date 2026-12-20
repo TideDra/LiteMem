@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path, { delimiter } from "node:path";
+import {
+  DEFAULT_SKILL_ASSETS_PLACEHOLDER,
+  formatSkillAssetsPlaceholder,
+  resolveDefaultSkillAssetsDir,
+} from "../../src/config.ts";
 import { LiteMemClient, LiteMemClientError } from "./client.ts";
 import {
   extractAssistantToolCallIds,
@@ -78,7 +83,12 @@ import {
 } from "./types.ts";
 import { SessionWriteExtractor } from "./write-extractor.ts";
 
-export { resolveSidecarRoute };
+export {
+  DEFAULT_SKILL_ASSETS_PLACEHOLDER,
+  formatSkillAssetsPlaceholder,
+  resolveDefaultSkillAssetsDir,
+  resolveSidecarRoute,
+};
 
 /**
  * Optionally resolve DSH's real WeakSet-backed `isAgentLoopRequest` marker when
@@ -119,6 +129,7 @@ export const DEFAULT_LITEMEM_DSH_CONFIG: LiteMemDshConfig = {
   shadowCompactionTriggerRatio: DEFAULT_SHADOW_COMPACTION_TRIGGER_RATIO,
   shadowCompactionTargetRatio: DEFAULT_SHADOW_COMPACTION_TARGET_RATIO,
   enableSessionSearch: true,
+  skillAssetsDir: resolveDefaultSkillAssetsDir(),
   sessionsDir: resolveDefaultSessionsDir(),
   sessionSearchDbPath: resolveDefaultSessionSearchDbPath(),
   sessionSearchDefaultMaxTokens: DEFAULT_SESSION_SEARCH_MAX_TOKENS,
@@ -215,6 +226,10 @@ export function resolveAdapterConfig(
   const envShadowTargetRatio = parseRatioOption(env["LITEMEM_SHADOW_COMPACTION_TARGET_RATIO"]);
   const envReadOnlyDirs = parseReadOnlyDirsEnv(env["LITEMEM_READ_ONLY_DIRS"]);
   const envEnableSessionSearch = parseBooleanEnv(env["LITEMEM_SESSION_SEARCH_ENABLED"]);
+  const resolvedSkillAssetsDir =
+    input.skillAssetsDir !== undefined && input.skillAssetsDir.trim().length > 0
+      ? input.skillAssetsDir.trim()
+      : resolveDefaultSkillAssetsDir(env);
   const resolvedSessionsDir =
     input.sessionsDir !== undefined && input.sessionsDir.trim().length > 0
       ? input.sessionsDir.trim()
@@ -266,6 +281,7 @@ export function resolveAdapterConfig(
     shadowCompactionTargetRatio: clampedRatios.targetRatio,
     activityStorePath: resolvedActivityStorePath,
     enableSessionSearch: resolvedEnableSessionSearch,
+    skillAssetsDir: resolvedSkillAssetsDir,
     sessionsDir: resolvedSessionsDir,
     sessionSearchDbPath: resolvedSessionSearchDbPath,
     sessionSearchDefaultMaxTokens: resolvedSessionSearchMaxTokens,
@@ -1559,6 +1575,7 @@ export class LiteMemDshAdapter {
     if (this.ctx.tools) {
       const tools = buildUnifiedDshTools({
         client: this.client,
+        skillAssetsDir: this.config.skillAssetsDir,
         resolveScope: (exec: DshToolRunContext) => {
           const sid = exec.agent?.session?.id;
           if (sid && this.sessions.has(sid)) {
@@ -2143,6 +2160,7 @@ export class LiteMemDshAdapter {
       lastMainRequestSnapshot: null,
       inFlightWatchers: new Set<Promise<void>>(),
       shadowSession: new ParallelShadowSession(session.id, {
+        skillAssetsDir: this.config.skillAssetsDir,
         ...(this.config.shadowMaxContextTokens !== undefined
           ? { maxContextTokens: this.config.shadowMaxContextTokens }
           : {}),
@@ -2157,6 +2175,7 @@ export class LiteMemDshAdapter {
     state.writeExtractor = new SessionWriteExtractor({
       sessionId: session.id,
       client: this.client,
+      skillAssetsDir: this.config.skillAssetsDir,
       provider: {
         getLlm: () => this.resolveLlm(state),
         getSnapshot: () => this.resolveForkSnapshot(state),

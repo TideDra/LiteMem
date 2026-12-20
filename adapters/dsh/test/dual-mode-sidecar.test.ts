@@ -21,6 +21,8 @@ import {
   SHADOW_SYSTEM_PROMPT,
   UNIFIED_FIVE_TOOL_SCHEMAS,
   buildShadowExtractInstruction,
+  buildShadowSystemPrompt,
+  buildShadowToolSchemas,
   buildWriteExtractorPrompt,
   formatMainDeltaForShadow,
   isUnsupportedReasoningEffortError,
@@ -2308,9 +2310,21 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
         /keep scenario-specific `global` rules/i,
         `${label} must keep scenario-specific global preferences unpinned for on-demand recall`,
       );
+
+      // Canonical global skill-assets path convention + /tmp prohibition in BOTH Fork & Shadow prompts
+      assert.match(
+        prompt,
+        /~\/\.local\/share\/litemem\/skill-assets\/<skill-slug>\//u,
+        `${label} must document canonical ~/.local/share/litemem/skill-assets/<skill-slug>/ convention`,
+      );
+      assert.match(
+        prompt,
+        /never(?: ephemeral)? `\/tmp`/i,
+        `${label} must prohibit persisting ephemeral /tmp script paths in skills`,
+      );
     }
 
-    // Tool schemas (both unified 5-tool and shadow 4-tool) also document the pinned policy
+    // Tool schemas (both unified 5-tool and shadow 4-tool) also document pinned & skill-assets policies
     for (const [label, schemas] of [
       ["UNIFIED_FIVE_TOOL_SCHEMAS", UNIFIED_FIVE_TOOL_SCHEMAS],
       ["SHADOW_FOUR_TOOL_SCHEMAS", SHADOW_FOUR_TOOL_SCHEMAS],
@@ -2318,9 +2332,8 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
       for (const toolName of ["memory_create", "memory_update"] as const) {
         const schema = schemas.find((s) => s.name === toolName);
         assert.ok(schema, `${label} missing ${toolName}`);
-        const pinnedProp = (
-          schema.parameters["properties"] as Record<string, { description?: string }>
-        )["pinned"];
+        const props = schema.parameters["properties"] as Record<string, { description?: string }>;
+        const pinnedProp = props["pinned"];
         assert.match(
           pinnedProp?.description ?? "",
           /Default false/i,
@@ -2336,8 +2349,32 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
           /scenario-specific global preferences false/i,
           `${label}.${toolName}.pinned must note scenario-specific global preferences stay false`,
         );
+        const contentProp = props["content"];
+        assert.match(
+          contentProp?.description ?? "",
+          /~\/\.local\/share\/litemem\/skill-assets\/<skill-slug>\//u,
+          `${label}.${toolName}.content must document ~/.local/share/litemem/skill-assets/<skill-slug>/`,
+        );
+        assert.match(
+          contentProp?.description ?? "",
+          /never \/tmp/i,
+          `${label}.${toolName}.content must prohibit /tmp paths`,
+        );
       }
     }
+
+    const triggerTool = UNIFIED_FIVE_TOOL_SCHEMAS.find((s) => s.name === "trigger_memory_update");
+    assert.ok(triggerTool, "UNIFIED_FIVE_TOOL_SCHEMAS missing trigger_memory_update");
+    assert.match(
+      triggerTool.description,
+      /~\/\.local\/share\/litemem\/skill-assets\/<skill-slug>\//u,
+      "trigger_memory_update must document ~/.local/share/litemem/skill-assets/<skill-slug>/",
+    );
+    assert.match(
+      triggerTool.description,
+      /never rely on \/tmp/i,
+      "trigger_memory_update must prohibit /tmp paths",
+    );
 
     // Parallel Shadow compaction summarizer stays aligned with the exact same balanced criteria
     assert.match(
@@ -3005,6 +3042,106 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
       await preServer.close();
       preStore.close();
       rmSync(preCheckDir, { recursive: true, force: true });
+    }
+  });
+
+  it("propagates overridden skillAssetsDir dynamically into Parallel Shadow system prompt and runtime tool schemas", async () => {
+    const customDir = "/opt/custom-assets";
+    const expectedPlaceholder = "/opt/custom-assets/<skill-slug>/";
+
+    // Direct builders honor override without leaking default path
+    const customShadowPrompt = buildShadowSystemPrompt(customDir);
+    assert.ok(customShadowPrompt.includes(expectedPlaceholder));
+    assert.ok(!customShadowPrompt.includes("~/.local/share/litemem/skill-assets"));
+    const customShadowTools = buildShadowToolSchemas(customDir);
+    for (const toolName of ["memory_create", "memory_update"] as const) {
+      const desc = (
+        customShadowTools.find((t) => t.name === toolName)!.parameters["properties"] as Record<
+          string,
+          { description?: string }
+        >
+      )["content"]?.description ?? "";
+      assert.ok(desc.includes(expectedPlaceholder));
+      assert.ok(!desc.includes("~/.local/share/litemem/skill-assets"));
+    }
+
+    // Live Parallel Shadow runtime call via LiteMemDshAdapter with LITEMEM_SKILL_ASSETS_DIR override
+    const cfg = resolveAdapterConfig(
+      { baseUrl, sidecarMode: "parallel_shadow", idleFlushMs: 0 },
+      { LITEMEM_SKILL_ASSETS_DIR: customDir },
+    );
+    assert.equal(cfg.skillAssetsDir, customDir);
+
+    const shadowExtractCalls: DshGenerateOptions[] = [];
+    const host = new DualModeHost(async function* (options) {
+      if (options.purpose === "litemem-shadow-write-extractor") {
+        shadowExtractCalls.push(options);
+      }
+      yield { type: "text-delta", index: 0, text: "Done." };
+      yield { type: "finish", reason: { kind: "stop" } };
+    });
+
+    const adapter = new LiteMemDshAdapter(host.ctx, cfg);
+    adapter.mount();
+
+    try {
+      const triggerTool = host.registeredTools.get("trigger_memory_update")!;
+      assert.ok(triggerTool.description.includes(expectedPlaceholder));
+      assert.ok(!triggerTool.description.includes("~/.local/share/litemem/skill-assets"));
+
+      const session = new DualModeSession("sess-custom-assets-shadow");
+      const agent = makeAgent(host, session, {
+        provider: "github-copilot-live",
+        model: "gemini-4-neon",
+        reasoningEffort: "high",
+      });
+      session.push(makeHuman("u1", "Remember this cross-repo global skill"));
+      session.push({
+        id: "a1",
+        role: "assistant",
+        content: [{ type: "text", text: "Saved script and updating memory." }],
+      });
+      host.emitSessionEvent(session, { type: "turn/start", data: { turn: 1 } });
+      host.emitSessionEvent(session, {
+        type: "user/message",
+        data: { message: session.deriveMessages()[0] },
+      });
+
+      // Capture Main snapshot
+      for await (const _chunk of host.llm.stream({
+        provider: "github-copilot-live",
+        model: "gemini-4-neon",
+        reasoningEffort: "high",
+        sessionId: session.id,
+        messages: session.deriveMessages(),
+        tools: [...host.registeredTools.values()].map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        })),
+      })) {
+        // drain
+      }
+
+      await triggerTool.execute({}, { agent });
+      assert.equal(shadowExtractCalls.length, 1);
+      const call = shadowExtractCalls[0]!;
+      const sysText =
+        call.messages[0]?.content
+          .map((b) => (b.type === "text" && typeof b["text"] === "string" ? b["text"] : ""))
+          .join("\n") ?? "";
+      assert.ok(sysText.includes(expectedPlaceholder));
+      assert.ok(!sysText.includes("~/.local/share/litemem/skill-assets"));
+      for (const toolName of ["memory_create", "memory_update"] as const) {
+        const schema = call.tools?.find((t) => t.name === toolName);
+        const contentDesc = (
+          schema?.parameters["properties"] as Record<string, { description?: string }> | undefined
+        )?.["content"]?.description ?? "";
+        assert.ok(contentDesc.includes(expectedPlaceholder));
+        assert.ok(!contentDesc.includes("~/.local/share/litemem/skill-assets"));
+      }
+    } finally {
+      await adapter.dispose();
     }
   });
 });
