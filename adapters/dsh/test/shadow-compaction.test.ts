@@ -1180,7 +1180,7 @@ describe("ParallelShadowSession Dynamic Context Budgeting & Two-Tier Self-Compac
       assert.equal(flushRes.completed, true);
       assert.equal(observedInsideForkContextDuringCompaction, true);
       assert.equal(flushCompletedInsideCompaction, true);
-      assert.equal(SHADOW_FOUR_TOOL_SCHEMAS.length, 4);
+      assert.equal(SHADOW_FOUR_TOOL_SCHEMAS.length, 5);
       assert.equal(shadow.getConversationSnapshot()[0]!.content[0]!.type, "text");
       assert.equal(
         (shadow.getConversationSnapshot()[0]!.content[0] as { text: string }).text,

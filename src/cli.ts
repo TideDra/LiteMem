@@ -45,7 +45,7 @@ Command-Specific Options:
 
   list:
     --scope <scope>          Filter by scope ('global' or 'repo:<canonical>')
-    --kind <kind>            Filter by kind ('preference' | 'experience' | 'fact')
+    --kind <kind>            Filter by kind ('preference' | 'experience' | 'fact' | 'skill')
     --status <status>        Filter by status ('active' | 'superseded' | 'deleted')
     --query <text>           Hybrid search query instead of chronological listing
     --limit <n>              Page size (default 20)

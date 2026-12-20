@@ -3,6 +3,7 @@ import { runForkLlmLoop, type ForkLoopResult } from "./fork-runner.ts";
 import type { ParallelShadowSession } from "./shadow-session.ts";
 import { executeLiteMemForkTool } from "./tools.ts";
 import type {
+  ContentMode,
   DshLlmLike,
   DshMessage,
   ForkRequestSnapshot,
@@ -11,6 +12,9 @@ import type {
   ResolvedSidecarRoute,
   SearchResponse,
 } from "./types.ts";
+
+/** Max full-body `kind="skill"` records hydrated/injected in a single Read Watcher delivery. */
+export const MAX_WATCHER_FULL_SKILLS = 2;
 
 export interface ReadWatcherParams {
   llm: DshLlmLike;
@@ -53,9 +57,9 @@ export function buildReadWatcherPrompt(params: {
     "[LiteMem Fork Read Watcher — Read-Only Background Check]",
     `Current scope: ${params.scope}`,
     "You are a read-only forked memory watcher sharing the main conversation prefix.",
-    "Goal: decide whether any NOT-YET-SURFACED personal memory (pitfall, redline, constraint, or project fact) is genuinely critical for the agent's immediate next step.",
+    "Goal: decide whether any NOT-YET-SURFACED personal memory (pitfall, redline, constraint, project fact, or relevant skill SOP) is genuinely critical for the agent's immediate next step.",
     "Rules:",
-    "- You may ONLY call `memory_search` (0–2 calls). All write tools and host tools are blocked.",
+    "- You may ONLY call `memory_search` (0–2 calls) or `memory_get` to inspect a skill summary before selecting. All write tools and host tools are blocked.",
     "- Do NOT paraphrase or rewrite memory content.",
   ];
 
@@ -86,8 +90,8 @@ export function buildReadWatcherPrompt(params: {
   }
 
   lines.push(
-    `- Return ONLY strict JSON: {"selected_ids": ["id1", ...]} with at most ${params.maxSelected} IDs (or {"selected_ids": []} if nothing new is needed).`,
-    "- Every ID in `selected_ids` MUST come verbatim from a `memory_search` response in this fork.",
+    `- Return ONLY strict JSON: {"selected_ids": ["id1", ...]} with at most ${params.maxSelected} IDs (at most ${MAX_WATCHER_FULL_SKILLS} skills; or {"selected_ids": []} if nothing new is needed).`,
+    "- Every ID in `selected_ids` MUST come verbatim from a `memory_search` or `memory_get` response in this fork.",
   );
 
   return lines.join("\n");
@@ -180,7 +184,7 @@ export function buildShadowWatchInstruction(params: {
   }
 
   lines.push(
-    `- Return ONLY strict JSON: {"selected_ids": ["id1", ...]} with at most ${params.maxSelected} IDs (or {"selected_ids": []} if nothing new is needed). Every ID MUST come verbatim from a \`memory_search\` response in this [WATCH] turn.`,
+    `- Return ONLY strict JSON: {"selected_ids": ["id1", ...]} with at most ${params.maxSelected} IDs (at most ${MAX_WATCHER_FULL_SKILLS} skills; or {"selected_ids": []} if nothing new is needed). Every ID MUST come verbatim from a \`memory_search\` or \`memory_get\` response in this [WATCH] turn.`,
   );
 
   return lines.join("\n");
@@ -196,7 +200,7 @@ export async function runForkReadWatcher(
   params: ReadWatcherParams,
 ): Promise<ReadWatcherResult | null> {
   const surfacedSet = new Set(params.alreadySurfacedIds);
-  const returnedBySearch = new Map<string, MemoryRecord>();
+  const returnedBySearch = new Map<string, { memory: MemoryRecord; contentMode: ContentMode }>();
 
   const executeTool = async (
     toolName: string,
@@ -222,9 +226,28 @@ export async function runForkReadWatcher(
       if (Array.isArray(sr.results)) {
         for (const item of sr.results) {
           if (item?.memory?.id) {
-            returnedBySearch.set(item.memory.id, item.memory);
+            const existing = returnedBySearch.get(item.memory.id);
+            if (existing?.contentMode === "full") continue;
+            const contentMode: ContentMode =
+              item.content_mode === "summary" || item.truncated ? "summary" : "full";
+            returnedBySearch.set(item.memory.id, { memory: item.memory, contentMode });
           }
         }
+      }
+    } else if (toolName === "memory_get" && res.value && typeof res.value === "object") {
+      const got = res.value as { found?: boolean; memory?: MemoryRecord | null };
+      const reqId =
+        args &&
+        typeof args === "object" &&
+        !Array.isArray(args) &&
+        typeof (args as Record<string, unknown>)["id"] === "string"
+          ? ((args as Record<string, unknown>)["id"] as string).trim()
+          : "";
+      if (got.found !== false && got.memory?.id && got.memory.status === "active") {
+        returnedBySearch.set(got.memory.id, { memory: got.memory, contentMode: "full" });
+      } else if (reqId) {
+        // Evict stale summary candidate if memory_get reveals the record was deleted/superseded/missing
+        returnedBySearch.delete(reqId);
       }
     }
     return { ok: true, output: res.value };
@@ -288,16 +311,48 @@ export async function runForkReadWatcher(
   const selectedIds: string[] = [];
   const rejectedIds: string[] = [];
   const memories: MemoryRecord[] = [];
+  let selectedSkillCount = 0;
 
   for (const id of rawIds) {
     if (selectedIds.length >= params.maxSelected) break;
-    const record = returnedBySearch.get(id);
-    if (!record || surfacedSet.has(id)) {
+    const entry = returnedBySearch.get(id);
+    if (!entry || surfacedSet.has(id) || entry.memory.status !== "active") {
       rejectedIds.push(id);
       continue;
     }
+
+    if (entry.memory.kind === "skill") {
+      if (selectedSkillCount >= MAX_WATCHER_FULL_SKILLS) {
+        rejectedIds.push(id);
+        continue;
+      }
+      // Always hydrate/re-verify selected skills via GET /v1/memories/:id so we:
+      // 1) retrieve 100% full untruncated content for summary hits, and
+      // 2) strictly drop any skill deleted or superseded between search and hydration
+      //    (never falling back to stale summary text).
+      try {
+        const fullResp = await params.client.getMemory(id, params.signal);
+        if (params.signal.aborted) {
+          return null;
+        }
+        if (!fullResp?.memory || fullResp.memory.status !== "active") {
+          rejectedIds.push(id);
+          continue;
+        }
+        selectedIds.push(id);
+        memories.push(fullResp.memory);
+        selectedSkillCount++;
+      } catch {
+        if (params.signal.aborted) {
+          return null;
+        }
+        rejectedIds.push(id);
+      }
+      continue;
+    }
+
     selectedIds.push(id);
-    memories.push(record);
+    memories.push(entry.memory);
   }
 
   return {

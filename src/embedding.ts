@@ -20,9 +20,123 @@ export class EmbeddingError extends Error {
   }
 }
 
+export const MAX_SKILL_SECTIONS = 20;
+export const MAX_SECTION_HEADING_CHARS = 120;
+export const MAX_TOTAL_SECTIONS_CHARS = 600;
+export const SKILL_EMBEDDING_LEAD_CHARS = 600;
+
+function truncateSectionHeading(
+  heading: string,
+  maxChars: number = MAX_SECTION_HEADING_CHARS,
+): string {
+  if (heading.length <= maxChars) return heading;
+  if (maxChars <= 3) return heading.slice(0, Math.max(0, maxChars));
+  const budget = maxChars - 3;
+  const slice = heading.slice(0, budget);
+  const minCut = Math.floor(budget * 0.75);
+  const spaceCut = slice.lastIndexOf(" ");
+  const end = spaceCut >= minCut ? spaceCut : budget;
+  return `${heading.slice(0, end).trimEnd()}...`;
+}
+
+/**
+ * Extract `#`, `##`, and `###` ATX markdown headings outside fenced code blocks,
+ * trimmed, per-heading bounded (`<= 120` chars), deduplicated in first-seen order,
+ * capped at `maxSections` (default 20), and bounded by aggregate character budget (`<= 600` chars).
+ */
+export function extractMarkdownSections(
+  content: string,
+  maxSections: number = MAX_SKILL_SECTIONS,
+  maxHeadingChars: number = MAX_SECTION_HEADING_CHARS,
+  maxTotalChars: number = MAX_TOTAL_SECTIONS_CHARS,
+): string[] {
+  if (!content || maxSections <= 0 || maxHeadingChars <= 0 || maxTotalChars <= 0) return [];
+  const lines = content.split(/\r?\n/);
+  const sections: string[] = [];
+  const seen = new Set<string>();
+  const effectiveHeadingCap = Math.min(maxHeadingChars, maxTotalChars);
+  let totalChars = 0;
+
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const leadingStripped = line.replace(/^[ ]{0,3}/, "");
+
+    if (inFence) {
+      if (leadingStripped.length >= fenceLen && leadingStripped[0] === fenceChar) {
+        let run = 0;
+        while (run < leadingStripped.length && leadingStripped[run] === fenceChar) {
+          run++;
+        }
+        if (run >= fenceLen && leadingStripped.slice(run).trim().length === 0) {
+          inFence = false;
+          fenceChar = "";
+          fenceLen = 0;
+        }
+      }
+      continue;
+    }
+
+    const backtickFence = /^(`{3,})[^`]*$/.exec(leadingStripped);
+    if (backtickFence) {
+      inFence = true;
+      fenceChar = "`";
+      fenceLen = backtickFence[1]!.length;
+      continue;
+    }
+
+    const tildeFence = /^(~{3,})/.exec(leadingStripped);
+    if (tildeFence) {
+      inFence = true;
+      fenceChar = "~";
+      fenceLen = tildeFence[1]!.length;
+      continue;
+    }
+
+    const headingMatch = /^#{1,3}[ \t]+(.+?)\s*$/.exec(leadingStripped);
+    if (!headingMatch) continue;
+
+    const rawCleaned = headingMatch[1]!.replace(/[ \t]+#+\s*$/, "").trim();
+    if (rawCleaned.length === 0) continue;
+
+    const bounded = truncateSectionHeading(rawCleaned, effectiveHeadingCap);
+    if (bounded.length === 0 || seen.has(bounded)) continue;
+
+    if (totalChars + bounded.length > maxTotalChars) {
+      break;
+    }
+
+    seen.add(bounded);
+    sections.push(bounded);
+    totalChars += bounded.length;
+    if (sections.length >= maxSections) {
+      break;
+    }
+  }
+
+  return sections;
+}
+
+function buildSkillLeadExcerpt(
+  content: string,
+  maxChars: number = SKILL_EMBEDDING_LEAD_CHARS,
+): string {
+  const trimmed = content.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const rawSlice = trimmed.slice(0, maxChars);
+  const minCut = Math.floor(maxChars * 0.75);
+  const cut = Math.max(rawSlice.lastIndexOf("\n"), rawSlice.lastIndexOf(" "));
+  const end = cut >= minCut ? cut : maxChars;
+  return trimmed.slice(0, end).trimEnd();
+}
+
 /**
  * Context-prefixed embedding input per DESIGN.md §2.3:
- * [${kind}] [${scope}] ${title}\nWhen: ${applies_when}\n${content}
+ * - preference/experience/fact: [${kind}] [${scope}] ${title}\nWhen: ${applies_when}\n${content}
+ * - skill: heading-focused representation (title + applies_when + keywords + section headings + compact lead excerpt)
+ *   so multi-KB SOPs do not dilute semantic vectors while FTS5 indexes the full body.
  */
 export function formatEmbeddingInput(input: {
   kind: MemoryKind;
@@ -30,7 +144,27 @@ export function formatEmbeddingInput(input: {
   title: string;
   applies_when: string;
   content: string;
+  keywords?: string;
 }): string {
+  if (input.kind === "skill") {
+    const sections = extractMarkdownSections(input.content);
+    const lead = buildSkillLeadExcerpt(input.content, SKILL_EMBEDDING_LEAD_CHARS);
+    const parts: string[] = [
+      `[skill] [${input.scope}] ${input.title}`,
+      `When: ${input.applies_when}`,
+    ];
+    const keywords = (input.keywords ?? "").trim();
+    if (keywords.length > 0) {
+      parts.push(`Keywords: ${keywords}`);
+    }
+    if (sections.length > 0) {
+      parts.push(`Sections: ${sections.join(" | ")}`);
+    }
+    if (lead.length > 0) {
+      parts.push(lead);
+    }
+    return parts.join("\n");
+  }
   return `[${input.kind}] [${input.scope}] ${input.title}\nWhen: ${input.applies_when}\n${input.content}`;
 }
 

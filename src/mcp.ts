@@ -48,7 +48,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "memory_search",
     description:
-      "Search active personal memories via hybrid FTS5 BM25 + vector RRF retrieval. Supports single query or batch queries[].",
+      "Search active personal memories via hybrid FTS5 BM25 + vector RRF retrieval. Supports single query or batch queries[]. Each result carries explicit content_mode ('full' | 'summary') and truncated flags: preference/experience/fact return full content, while long kind='skill' SOPs (>320 chars) return a compact summary + sections[] — call memory_get(id) to load the full untruncated procedure.",
     inputSchema: {
       type: "object",
       properties: {
@@ -64,7 +64,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         kinds: {
           type: "array",
-          items: { type: "string", enum: ["preference", "experience", "fact"] },
+          items: { type: "string", enum: ["preference", "experience", "fact", "skill"] },
           description: "Optional filter by memory kinds.",
         },
         exclude_ids: {
@@ -76,8 +76,21 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         include_other_scopes: {
           type: "boolean",
           description:
-            "Cross-repo scope override for repo scopes. Default (omitted): global + current repo for all kinds plus soft-penalized cross-repo experience/fact (preferences stay strictly isolated). Pass false for strict global + current repo only; true for all scopes.",
+            "Cross-repo scope override for repo scopes. Default (omitted): global + current repo for all kinds plus soft-penalized cross-repo experience/fact/skill (preferences stay strictly isolated). Pass false for strict global + current repo only; true for all scopes.",
         },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "memory_get",
+    description:
+      "Fetch a single memory by ID with its 100% full untruncated content. Use this after memory_search returns content_mode='summary' for a skill, or whenever you need the complete body of a memory from title_map or search results.",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string", description: "Memory ID to retrieve in full." },
       },
       additionalProperties: false,
     },
@@ -90,20 +103,24 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       type: "object",
       required: ["kind", "title", "content"],
       properties: {
-        kind: { type: "string", enum: ["preference", "experience", "fact"] },
+        kind: { type: "string", enum: ["preference", "experience", "fact", "skill"] },
         scope: {
           type: "string",
           description: "Memory scope: 'global' (default) or 'repo:<canonical>'.",
         },
         title: { type: "string", description: "One-line summary title." },
         applies_when: { type: "string", description: "Trigger or applicability condition." },
-        content: { type: "string", description: "Self-contained compact body (50-400 chars)." },
+        content: {
+          type: "string",
+          description:
+            "Memory body: compact self-contained text (50-400 chars) for preference/experience/fact, or full multi-section markdown SOP/runbook for kind='skill'.",
+        },
         keywords: { type: "string", description: "Key entities, aliases, or identifiers." },
         origin: { type: "string", enum: ["user", "agent"], description: "Source origin." },
         pinned: {
           type: "boolean",
           description:
-            "Default false. Set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every session bootstrap (keep domain/scenario-specific global preferences false for on-demand recall).",
+            "Default false. For kind='preference', set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every session bootstrap (keep domain/scenario-specific global preferences false for on-demand recall). For kind='skill', pinned=true pins only its title/applies_when into bootstrap title_map (never full body).",
         },
         source_session: { type: "string", description: "Originating session identifier." },
         reason: { type: "string", description: "Optional audit reason." },
@@ -124,7 +141,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       required: ["id"],
       properties: {
         id: { type: "string", description: "Active memory ID to update." },
-        kind: { type: "string", enum: ["preference", "experience", "fact"] },
+        kind: { type: "string", enum: ["preference", "experience", "fact", "skill"] },
         scope: { type: "string" },
         title: { type: "string" },
         applies_when: { type: "string" },
@@ -134,7 +151,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         pinned: {
           type: "boolean",
           description:
-            "Default false (omit unless changing). Set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every session bootstrap.",
+            "Default false (omit unless changing). For kind='preference', set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every session bootstrap. For kind='skill', pinned=true pins only its title/applies_when into bootstrap title_map (never full body).",
         },
         source_session: { type: "string" },
         reason: { type: "string" },
@@ -146,7 +163,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         expected_updated_at: {
           type: "number",
           description:
-            "Optional optimistic concurrency timestamp from memory_search. Returns CONFLICT with latest 'current' record if modified concurrently.",
+            "Optional optimistic concurrency timestamp from memory_search or memory_get. Returns CONFLICT with latest 'current' record if modified concurrently.",
         },
       },
       additionalProperties: false,
@@ -310,6 +327,29 @@ export class McpHandler {
           result = await this.store.search(args as unknown as SearchParams);
           writeOptions?.assertWriteAllowed?.();
           break;
+        case "memory_get": {
+          writeOptions?.assertWriteAllowed?.();
+          const rawId = typeof args.id === "string" ? args.id.trim() : "";
+          if (rawId.length === 0) {
+            throw new LiteMemError("INVALID_FIELD", 'Field "id" must be a non-empty string', 400);
+          }
+          const memory = this.store.getById(rawId);
+          if (!memory) {
+            throw new LiteMemError("NOT_FOUND", `Memory "${rawId}" not found`, 404);
+          }
+          if (memory.status !== "active") {
+            result = {
+              found: false,
+              status: memory.status,
+              ...(memory.superseded_by ? { superseded_by: memory.superseded_by } : {}),
+              memory: null,
+            };
+          } else {
+            result = { found: true, memory };
+          }
+          writeOptions?.assertWriteAllowed?.();
+          break;
+        }
         case "memory_create":
           result = await this.store.create(args as unknown as CreateParams, writeOptions);
           break;

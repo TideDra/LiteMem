@@ -17,15 +17,15 @@
 
 ## 2. SQLite 单文件表结构（4 张表）
 
-PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`、`foreign_keys = ON`、`user_version = 1`。
+PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`、`foreign_keys = ON`、`user_version = 2`（自动原子无损幂等 `v1 → v2` 迁表升级，完整保留全部 4 张表、`superseded_by`、`memory_embeddings`、`memory_revisions` 与 `memories_fts`）。
 
 ### 2.1 `memories`（唯一真相主表）
 - `id TEXT PRIMARY KEY` — 10–12 位短 ID（ULID/nanoid）
-- `kind TEXT NOT NULL CHECK (kind IN ('preference', 'experience', 'fact'))`
+- `kind TEXT NOT NULL CHECK (kind IN ('preference', 'experience', 'fact', 'skill'))`
 - `scope TEXT NOT NULL DEFAULT 'global'` — 单值：`'global'` 或 `'repo:<canonical-path>'`（本地规范化绝对路径，不依赖 `git remote`）
 - `title TEXT NOT NULL` — 一句话主题
 - `applies_when TEXT NOT NULL DEFAULT ''` — 触发/适用条件
-- `content TEXT NOT NULL` — 自包含紧凑正文（建议 50–400 字）
+- `content TEXT NOT NULL` — `preference`/`experience`/`fact` 保持自包含紧凑正文（建议 50–400 字）；`skill` 存储完整多节 Markdown SOP/Runbook（可引用外部脚本路径）
 - `keywords TEXT NOT NULL DEFAULT ''` — 关键实体/别名/标识符
 - `origin TEXT NOT NULL DEFAULT 'agent' CHECK (origin IN ('user', 'agent'))`
 - `pinned INTEGER NOT NULL DEFAULT 0`
@@ -49,7 +49,7 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
 ### 2.3 `memory_embeddings`（仅存 `active` 行，1:1）
 - `memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE`
 - `model TEXT NOT NULL`、`dim INTEGER NOT NULL`、`vector BLOB NOT NULL`（预 L2 归一化 `Float32Array`）、`content_hash TEXT NOT NULL`、`updated_at INTEGER NOT NULL`
-- 嵌入文本带上下文前缀：`[${kind}] [${scope}] ${title}\nWhen: ${applies_when}\n${content}`
+- 嵌入文本带上下文前缀：`preference`/`experience`/`fact` 为 `[${kind}] [${scope}] ${title}\nWhen: ${applies_when}\n${content}`；`skill` 采用标题聚焦表示（`title + applies_when + keywords + Markdown #/##/### 章节标题 + ~600 字导语`）防长 SOP 稀释语义向量，同时 FTS5 仍索引全文 `content` 保障精确 CLI 参数/错误码 BM25 命中。
 - 启动时全量加载 `active` 向量到内存，全库精确点积 `< 2ms`。
 
 ### 2.4 `memory_revisions`（静默兜底快照表）
@@ -61,9 +61,9 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
 
 ### 3.1 HTTP 端点（默认 `127.0.0.1:1940`，进程内单写串行队列）
 1. **原生 REST CRUD（供 DSH 等内置 Adapter 直调，零 MCP 握手开销）**：
-   - `POST /v1/search`（对应 `memory_search`）：支持 `query` 或批量 `queries[]`、`scope`、`kinds?`、`exclude_ids?`、`limit?`、`include_other_scopes?`；FTS5 BM25 Top-30 + 内存精确点积 Top-30 → RRF (`k=60`)，按作用域分级加权（当前 repo `×1.1` > `global ×1.0` > 跨 repo `×0.8`，可通过 `LITEMEM_SCOPE_BOOST` / `LITEMEM_OTHER_REPO_BOOST` 配置）。当 `scope` 为 `repo:*` 且未传 `include_other_scopes` 时，**`preference` 严格隔离在 `global + current_repo`**，而 `experience`/`fact` 允许跨 repo 软降权参与检索（显式传 `include_other_scopes: false` 可严格收紧至 `global + current_repo`；`scope="global"` 保持无工作区跨项目语义）；Embedding 不可用时自动降级 `bm25_only`。
+   - `POST /v1/search`（对应 `memory_search`）：支持 `query` 或批量 `queries[]`、`scope`、`kinds?`、`exclude_ids?`、`limit?`、`include_other_scopes?`；FTS5 BM25 Top-30 + 内存精确点积 Top-30 → RRF (`k=60`)，按作用域分级加权（当前 repo `×1.1` > `global ×1.0` > 跨 repo `×0.8`，可通过 `LITEMEM_SCOPE_BOOST` / `LITEMEM_OTHER_REPO_BOOST` 配置）。当 `scope` 为 `repo:*` 且未传 `include_other_scopes` 时，**`preference` 严格隔离在 `global + current_repo`**，而 `experience`/`fact`/`skill` 允许跨 repo 软降权参与检索（显式传 `include_other_scopes: false` 可严格收紧至 `global + current_repo`；`scope="global"` 保持无工作区跨项目语义）；Embedding 不可用时自动降级 `bm25_only`。每条结果显式携带 `content_mode: "full" | "summary"` 与 `truncated: boolean`（`skill` 正文 `> 320` 字时返回紧凑摘要 + `sections[]` + `total_chars` 而不修改库，完整正文经 `GET /v1/memories/:id` / `memory_get` 按需读取）。
    - `POST /v1/memories`（对应 `memory_create`）：先按 `content_hash` 精确幂等去重；内置近重复软拦截（Conflict Guard）——若同 `scope`/`global` 存在高相似活跃记忆且未传 `force: true`，返回 `{ status: "similar_exists", similar: [...] }` 引导改调 `memory_update`。
-   - `GET /v1/memories/:id`：按 `id` 精确读取单条最新记忆记录（返回 `{ memory }`，含 `active`/`superseded`/`deleted` 状态与 `updated_at` 供编辑前 CAS 获取；不存在返回 `404 NOT_FOUND`）。
+   - `GET /v1/memories/:id`（对应 `memory_get`）：按 `id` 精确读取单条最新记忆记录（始终返回 100% 完整未截断 `{ memory }`，含 `active`/`superseded`/`deleted` 状态与 `updated_at` 供 `skill` 全文加载及编辑前 CAS 获取；不存在返回 `404 NOT_FOUND`）。
    - `PATCH /v1/memories/:id`（对应 `memory_update`）：原地更新任意字段；支持可选 `replaces: string[]` 在**同一事务**内将多条重复旧记忆原子标为 `superseded` 并清出索引；支持可选乐观锁 `expected_updated_at`（单调递增时间戳 CAS），发生并发修改时返回 `409 CONFLICT` 及最新 `current` 记录（REST 与 MCP 一致）。
    - `DELETE /v1/memories/:id`（对应 `memory_delete`）：单事务软删除并清出索引，同样支持 `expected_updated_at` 乐观锁 CAS（冲突返回 `409 CONFLICT` + `current`）。
 2. **多写者并发控制（Writer Lease + 乐观锁 CAS + 跨进程缓存同步）**：
@@ -71,13 +71,13 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
    - **乐观锁 CAS**：外部无锁客户端（如直接调用 MCP/CLI 的写者）与 Lease 写者并发修改同一记忆时，通过 `expected_updated_at` 返回 `409 CONFLICT` 与最新 `current` 快照供合并重试，彻底避免覆盖丢更新。
    - **跨进程 `PRAGMA data_version` 同步**：每次读/写与健康检查前检查 SQLite `PRAGMA data_version`，当其他连接/进程（如独立 `litemem reindex` 或 CLI 进程）提交写入后，自动重载内存 `VectorCache`，消除多进程向量缓存陈旧问题。
 3. **`POST /mcp`**（Streamable HTTP MCP，同时提供 `litemem mcp-stdio` 桥接）：
-   - 供 Claude Code / Codex CLI 等外部 MCP 客户端零代码直连，薄封装上述 4 个标准 CRUD 工具（`memory_search`、`memory_create`、`memory_update`、`memory_delete`，含 `expected_updated_at` CAS 语义）。
+   - 供 Claude Code / Codex CLI 等外部 MCP 客户端零代码直连，薄封装 5 个标准工具（`memory_search`、`memory_get`、`memory_create`、`memory_update`、`memory_delete`，支持 `kind='skill'`、显式 `content_mode` 摘要投影与 `expected_updated_at` CAS 语义）。
 4. **`POST /v1/bootstrap`**：
-   - 默认预算 `5000` tokens（可通过 `LITEMEM_BOOTSTRAP_MAX_TOKENS` 覆写；`titleMapReservedTokens` 默认 `1000`，动态受限于 `Math.floor(maxTokens * 0.3)`）：**严格仅将 `pinned = true` 的活跃 `preference`（`current_scope + global`）装入正文**，按 `current_repo > global, origin='user' > 'agent', last_confirmed_at DESC, updated_at DESC` 顺序装入（任一偏好超出剩余预算即 `break`，禁止低优先级短条目跨级插队）；溢出的 `pinned` 偏好按同优先级降级为 `[preference]` 单行条目并优先装入 `title_map`（共享 `reservedForMap` 预算）。非 `pinned` 偏好绝不全文强制注入：当前作用域的非 `pinned` 偏好与同作用域 `experience`/`fact` 一起列入 `title_map`（且不计入 `included_ids`），而跨仓库的非 `pinned` `global` 偏好（如 GPU 集群、特定框架/评测规则）完全不占无关仓库的 Bootstrap 正文或 `title_map`，统一交由 `/v1/recall` 与 Read Watcher 按需召回其完整正文。
+   - 默认预算 `5000` tokens（可通过 `LITEMEM_BOOTSTRAP_MAX_TOKENS` 覆写；`titleMapReservedTokens` 默认 `1000`，动态受限于 `Math.floor(maxTokens * 0.3)`）：**严格仅将 `pinned = true` 的活跃 `preference`（`current_scope + global`）装入正文**（绝不将 `skill` 全文注入 `preferences`），按 `current_repo > global, origin='user' > 'agent', last_confirmed_at DESC, updated_at DESC` 顺序装入（任一偏好超出剩余预算即 `break`，禁止低优先级短条目跨级插队）；`title_map` 按严格优先级装入（全部排除在 `included_ids` 外且零重复）：(a) 溢出的 `pinned = 1` 偏好 → (b) `current_scope + global` 的 `pinned = 1` `skill`（按 `current_repo > global, origin='user' > 'agent', last_confirmed_at DESC, updated_at DESC`）→ (c) 当前作用域非置顶 `skill`、非置顶 `preference` 与 `experience`/`fact`。非 `pinned` `global` 偏好与非 `pinned` `global` `skill` 均绝不占用无关仓库的 Bootstrap 正文或 `title_map`（`scope="global"` 时正常列入全局 `title_map`），交由 `/v1/recall` 与 Read Watcher 按需召回。
 5. **`POST /v1/recall`**：
-   - 每条用户新消息提交时的快速混合 RAG；不靠硬编码闲聊词表，而是靠**检索质量门槛**（双路共识命中：默认本地/全局向量阈值 `0.44`、单路强向量 `0.64`，对多词查询中仅命中单个通用词/片段或无标题/关键词重叠的弱词法命中进一步收紧双路向量下限至 `0.54` 以防单仓库样板词饱和；以及高权重标题关键词 BM25 命中）自然过滤无信息短消息与无关同仓库噪声，同时排除 `exclude_ids`。当 `scope` 为 `repo:*` 时，`preference` 严格隔离在 `global + current_repo`，`experience`/`fact` 允许跨 repo 软降权召回（`×0.8`）并额外施加**更严格的跨 repo 噪声门槛**（更高向量阈值 `0.50`/`0.72` 与更高标题关键词覆盖率 `>=2` 词 & `0.65`，始终保持 `crossRepo >= local` 单调不变量），确保只有高置信跨项目技术结论/里程碑浮出且不污染无关项目；`scope="global"` 保持跨项目全局召回不变。
+   - 每条用户新消息提交时的快速混合 RAG；不靠硬编码闲聊词表，而是靠**检索质量门槛**（双路共识命中：默认本地/全局向量阈值 `0.44`、单路强向量 `0.64`，对多词查询中仅命中单个通用词/片段或无标题/关键词重叠的弱词法命中进一步收紧双路向量下限至 `0.54` 以防单仓库样板词饱和；以及高权重标题关键词 BM25 命中）自然过滤无信息短消息与无关同仓库噪声，同时排除 `exclude_ids`。当 `scope` 为 `repo:*` 时，`preference` 严格隔离在 `global + current_repo`，`experience`/`fact`/`skill` 允许跨 repo 软降权召回（`×0.8`）并额外施加**更严格的跨 repo 噪声门槛**（更高向量阈值 `0.50`/`0.72` 与更高标题关键词覆盖率 `>=2` 词 & `0.65`，始终保持 `crossRepo >= local` 单调不变量）；对 `kind='skill'` 同样返回显式 `content_mode: "summary" | "full"` 投影（质量门槛仍基于全文评估）。
 6. **`POST /v1/watch-candidates`**：
-   - 纯 SQLite `< 1ms` 零 Embedding、零 LLM 预检端点，按与默认 `search()` 完全一致的作用域可见性规则（`status = 'active'`，`repo:*` 仅含 `global + current_repo` 全部类型及跨 repo `experience`/`fact`、严格隔离跨 repo `preference`；`global` 含全作用域）扣除 `exclude_ids` 返回 `{ unsurfaced_count, total_active }`，供 Read Watcher 在 `unsurfaced_count === 0` 时零成本短路跳过。
+   - 纯 SQLite `< 1ms` 零 Embedding、零 LLM 预检端点，按与默认 `search()` 完全一致的作用域可见性规则（`status = 'active'`，`repo:*` 仅含 `global + current_repo` 全部类型及跨 repo `experience`/`fact`/`skill`、严格隔离跨 repo `preference`；`global` 含全作用域）扣除 `exclude_ids` 返回 `{ unsurfaced_count, total_active }`，供 Read Watcher 在 `unsurfaced_count === 0` 时零成本短路跳过。
 7. **`GET /v1/health`**：返回健康状态、记忆数、活跃向量数、当前 embedding 模型。
 
 ### 3.2 CLI 命令（运维全部走 CLI，不暴露管理 HTTP）
@@ -90,12 +90,12 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
 
 ## 4. Harness 侧设计（首发 DSH 适配器 `adapters/dsh/`）
 
-### 4.1 统一注册 5 工具 + 双模旁路（Dual-Mode Sidecar）+ 严格单一写入者拦截
-全会话注册 5 个极简工具（~420 tokens），并在 DSH 适配器中按模型缓存特性通过 `sidecarMode`（默认 `"auto"`）自动路由两种旁路形态，同时严格执行 3 角色权限隔离：
+### 4.1 统一注册工具（含 `memory_get`）+ 双模旁路（Dual-Mode Sidecar）+ 严格单一写入者拦截
+全会话统一注册 6 个 LiteMem 工具（`memory_search`、`memory_get`、`trigger_memory_update`、`memory_create`、`memory_update`、`memory_delete`；另可选只读 `session_search`），并在 DSH 适配器中按模型缓存特性通过 `sidecarMode`（默认 `"auto"`）自动路由两种旁路形态，同时严格执行 3 角色权限隔离：
 - **模式 A：共享前缀 Fork（`mode = "fork"`，默认用于 GPT-6 等前缀共享友好模型）**：
   - 主 Agent 与所有 Fork 共享 **100% 字节级一致的 `tools[]`、`systemPrompt`、历史前缀与主 `reasoningEffort`**，零魔改直接命中主会话 KV-Cache。
 - **模式 B：持久化追加 Parallel Shadow（`mode = "parallel_shadow"`，默认对匹配 `parallelShadowModelPatterns`（`["gemini"]`）的 Gemini 模型启用）**：
-  - 针对 Gemini 系列在 Fork 分支后导致主会话缓存坍塌的特性，为每个 DSH 会话维护一个**独立、严格追加（append-only）的持久化 Shadow Memory Agent**（独立 `sessionId = litemem-shadow-${mainSessionId}`、静态 index-0 系统提示词、固定 4 工具 `memory_search`/`memory_create`/`memory_update`/`memory_delete`），同时承接 `[WATCH]` 与 `[EXTRACT]` 两类任务，使主会话与 Shadow 双方各自维持高 KV-Cache 命中率。
+  - 针对 Gemini 系列在 Fork 分支后导致主会话缓存坍塌的特性，为每个 DSH 会话维护一个**独立、严格追加（append-only）的持久化 Shadow Memory Agent**（独立 `sessionId = litemem-shadow-${mainSessionId}`、静态 index-0 系统提示词、固定 5 工具 `memory_search`/`memory_get`/`memory_create`/`memory_update`/`memory_delete`），同时承接 `[WATCH]` 与 `[EXTRACT]` 两类任务，使主会话与 Shadow 双方各自维持高 KV-Cache 命中率。
   - 在 Copilot 提供商（`github-copilot-live` / `github-copilot`）上默认使用 `gemini-4-hydrogen`（默认 `reasoningEffort = "medium"`，可通过 `shadowModel`/`LITEMEM_SHADOW_MODEL`、`shadowReasoningEffort`/`LITEMEM_SHADOW_REASONING_EFFORT` 覆盖）；非 Copilot 提供商默认继承主模型。内置**推理强度能力守卫**：若 `resolveModelInfo` 未声明支持的 `reasoning.efforts` / `reasoningEfforts` 或不包含目标强度，自动省略 `reasoningEffort`；运行期若遭遇 `UNSUPPORTED_REASONING_EFFORT` 且尚未执行任何写工具，干净省略 `reasoningEffort` 重试一次并缓存该模型能力，杜绝非标准/自声明提供商静默零写入。
   - 通过 `formatMainDeltaForShadow` 增量同步主对话完整意图：忠实转发用户消息、可见思考摘要（`[Thinking Summary]`，因加密 `reasoning_opaque` 不可跨上下文迁移）、助手文本/工具调用、带 32KB 安全上限的工具结果及精简记忆注入 ID；绝不泄漏主会话 `replayState`，同时完整保留 Shadow 自身轮次的 `replayState`。
   - 内部串行锁保护 `[WATCH]` 与 `[EXTRACT]`（`[EXTRACT]` 持锁时 `[WATCH]` 无阻塞跳过；`[EXTRACT]` 等待或由 `turn/end` 中止在途 `[WATCH]`），所有轮次在副本上执行，仅在干净 `finishReason === "stop"`（且未失租/未跨压缩代）时原子提交，中止/超时/异常自动零污染回滚；`compaction/end` 成功后重置 Shadow，滞后重试的旧代冻结预压缩任务自动走独立一次性 Shadow 调用，绝不污染新代轨迹；`--session-id` 恢复时首轮完整摄入历史上下文并保持增量提取游标。
@@ -106,17 +106,20 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
     - **二级滚动摘要与确定性兜底（Tier 2 Rolling LLM Summary + Fallback）**：当主会话干净历史本身超出 `targetBudget` 时，保留约 35% `targetBudget` 的近期原文尾部（优先保留未提取游标之后的消息），通过单次无工具调用（`purpose: "litemem-shadow-compaction"`，运行于 `forkLlmContext` 内防 `session/flush` 自死锁，响应 `AbortSignal` 与压缩代隔离）生成滚动摘要；若摘要调用失败/超时（非外部中止），确定性降级为保留最新可装入窗口的主消息尾部，确保 Shadow 永不卡死超限。
     - **被动超限恢复与孤立快照保护**：若上游仍返回上下文超限错误（如 `CONTEXT_WINDOW_EXCEEDED` / `context_length_exceeded` / `prompt is too long`），自动触发自压缩（必要时强制二级）并干净重试一次；过时冻结快照的孤立一次性 Shadow 调用也会按 `targetBudget` 安全裁剪，绝不污染活 Shadow 轨迹或 Write Extractor 游标。
 - **3 角色工具门禁（两种模式一致）**：
-  - **主 Agent**：只放行 `memory_search` + `trigger_memory_update`；拦截 `memory_create`/`memory_update`/`memory_delete`（拒掉并引导调用 `trigger_memory_update`）。
-  - **Read Watcher（Fork / Shadow `[WATCH]`）**：只放行 `memory_search`（Shadow 虽固定声明 4 工具以保持前缀不变，但执行层仍硬拦截所有写工具）。
-  - **Write Extractor（Fork / Shadow `[EXTRACT]`）**：只放行 `memory_search` + `memory_create`/`memory_update`/`memory_delete`（拒绝 `trigger_memory_update` 及一切宿主开发工具）。
+  - **主 Agent（含子代理与只读临时会话读路径）**：放行 `memory_search` + `memory_get`（只读全量读取，子代理与临时工作区均可用）+ `trigger_memory_update`（子代理/只读临时会话禁写）；拦截 `memory_create`/`memory_update`/`memory_delete`（拒掉并引导调用 `trigger_memory_update`）。
+  - **Read Watcher（Fork / Shadow `[WATCH]`）**：放行 `memory_search` + `memory_get`（Shadow 虽固定声明 5 工具以保持前缀不变，但执行层仍硬拦截所有写工具）。
+  - **Write Extractor（Fork / Shadow `[EXTRACT]`）**：只放行 `memory_search` + `memory_get`（更新 `skill` 前强制先拉取完整原文防缩水）+ `memory_create`/`memory_update`/`memory_delete`（拒绝 `trigger_memory_update` 及一切宿主开发工具）。
 
-### 4.2 读路径（三层互补 + 防漂移）
-1. **`session-start` & `compaction` 后**：调用 `/v1/bootstrap` 注入稳定前缀（核心偏好 + 本项目标题地图）。
-2. **每条用户新消息（新 Turn 第 1 步）**：调用 `/v1/recall` 快速混合 RAG；`already_surfaced` **直接从当前活跃 `messages` 实时反推**（`compaction` 后自动重置）。
-3. **对话中途（每 K 步，默认 `K=4`，或工具失败）**：先执行 `< 1ms` 纯 SQLite `POST /v1/watch-candidates` 零 LLM 预检（空库或所有可达活跃记忆均已出现在 `already_surfaced` 时直接跳过，0 次 Watcher LLM / `/v1/search` 调用；预检瞬时故障时优雅回退不阻断），仅在存在未浮出候选记忆时异步非阻塞起飞 **Fork / Parallel Shadow Read Watcher**（绑定当前 Turn 的 `AbortController`，Turn 结束/中断自动 `abort()`）：
-   - 抑制对“近期已成功使用工具”的基础用法说明，只捞坑/警告/红线；
-   - Watcher **只返回 `{"selected_ids": [...]}`**（白名单校验必须在本次 `memory_search` 返回集中），**最终由程序直接渲染原文**；
-   - 渲染 `experience`/`fact` 时标注人类可读相对龄期（`today` / `yesterday` / `N days ago`），超过 1 天附漂移核实警告（`preference` 不加）；
+### 4.2 读路径（三层互补 + 分离式去重 + 防漂移）
+1. **`session-start` & `compaction` 后**：调用 `/v1/bootstrap` 注入稳定前缀（核心置顶偏好全文 + `title_map` 含 `[skill] (id=...)` 提示调用 `memory_get(id)`）。
+2. **每条用户新消息（新 Turn 第 1 步）**：调用 `/v1/recall` 快速混合 RAG；对 `content_mode="summary"` 的长 `skill` 仅渲染紧凑 `<litemem-skill-summary id="...">`（含章节列表、预览与 `memory_get(id)` 提示，绝不在快速 Recall 倾倒多 KB 全文）。活跃消息实时反推**分离的两组 ID**（`compaction` 后自动双清零）：
+   - `fullSurfacedIds`：已有全文的 `<litemem-memory id="...">` 与成功的 `memory_get` 工具结果；
+   - `hintedSkillIds`：仅以 `<litemem-skill-summary id="...">` 提示过的技能。
+   - 快速 `Recall` 排除 `union(fullSurfacedIds, hintedSkillIds)`（绝不重复提示同一摘要）；`Read Watcher` 仅排除 `fullSurfacedIds`（既允许在确认相关性后将摘要升级为全文注入，又能在主 Agent 抢先调 `memory_get(id)` 后自动去重跳过）。
+3. **对话中途（每 K 步，默认 `K=4`，或工具失败）**：先执行 `< 1ms` 纯 SQLite `POST /v1/watch-candidates` 零 LLM 预检（空库或所有可达活跃记忆均已出现在 `fullSurfacedIds` 时直接跳过，0 次 Watcher LLM / `/v1/search` 调用；预检瞬时故障时优雅回退不阻断），仅在存在未浮出候选记忆时异步非阻塞起飞 **Fork / Parallel Shadow Read Watcher**（绑定当前 Turn 的 `AbortController`，Turn 结束/中断自动 `abort()`）：
+   - 抑制对“近期已成功使用工具”的基础用法说明，只捞坑/警告/红线或关键 SOP；
+   - Watcher **只返回 `{"selected_ids": [...]}`**（白名单校验必须在本次 `memory_search`/`memory_get` 返回集中），选中 `content_mode="summary"` 的 `skill` 时由程序调用 `client.getMemory(id)` 水合完整未截断正文（单次最多注入 2 个全量 `skill`）并以 `<litemem-memory kind="skill" content_mode="full">` 原文渲染（不加陈旧警告，同 `preference`）；
+   - 渲染 `experience`/`fact` 时标注人类可读相对龄期（`today` / `yesterday` / `N days ago`），超过 1 天附漂移核实警告（`preference`/`skill` 不加）；
    - 严格按 `turnEpoch` 仅在同 Turn 下一 `pre-step` 消费注入，过时静默丢弃。
 
 ### 4.3 写路径（单一写入者 Fork Write Extractor）

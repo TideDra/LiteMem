@@ -12,6 +12,7 @@ import {
   createAdapterUserMessage,
   extractAlreadySurfacedIds,
   extractHumanPromptText,
+  extractSurfacedMemoryIds,
   isHumanUserMessage,
   messageText,
   renderBootstrapBlock,
@@ -353,7 +354,7 @@ function writePersistedActivityFile(filePath: string, data: PersistedActivitySto
   }
 }
 
-const ALLOWED_MEMORY_KINDS = new Set<MemoryKind>(["preference", "experience", "fact"]);
+const ALLOWED_MEMORY_KINDS = new Set<MemoryKind>(["preference", "experience", "fact", "skill"]);
 const PATCH_MEMORY_ALLOWED_KEYS = new Set([
   "id",
   "title",
@@ -1125,7 +1126,7 @@ export class LiteMemDshAdapter {
             return jsonHttpResponse(400, {
               ok: false,
               error: "VALIDATION_ERROR",
-              message: "kind must be one of preference, experience, fact",
+              message: "kind must be one of preference, experience, fact, skill",
             });
           }
           updateParams.kind = body["kind"] as MemoryKind;
@@ -1652,6 +1653,11 @@ export class LiteMemDshAdapter {
                   ? { appliesWhen: r.memory.applies_when }
                   : {}),
                 content: r.memory.content,
+                ...(r.content_mode ? { contentMode: r.content_mode } : {}),
+                ...(typeof r.total_chars === "number" ? { totalChars: r.total_chars } : {}),
+                ...(Array.isArray(r.sections) && r.sections.length > 0
+                  ? { sections: [...r.sections] }
+                  : {}),
                 score: r.score,
                 ...(vectorScore !== undefined ? { vectorScore } : {}),
                 ...(channels !== undefined ? { channels } : {}),
@@ -1660,6 +1666,26 @@ export class LiteMemDshAdapter {
               };
             }),
           );
+        },
+        onMemoryGetResult: (exec: DshToolRunContext, _id: string, memory) => {
+          const session = exec.agent?.session;
+          if (!session || this.shouldSkipSession(session)) return;
+          if (memory.status !== "active") return;
+          const st = this.sessions.get(session.id) ?? this.ensureSessionState(session, exec.agent);
+          const nowMs = this.config.now();
+          this.recordTurnReads(st.sessionId, this.activeTurnNumber(st), [
+            {
+              source: "memory_get" as const,
+              id: memory.id,
+              kind: memory.kind,
+              scope: memory.scope,
+              title: memory.title,
+              ...(memory.applies_when.trim().length > 0 ? { appliesWhen: memory.applies_when } : {}),
+              content: memory.content,
+              contentMode: "full",
+              timestamp: nowMs,
+            },
+          ]);
         },
       });
       for (const tool of tools) {
@@ -1695,7 +1721,7 @@ export class LiteMemDshAdapter {
           return {
             kind: "deny" as const,
             reason:
-              "Read-only temporary session: memory writes and trigger_memory_update are disabled in temporary workspaces (memory_search remains available).",
+              "Read-only temporary session: memory writes and trigger_memory_update are disabled in temporary workspaces (memory_search and memory_get remain available).",
           };
         }
         return next();
@@ -1805,13 +1831,19 @@ export class LiteMemDshAdapter {
           st.pendingBootstrapReadItems = null;
         }
 
-        // 5b. Derive already_surfaced LIVE from active messages (resets automatically after compaction!)
+        // 5b. Derive separated full vs hinted surfaced IDs LIVE from active messages
+        // (resets automatically after compaction!).
+        // - Fast Recall excludes union(fullSurfacedIds, hintedSkillIds) so hints never repeat.
+        // - Read Watcher excludes ONLY fullSurfacedIds so it can upgrade a hinted skill to full body,
+        //   while skipping any skill the Main Agent already fetched via memory_get(id).
         const activeMessages = [
           ...st.session.deriveMessages(),
           ...decision.messages,
           ...extraMessages,
         ];
-        const surfacedSet = new Set<string>(extractAlreadySurfacedIds(activeMessages));
+        const { fullSurfacedIds, hintedSkillIds } = extractSurfacedMemoryIds(activeMessages);
+        const fullSurfacedSet = new Set<string>(fullSurfacedIds);
+        const recallExcludeSet = new Set<string>([...fullSurfacedIds, ...hintedSkillIds]);
 
         // 5c. Layer 2: New human user message -> fast /v1/recall
         const humanPrompt = extractHumanPromptText(decision.messages);
@@ -1826,20 +1858,28 @@ export class LiteMemDshAdapter {
               {
                 query: humanPrompt,
                 scope: st.scope,
-                exclude_ids: [...surfacedSet],
+                exclude_ids: [...recallExcludeSet],
                 limit: this.config.recallLimit,
               },
               payload.signal,
             );
-            const freshRecallHits = recallRes.results.filter((r) => !surfacedSet.has(r.memory.id));
-            const freshMemories = freshRecallHits.map((r) => r.memory);
+            const freshRecallHits = recallRes.results.filter(
+              (r) => !recallExcludeSet.has(r.memory.id),
+            );
             const nowMs = this.config.now();
-            const rendered = renderRecallBlock(freshMemories, "recall", nowMs);
+            const rendered = renderRecallBlock(freshRecallHits, "recall", nowMs);
             if (rendered && !payload.signal.aborted) {
               extraMessages.push(
                 createAdapterUserMessage(rendered, "recall", { stage: "recall" }),
               );
-              for (const m of freshMemories) surfacedSet.add(m.id);
+              for (const hit of freshRecallHits) {
+                recallExcludeSet.add(hit.memory.id);
+                const isSummaryOnly =
+                  hit.memory.kind === "skill" && hit.content_mode === "summary";
+                if (!isSummaryOnly) {
+                  fullSurfacedSet.add(hit.memory.id);
+                }
+              }
               this.recordTurnReads(
                 st.sessionId,
                 this.activeTurnNumber(st),
@@ -1859,6 +1899,11 @@ export class LiteMemDshAdapter {
                       ? { appliesWhen: r.memory.applies_when }
                       : {}),
                     content: r.memory.content,
+                    ...(r.content_mode ? { contentMode: r.content_mode } : {}),
+                    ...(typeof r.total_chars === "number" ? { totalChars: r.total_chars } : {}),
+                    ...(Array.isArray(r.sections) && r.sections.length > 0
+                      ? { sections: [...r.sections] }
+                      : {}),
                     score: r.score,
                     ...(vectorScore !== undefined ? { vectorScore } : {}),
                     ...(channels !== undefined ? { channels } : {}),
@@ -1881,7 +1926,7 @@ export class LiteMemDshAdapter {
           st.pendingWatcherInjection = null;
           if (candidate.turnEpoch === st.turnEpoch) {
             const freshWatcherMemories = candidate.memories.filter(
-              (m) => !surfacedSet.has(m.id),
+              (m) => m.status === "active" && !fullSurfacedSet.has(m.id),
             );
             const nowMs = this.config.now();
             const rendered = renderRecallBlock(
@@ -1896,7 +1941,10 @@ export class LiteMemDshAdapter {
                   turnEpoch: candidate.turnEpoch,
                 }),
               );
-              for (const m of freshWatcherMemories) surfacedSet.add(m.id);
+              for (const m of freshWatcherMemories) {
+                fullSurfacedSet.add(m.id);
+                recallExcludeSet.add(m.id);
+              }
               this.recordTurnReads(
                 st.sessionId,
                 this.activeTurnNumber(st),
@@ -1908,6 +1956,7 @@ export class LiteMemDshAdapter {
                   title: m.title,
                   ...(m.applies_when.trim().length > 0 ? { appliesWhen: m.applies_when } : {}),
                   content: m.content,
+                  contentMode: "full",
                   timestamp: nowMs,
                 })),
               );
@@ -2399,6 +2448,7 @@ export class LiteMemDshAdapter {
         } else {
           if (
             toolName !== "memory_search" &&
+            toolName !== "memory_get" &&
             toolName !== "trigger_memory_update" &&
             toolName !== "session_search"
           ) {

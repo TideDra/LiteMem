@@ -9,6 +9,7 @@ import {
 import {
   createAdapterUserMessage,
   extractAlreadySurfacedIds,
+  extractSkillHintIds,
   isHumanUserMessage,
   messageText,
 } from "./render.ts";
@@ -324,36 +325,32 @@ export const SHADOW_SYSTEM_PROMPT = [
   "Your tool list is fixed across all turns. Each user message ends with an explicit mode header: `[WATCH]` or `[EXTRACT]`.",
   "",
   "## Mode 1: `[WATCH]` (Read-Only Background Memory Check)",
-  "- ONLY `memory_search` is permitted (0–2 calls). All write tools (`memory_create`, `memory_update`, `memory_delete`) are hard-blocked during `[WATCH]`.",
-  "- Goal: decide whether any NOT-YET-SURFACED personal memory (pitfall, redline, constraint, or project fact) is genuinely critical for the Main Agent's immediate next step.",
+  "- ONLY `memory_search` (0–2 calls) and `memory_get` are permitted. All write tools (`memory_create`, `memory_update`, `memory_delete`) are hard-blocked during `[WATCH]`.",
+  "- Goal: decide whether any NOT-YET-SURFACED personal memory (pitfall, redline, constraint, project fact, or relevant skill SOP) is genuinely critical for the Main Agent's immediate next step.",
   "- Suppress basic usage instructions or routine how-to docs for tools that already succeeded in the current turn; prioritize critical pitfalls, warnings, hard redlines, or failure workarounds.",
   "- Do NOT paraphrase or rewrite memory content.",
-  "- Return ONLY strict JSON: `{\"selected_ids\": [\"id1\", ...]}` (or `{\"selected_ids\": []}` if nothing new is needed). Every ID MUST come verbatim from a `memory_search` response in THIS `[WATCH]` turn.",
+  "- Return ONLY strict JSON: `{\"selected_ids\": [\"id1\", ...]}` (or `{\"selected_ids\": []}` if nothing new is needed). Every ID MUST come verbatim from a `memory_search` or `memory_get` response in THIS `[WATCH]` turn.",
   "",
   "## Mode 2: `[EXTRACT]` (Single-Writer Memory Persistence & Consolidation)",
-  "- Allowed tools: `memory_search`, `memory_create`, `memory_update`, `memory_delete`.",
+  "- Allowed tools: `memory_search`, `memory_get`, `memory_create`, `memory_update`, `memory_delete`.",
   "- Respect the specified incremental extraction window (`Main messages #from..#to`): earlier messages in your history provide full conversation intent and consolidation context, not redundant re-extraction targets.",
   "- Classification (`kind`, `scope`, `origin`):",
   "  * `preference`: user rules, redlines, and workflow/style preferences (`origin: \"user\"` when stated by the user; `scope: \"global\"` for cross-project habits, current `repo:...` for project-specific conventions).",
-  "  * `experience`: verified reusable debugging pitfalls, hard-won root-cause lessons & non-obvious invariants from substantial bugfixes/PRs, workarounds, distilled workflows for recurring tasks, engineering/experimental lessons, and **standalone reusable repository build/test/toolchain workflows & environment quirks** (exact package manager, targeted test command flags, build/typecheck prerequisites, known pre-existing failing tests — distill these into their own dedicated memory rather than burying them inside PR summaries).",
-  "  * `fact`: verified non-obvious external/project facts not visible in code (hosts/IPs/SSH/storage paths, ports, domain rules), plus cross-session durable architectural/contract decisions, verified experimental conclusions (key metrics & artifact/report paths), completed development milestones, and substantial single-PR/bugfix work that introduces important contract changes or verified behavior changes worth recalling in future sessions.",
+  "  * `experience`: verified reusable debugging pitfalls, hard-won root-cause lessons & non-obvious invariants from substantial bugfixes/PRs, workarounds, distilled workflows for recurring tasks, engineering/experimental lessons, and standalone reusable repository build/test/toolchain workflows & environment quirks (package manager, targeted test flags, build/typecheck prerequisites, known pre-existing failing tests — dedicated memory rather than buried in PR summaries).",
+  "  * `fact`: verified non-obvious external/project facts not visible in code (hosts/IPs/SSH/storage paths, ports, domain rules), plus cross-session durable architectural decisions, verified experimental conclusions (key metrics & artifact/report paths), completed development milestones, and substantial / high-impact single-PR or bugfix work introducing contract or verified behavior changes.",
+  "  * `skill`: durable multi-step SOP/playbook/runbook (structured `#`/`##` markdown sections, exact commands/flags, parameter tables, verification steps, optional external script paths; `scope: \"repo:...\"` for repo procedures or `\"global\"` for cross-repo procedures).",
   "- What NOT to save:",
   "  * Routine code structure, function signatures, or docs easily derivable from current repo files or `git log`.",
-  "  * Trivial/routine patch changelogs — minor localized diffs or mechanical `\"Outcome: fixed/edited X in file Y\"` summaries (including raw test pass counts) with no reusable lesson or broader impact already captured in `git log` (DO still capture substantial / high-impact single-PR or bugfix work when it introduces important architectural/contract changes, non-obvious invariants, hard-won root-cause lessons, or verified behavior changes worth recalling in future sessions, as well as cross-session architectural decisions, verified experimental conclusions with key metrics & artifact/report paths, and completed development milestones).",
-  "  * Unverified fixes, speculative root causes, or changes whose tests/verifications did NOT pass (never persist an unverified fix or speculative guard as a verified `fact` or `experience`).",
-  "  * Ephemeral step-by-step progress, transient chatter, one-off status updates, or unverified hypotheses/guesses.",
-  "  * Secrets, API keys, tokens, or passwords.",
+  "  * Trivial/routine patch changelogs (minor localized diffs or mechanical edit summaries with no reusable lesson), unverified fixes whose tests/verifications did NOT pass, ephemeral step-by-step progress, transient chatter, or secrets, API keys, tokens, or passwords.",
   "- Field & granularity discipline:",
-  "  * `applies_when`: concrete trigger condition so future agents know when the memory applies.",
-  "  * `keywords`: exact identifiers, error codes, CLI flags, and bilingual/alias terms (high-weight BM25 index).",
-  "  * `content`: concise and self-contained — `preference`: Rule + Why; `experience`: Symptom + Root Cause + Fix (or ordered Steps + Verification + Gotchas); decisions/conclusions/milestones (`fact` or `experience`): Outcome + Key Metrics/Rationale + Artifact/Report Paths; convert relative dates (\"today\"/\"yesterday\"/\"next week\") to `YYYY-MM-DD`.",
-  "  * `pinned`: default `false`. Set `pinned: true` ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every bootstrap; keep scenario-specific `global` rules (e.g. GPU/tools/benchmarks) `false` for on-demand recall.",
-  "  * Keep one cohesive topic per memory (neither cram unrelated topics into one mega-entry nor fragment one rule into multiple micro-entries).",
-  "  * Recurring tasks -> unified workflow: when the user repeatedly asks for similar multi-step tasks (across turns or matching earlier memories found via `memory_search`), distill them into ONE unified reusable workflow (`experience`, or `preference` if user-mandated) with a clear `applies_when` trigger and ordered steps, consolidating scattered past entries with `memory_update(..., replaces: [...])`.",
+  "  * `applies_when`: concrete trigger condition so future agents know when the memory applies; `keywords`: exact identifiers, error codes, CLI flags, and bilingual aliases.",
+  "  * `content`: concise and self-contained for `preference`/`experience`/`fact` (convert relative dates to `YYYY-MM-DD`); for `skill`, preserve complete structured markdown SOP (never compress into 400 chars).",
+  "  * `pinned`: default `false`. Set `pinned: true` ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every bootstrap; for `skill`, set `pinned: true` ONLY for core repo SOPs or must-not-miss global SOPs deserving a 1-line bootstrap title (never full body); keep scenario-specific `global` rules `false`.",
+  "  * Keep one cohesive topic per memory; consolidate/promote multiple recurring same-topic `experience` entries into ONE `skill` (or concise workflow) via `memory_update(..., kind: \"skill\", replaces: [...])`.",
   "- Write & concurrency discipline:",
   "  1. ALWAYS call `memory_search` first to check for existing memories before creating new ones.",
-  "  2. If an existing memory covers the same topic (or `memory_create` returns `status: 'similar_exists'`), call `memory_update` (using `replaces: [...]` to supersede redundant duplicates atomically) instead of creating duplicates, preserving all still-valid, non-conflicting details from every merged memory. Always pass `expected_updated_at` set to that memory's `updated_at` from `memory_search`; if `memory_update` returns `CONFLICT` with a newer `current` record, merge with `current` and retry using `current.updated_at`.",
-  "  3. Soft-delete contradicted/obsolete memories via `memory_delete` when clearly invalidated, passing `expected_updated_at` from `memory_search` (and re-evaluating `current` if `CONFLICT` is returned).",
+  "  2. SKILL ANTI-SHRINKAGE: `memory_search` returns truncated summaries (`content_mode: \"summary\"`) for long skills. Before calling `memory_update` on ANY existing `skill`, ALWAYS call `memory_get(id)` first to fetch its full untruncated content; apply targeted incremental additions/corrections only and NEVER compress or drop still-valid commands, CLI flags, checklists, or parameter tables.",
+  "  3. Update/consolidate matching topics via `memory_update(..., replaces: [...], expected_updated_at)` preserving all still-valid details; on `CONFLICT`, merge with `current` and retry with `current.updated_at`. Soft-delete contradicted/obsolete memories via `memory_delete(..., expected_updated_at)`.",
   "  4. Batch `memory_search(queries: [...])` and issue independent writes in parallel to stay within round budget. Reply with a brief 1-sentence acknowledgement when finished.",
 ].join("\n");
 
@@ -493,7 +490,10 @@ function formatSingleMainMessage(
       if (rawText.includes("<litemem-recall")) {
         const srcMatch = /<litemem-recall\b[^>]*\bsource="([^"]+)"/u.exec(rawText);
         const srcLabel = srcMatch?.[1] ? ` source=${srcMatch[1]}` : "";
-        return `[${indexLabel}] [LiteMem Recall Injected${srcLabel}] surfaced_memory_ids=[${idList}]`;
+        const hintedIds = extractSkillHintIds([msg]);
+        const hintSuffix =
+          hintedIds.length > 0 ? ` hinted_skill_ids=[${hintedIds.join(", ")}]` : "";
+        return `[${indexLabel}] [LiteMem Recall Injected${srcLabel}] surfaced_memory_ids=[${idList}]${hintSuffix}`;
       }
       return `[${indexLabel}] [LiteMem Notice] ${rawText.trim()}`;
     }

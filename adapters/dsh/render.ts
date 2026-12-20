@@ -5,6 +5,7 @@ import {
   type DshContentBlock,
   type DshMessage,
   type MemoryRecord,
+  type SearchResultItem,
 } from "./types.ts";
 
 export const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -151,6 +152,19 @@ export function renderMemoryVerbatim(
     return lines.join("\n");
   }
 
+  if (memory.kind === "skill") {
+    lines.push(
+      `<litemem-memory id="${escapeXmlAttr(memory.id)}" kind="skill" scope="${escapeXmlAttr(memory.scope)}" content_mode="full"${sessionAttr}>`,
+    );
+    lines.push(`Title: ${memory.title}`);
+    if (memory.applies_when.trim().length > 0) {
+      lines.push(`Applies when: ${memory.applies_when}`);
+    }
+    lines.push(memory.content);
+    lines.push("</litemem-memory>");
+    return lines.join("\n");
+  }
+
   const age = formatRelativeAge(confirmedAt, nowMs);
   lines.push(
     `<litemem-memory id="${escapeXmlAttr(memory.id)}" kind="${escapeXmlAttr(memory.kind)}" scope="${escapeXmlAttr(memory.scope)}" age="${age.label}"${sessionAttr}>`,
@@ -166,6 +180,78 @@ export function renderMemoryVerbatim(
     );
   }
   lines.push("</litemem-memory>");
+  return lines.join("\n");
+}
+
+const MAX_RENDERED_SKILL_SECTIONS = 20;
+const MAX_RENDERED_SECTION_HEADING_CHARS = 120;
+const MAX_RENDERED_TOTAL_SECTIONS_CHARS = 600;
+const MAX_RENDERED_SKILL_PREVIEW_CHARS = 320;
+
+function boundSingleText(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  if (maxChars <= 3) return trimmed.slice(0, Math.max(0, maxChars));
+  const budget = maxChars - 3;
+  const slice = trimmed.slice(0, budget);
+  const minCut = Math.floor(budget * 0.75);
+  const cut = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf(" "));
+  const end = cut >= minCut ? cut : budget;
+  return `${trimmed.slice(0, end).trimEnd()}...`;
+}
+
+function boundSummarySections(sections: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let totalChars = 0;
+  for (const raw of sections) {
+    if (typeof raw !== "string") continue;
+    const bounded = boundSingleText(raw, MAX_RENDERED_SECTION_HEADING_CHARS);
+    if (bounded.length === 0 || seen.has(bounded)) continue;
+    if (totalChars + bounded.length > MAX_RENDERED_TOTAL_SECTIONS_CHARS) break;
+    seen.add(bounded);
+    out.push(bounded);
+    totalChars += bounded.length;
+    if (out.length >= MAX_RENDERED_SKILL_SECTIONS) break;
+  }
+  return out;
+}
+
+/**
+ * Render a compact summary card for a long `kind="skill"` hit during fast `/v1/recall`.
+ * Uses `<litemem-skill-summary>` (NOT `<litemem-memory>`) so Read Watcher can still
+ * hydrate and inject the full body if needed, while fast Recall never repeats the hint.
+ * Defensively bounds section headings (`<= 120` chars each, `<= 600` chars total) and
+ * preview text (`<= 320` chars) so multi-KB headings/bodies can never leak into fast Recall.
+ */
+export function renderSkillSummary(item: SearchResultItem): string {
+  const memory = item.memory;
+  const sourceSession = memory.source_session.trim();
+  const sessionAttr =
+    sourceSession.length > 0 ? ` source_session="${escapeXmlAttr(sourceSession)}"` : "";
+  const charsAttr =
+    typeof item.total_chars === "number" && Number.isFinite(item.total_chars)
+      ? ` total_chars="${Math.floor(item.total_chars)}"`
+      : "";
+  const lines: string[] = [
+    `<litemem-skill-summary id="${escapeXmlAttr(memory.id)}" kind="skill" scope="${escapeXmlAttr(memory.scope)}" content_mode="summary"${charsAttr}${sessionAttr}>`,
+    `Title: ${memory.title}`,
+  ];
+  if (memory.applies_when.trim().length > 0) {
+    lines.push(`Applies when: ${memory.applies_when}`);
+  }
+  if (Array.isArray(item.sections) && item.sections.length > 0) {
+    const boundedSections = boundSummarySections(item.sections);
+    if (boundedSections.length > 0) {
+      lines.push(`Sections: ${boundedSections.join(" | ")}`);
+    }
+  }
+  const boundedPreview = boundSingleText(memory.content, MAX_RENDERED_SKILL_PREVIEW_CHARS);
+  if (boundedPreview.length > 0) {
+    lines.push(boundedPreview);
+  }
+  lines.push(`Call memory_get("${memory.id}") to load full skill instructions.`);
+  lines.push("</litemem-skill-summary>");
   return lines.join("\n");
 }
 
@@ -195,7 +281,9 @@ export function renderBootstrapBlock(
   }
 
   if (bootstrap.title_map.length > 0) {
-    sections.push("## Workspace Memory Title Map (call memory_search for details)");
+    sections.push(
+      "## Workspace Memory Title Map (call memory_get(id) for skills or memory_search for details)",
+    );
     for (const item of bootstrap.title_map) {
       const age = formatRelativeAge(item.updated_at, nowMs);
       const sessionPart =
@@ -203,7 +291,8 @@ export function renderBootstrapBlock(
           ? `, source_session=${item.source_session.trim()}`
           : "";
       const whenSuffix = item.applies_when.trim() ? ` — when: ${item.applies_when.trim()}` : "";
-      sections.push(`- [${item.kind}] (${item.id}, ${age.label}${sessionPart}) ${item.title}${whenSuffix}`);
+      const idToken = item.kind === "skill" ? `id=${item.id}` : item.id;
+      sections.push(`- [${item.kind}] (${idToken}, ${age.label}${sessionPart}) ${item.title}${whenSuffix}`);
     }
   }
 
@@ -211,20 +300,47 @@ export function renderBootstrapBlock(
   return sections.join("\n");
 }
 
+function isSearchResultItem(item: MemoryRecord | SearchResultItem): item is SearchResultItem {
+  return (
+    typeof item === "object" &&
+    item !== null &&
+    "memory" in item &&
+    typeof (item as SearchResultItem).memory === "object" &&
+    (item as SearchResultItem).memory !== null
+  );
+}
+
 /**
- * Render a list of verbatim memories from `/v1/recall` or Fork Read Watcher.
+ * Render a list of memories (or projected SearchResultItems) from `/v1/recall` or Fork Read Watcher.
+ * - Fast `recall`: renders `kind="skill"` with `content_mode="summary"` as compact `<litemem-skill-summary>`
+ *   (never dumping multi-KB skill bodies in fast recall).
+ * - `fork-watcher`: always renders full `<litemem-memory ...>` verbatim (with hydrated full skill bodies).
  */
 export function renderRecallBlock(
-  memories: readonly MemoryRecord[],
+  items: readonly (MemoryRecord | SearchResultItem)[],
   source: "recall" | "fork-watcher",
   nowMs: number = Date.now(),
 ): string | null {
-  if (memories.length === 0) return null;
+  if (items.length === 0) return null;
   const header =
     source === "fork-watcher"
       ? `<litemem-recall source="fork-watcher">`
       : `<litemem-recall source="recall">`;
-  const body = memories.map((m) => renderMemoryVerbatim(m, nowMs)).join("\n");
+  const body = items
+    .map((entry) => {
+      if (isSearchResultItem(entry)) {
+        if (
+          source === "recall" &&
+          entry.memory.kind === "skill" &&
+          entry.content_mode === "summary"
+        ) {
+          return renderSkillSummary(entry);
+        }
+        return renderMemoryVerbatim(entry.memory, nowMs);
+      }
+      return renderMemoryVerbatim(entry, nowMs);
+    })
+    .join("\n");
   return `${header}\n${body}\n</litemem-recall>`;
 }
 
@@ -263,17 +379,94 @@ export function extractHumanPromptText(messages: readonly DshMessage[]): string 
 }
 
 const MEMORY_ID_RE = /<litemem-memory\b[^>]*\bid="([^"]+)"/gu;
+const SKILL_SUMMARY_ID_RE = /<litemem-skill-summary\b[^>]*\bid="([^"]+)"/gu;
+
+function extractMemoryGetResultId(
+  msg: DshMessage,
+  knownMemoryGetCallIds: ReadonlySet<string>,
+): string | null {
+  if (msg.role !== "tool" || msg.isError) return null;
+  const callId =
+    (typeof msg.toolCallId === "string" && msg.toolCallId.trim()) ||
+    (typeof msg.callId === "string" && msg.callId.trim()) ||
+    (typeof msg.source?.["callId"] === "string" && (msg.source["callId"] as string).trim()) ||
+    "";
+  const explicitSourceName =
+    (typeof msg.source?.["name"] === "string" && msg.source["name"]) ||
+    (typeof msg.source?.["toolName"] === "string" && msg.source["toolName"]) ||
+    "";
+  const matchedByCall =
+    (callId.length > 0 && knownMemoryGetCallIds.has(callId)) ||
+    explicitSourceName === "memory_get";
+
+  const rawText = messageText(msg).trim();
+  if (!rawText || rawText[0] !== "{") return null;
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  const mem = rec["memory"];
+  if (!mem || typeof mem !== "object" || Array.isArray(mem)) return null;
+  const memObj = mem as Record<string, unknown>;
+  if (typeof memObj["id"] !== "string" || typeof memObj["content"] !== "string") return null;
+  if (typeof memObj["status"] === "string" && memObj["status"] !== "active") return null;
+  const id = memObj["id"].trim();
+  if (id.length === 0) return null;
+
+  if (matchedByCall) {
+    return rec["found"] === false ? null : id;
+  }
+  // Fallback when tool message is inspected in isolation without preceding assistant tool-call:
+  // require exact `memory_get` output shape (`found: true`, no `status`/`results`).
+  if (rec["found"] === true && !("status" in rec) && !("results" in rec)) {
+    return id;
+  }
+  return null;
+}
 
 /**
- * Derive `already_surfaced` memory IDs LIVE from the current active `messages[]`
- * purely via rendered `<litemem-memory id="...">` tags (DESIGN.md §4.2).
- * Because compaction removes shadowed messages from `messages[]`, surfaced IDs
- * reset automatically after compaction with zero stale side tables, and plain
- * title_map bullets in `<litemem-bootstrap>` are never marked as surfaced.
+ * Derive separated surfaced ID sets LIVE from active `messages[]`:
+ * - `fullSurfacedIds`: IDs whose FULL body is already present (`<litemem-memory id="...">` from
+ *   Bootstrap/Recall/Watcher OR successful `memory_get` tool result).
+ * - `hintedSkillIds`: IDs hinted only as `<litemem-skill-summary id="...">` in fast Recall.
+ * Compaction automatically resets both sets because both derive live from active messages.
  */
-export function extractAlreadySurfacedIds(messages: readonly DshMessage[]): string[] {
-  const seen = new Set<string>();
+export function extractSurfacedMemoryIds(messages: readonly DshMessage[]): {
+  fullSurfacedIds: string[];
+  hintedSkillIds: string[];
+} {
+  const fullSeen = new Set<string>();
+  const hintSeen = new Set<string>();
+  const memoryGetCallIds = new Set<string>();
+
   for (const msg of messages) {
+    if (msg.role === "assistant" && Array.isArray(msg.content)) {
+      for (const block of msg.content) {
+        if (!block || typeof block !== "object") continue;
+        if (
+          (block.type === "tool-call" || block.type === "tool_use") &&
+          block["name"] === "memory_get" &&
+          typeof block["id"] === "string" &&
+          block["id"].trim().length > 0
+        ) {
+          memoryGetCallIds.add(block["id"].trim());
+        }
+      }
+    }
+  }
+
+  for (const msg of messages) {
+    if (msg.role === "tool") {
+      const gotId = extractMemoryGetResultId(msg, memoryGetCallIds);
+      if (gotId) fullSeen.add(gotId);
+      continue;
+    }
+
     const text = messageText(msg);
     if (!text) continue;
 
@@ -281,8 +474,37 @@ export function extractAlreadySurfacedIds(messages: readonly DshMessage[]): stri
     let m: RegExpExecArray | null;
     while ((m = MEMORY_ID_RE.exec(text)) !== null) {
       const id = (m[1] ?? "").trim();
-      if (id.length > 0) seen.add(id);
+      if (id.length > 0) fullSeen.add(id);
+    }
+
+    SKILL_SUMMARY_ID_RE.lastIndex = 0;
+    let sm: RegExpExecArray | null;
+    while ((sm = SKILL_SUMMARY_ID_RE.exec(text)) !== null) {
+      const id = (sm[1] ?? "").trim();
+      if (id.length > 0) hintSeen.add(id);
     }
   }
-  return [...seen];
+
+  return {
+    fullSurfacedIds: [...fullSeen],
+    hintedSkillIds: [...hintSeen],
+  };
+}
+
+/**
+ * Derive `already_surfaced` FULL-BODY memory IDs LIVE from the current active `messages[]`
+ * via `<litemem-memory id="...">` tags and successful `memory_get` tool results (DESIGN.md §4.2).
+ * Does NOT include `<litemem-skill-summary>` hints or `title_map` bullets so Read Watcher can
+ * still hydrate and inject the full skill body when confirmed relevant.
+ */
+export function extractAlreadySurfacedIds(messages: readonly DshMessage[]): string[] {
+  return extractSurfacedMemoryIds(messages).fullSurfacedIds;
+}
+
+/**
+ * Derive skill IDs already hinted via `<litemem-skill-summary id="...">` in active `messages[]`.
+ * Fast Recall excludes `union(fullSurfacedIds, hintedSkillIds)` so summary hints never repeat.
+ */
+export function extractSkillHintIds(messages: readonly DshMessage[]): string[] {
+  return extractSurfacedMemoryIds(messages).hintedSkillIds;
 }

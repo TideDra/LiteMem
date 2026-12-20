@@ -3370,4 +3370,318 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("renders kind='skill' badges (技能/Skill), memory_get source (读取/Get), <litemem-skill-summary> vs full reads, and supports inline Edit kind='skill'", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-ui-skill-"));
+    const dbPath = path.join(tmpDir, "litemem.db");
+    const store = new MemoryStore({
+      config: { dbPath, embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+
+    try {
+      const fullSkillContent = [
+        "# Production Rollback SOP",
+        "Always snapshot state and validate checksums before executing rollback.",
+        "",
+        "## Step 1: Drain Traffic",
+        "Run `kubectl drain --ignore-daemonsets --delete-emptydir-data` on target pool and wait for active connections to reach zero.",
+        "",
+        "## Step 2: Revert Release",
+        "Execute `helm rollback prod-api --wait --timeout 5m` and verify `/healthz` returns 200 across all replicas.",
+      ].join("\n");
+      assert.ok(fullSkillContent.length > 320);
+
+      const created = await store.create({
+        kind: "skill",
+        scope: "repo:/work/prod",
+        pinned: true,
+        origin: "user",
+        title: "Production Rollback SOP",
+        applies_when: "rolling back production release",
+        keywords: "production rollback helm kubectl",
+        content: fullSkillContent,
+        force: true,
+      });
+      const skillId = created.memory!.id;
+
+      const llm = createScriptedLlm(() => textStopChunks("ok"));
+      const host = createMockHost({ llm, withConnection: true, useCordisInject: true });
+      const client = new LiteMemClient({ baseUrl: srv.url, timeoutMs: 5_000 });
+      let clock = 1_760_000_000_000;
+      const adapter = new LiteMemDshAdapter(
+        host.ctx,
+        {
+          baseUrl: srv.url,
+          activityStorePath: null,
+          idleFlushMs: 0,
+          writeThrottleUserTurns: 99,
+          now: () => (clock += 100),
+        },
+        client,
+      );
+      adapter.mount();
+
+      const activityRoute = host.registeredRoutes.get(LITEMEM_SESSION_ACTIVITY_PATH)!;
+      const memoryRoute = host.registeredRoutes.get(LITEMEM_MEMORY_ITEM_PATH)!;
+
+      const { session, agent } = createMockSession("sess-ui-skill", "/work/prod");
+      host.emitSessionEvent(session, { type: "turn/start", data: { turn: 1 } });
+
+      // 1. Trigger Recall (returns <litemem-skill-summary>) + Main Agent calls memory_get(skillId)
+      const userPrompt = makeUserMessage("Run the production rollback SOP helm kubectl", "u1");
+      const decision = await host.runPreStep({
+        agent,
+        messages: [userPrompt],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+      });
+      assert.equal(decision.kind, "enter");
+      const recallBlockText = decision.messages[1]!.content
+        .filter((b): b is { type: "text"; text: string } => b.type === "text")
+        .map((b) => b.text)
+        .join("\n");
+      assert.ok(recallBlockText.includes("<litemem-skill-summary"));
+
+      const getTool = host.registeredTools.get("memory_get")!;
+      const getOut = (await getTool.execute({ id: skillId }, { agent })) as {
+        found: boolean;
+        memory: { id: string; content: string };
+      };
+      assert.equal(getOut.found, true);
+      assert.equal(getOut.memory.content, fullSkillContent);
+
+      // Verify Host session-activity recorded BOTH recall (summary) and memory_get (full)
+      const actRes = await activityRoute.fetch(
+        new Request(`http://localhost${LITEMEM_SESSION_ACTIVITY_PATH}?sessionId=sess-ui-skill`),
+      );
+      const actBody = (await actRes.json()) as SessionMemoryActivityResponse;
+      assert.ok(
+        actBody.turns[0]!.reads.some(
+          (r) => r.source === "recall" && r.id === skillId && r.contentMode === "summary",
+        ),
+      );
+      assert.ok(
+        actBody.turns[0]!.reads.some(
+          (r) =>
+            r.source === "memory_get" &&
+            r.id === skillId &&
+            r.contentMode === "full" &&
+            r.content === fullSkillContent,
+        ),
+      );
+
+      // 2. Verify client.js extractTurnChatActivity parses <litemem-skill-summary> AND memory_get tool results
+      const { ReactStub, renderTree, unmount } = createMiniReact();
+      const { mod } = loadClientModule(ReactStub);
+      const disposePlugin = mod.apply({
+        slots: {
+          inject(_slotName: string, factory: () => () => void) {
+            return factory();
+          },
+          register() {
+            return () => {};
+          },
+        },
+        inject(services: string[], cb: (scope: any) => any) {
+          if (services.includes("locale")) {
+            const cleanup = cb({
+              get: () => ({
+                getSnapshot: () => ({ active: "zh-CN" }),
+                subscribe: () => () => {},
+              }),
+            });
+            return { dispose: () => cleanup?.() };
+          }
+          return { dispose: () => {} };
+        },
+      });
+
+      const bootText = renderBootstrapBlock(
+        {
+          scope: "repo:/work/prod",
+          preferences: [],
+          title_map: [
+            {
+              id: skillId,
+              kind: "skill",
+              scope: "repo:/work/prod",
+              title: "Production Rollback SOP",
+              applies_when: "rolling back production release",
+              source_session: "",
+              updated_at: clock,
+            },
+          ],
+          included_ids: [],
+          title_map_ids: [skillId],
+          estimated_tokens: 40,
+          truncated: false,
+        },
+        clock,
+      )!;
+      assert.ok(bootText.includes(`- [skill] (id=${skillId}`));
+
+      const nodes = new Map<string, any>([
+        [
+          "t1:boot",
+          {
+            kind: "context",
+            location: { kind: "step", turn: { turn: 1 }, step: 0 },
+            data: {
+              kind: "context",
+              time: clock,
+              source: { kind: "litemem-memory", stage: "bootstrap" },
+              content: [{ type: "text", text: bootText }],
+            },
+          },
+        ],
+        [
+          "t1:recall",
+          {
+            kind: "context",
+            location: { kind: "step", turn: { turn: 1 }, step: 1 },
+            data: {
+              kind: "context",
+              time: clock + 5,
+              source: { kind: "litemem-memory", stage: "recall" },
+              content: [{ type: "text", text: recallBlockText }],
+            },
+          },
+        ],
+        [
+          "t1:tool-get",
+          {
+            kind: "tool-call",
+            location: { kind: "step", turn: { turn: 1 }, step: 2 },
+            data: {
+              root: {
+                kind: "tool-result",
+                name: "memory_get",
+                isError: false,
+                call: { name: "memory_get", argsRaw: JSON.stringify({ id: skillId }) },
+                content: [{ type: "text", text: JSON.stringify(getOut) }],
+              },
+            },
+          },
+        ],
+        [
+          "t1:tail",
+          {
+            kind: "turn-tail",
+            location: { kind: "turn", turn: { turn: 1 } },
+            data: { turn: 1, time: clock + 10 },
+          },
+        ],
+      ]);
+      const snapshot = {
+        order: [...nodes.keys()],
+        nodes,
+        timeline: { turnOrder: [1] },
+        locations: {
+          getTurn(t: number) {
+            return t === 1 ? ["t1:boot", "t1:recall", "t1:tool-get", "t1:tail"] : [];
+          },
+        },
+      };
+      const extracted = mod._internals.extractTurnChatActivity(snapshot, 1);
+      assert.equal(extracted.reads.length, 3);
+      assert.equal(extracted.reads[0].source, "bootstrap");
+      assert.equal(extracted.reads[0].kind, "skill");
+      assert.equal(extracted.reads[0].id, skillId);
+      assert.equal(extracted.reads[0].isTitleMap, true);
+      assert.equal(extracted.reads[1].source, "recall");
+      assert.equal(extracted.reads[1].kind, "skill");
+      assert.equal(extracted.reads[1].contentMode, "summary");
+      assert.equal(extracted.reads[2].source, "memory_get");
+      assert.equal(extracted.reads[2].kind, "skill");
+      assert.equal(extracted.reads[2].contentMode, "full");
+      assert.equal(extracted.reads[2].content, fullSkillContent);
+
+      // 3. Render TurnMemoryTail and verify ZH badges (`技能`, `读取`, `摘要`) + inline Edit `skill` option
+      const useChat = (selector: (snap: any) => any) => selector(snapshot);
+      const uiStore = mod._internals.createSessionActivityStore({
+        eventSourceImpl: null,
+        fetchImpl: async (url: string, init?: RequestInit) => {
+          if (url.startsWith(LITEMEM_MEMORY_ITEM_PATH)) {
+            return memoryRoute.fetch(new Request(`http://localhost${url}`, init));
+          }
+          return activityRoute.fetch(new Request(`http://localhost${url}`, init));
+        },
+      });
+      const TailComp = mod._internals.createTurnMemoryTailComponent(uiStore);
+      const props = { sessionId: "sess-ui-skill", turn: { turn: 1 }, seq: 1, useChat };
+
+      renderTree(TailComp, props);
+      await uiStore.refresh("sess-ui-skill", { force: true });
+      let tree = renderTree(TailComp, props);
+
+      const pillBtn = findAllNodes(
+        tree,
+        (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-trigger"),
+      )[0];
+      pillBtn.props.onClick();
+      tree = renderTree(TailComp, props);
+
+      const renderedText = collectText(tree);
+      assert.ok(renderedText.includes("技能"), "UI must render ZH skill badge 技能");
+      assert.ok(renderedText.includes("读取"), "UI must render ZH memory_get source badge 读取");
+      assert.ok(renderedText.includes("摘要"), "UI must render summary badge 摘要 for skill summary hit");
+
+      // Expand the memory_get row and click Edit to verify `<option value="skill">` + Host PATCH kind='skill'
+      const rowBtns = findAllNodes(
+        tree,
+        (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-row"),
+      );
+      rowBtns[rowBtns.length - 1].props.onClick();
+      tree = renderTree(TailComp, props);
+
+      const editBtn = findAllNodes(
+        tree,
+        (n) => n.type === "button" && collectText(n) === "编辑",
+      )[0];
+      assert.ok(editBtn, "Edit button must appear when expanding skill row");
+      editBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 20));
+      tree = renderTree(TailComp, props);
+
+      const kindSelect = findAllNodes(
+        tree,
+        (n) => n.type === "select" && n.props?.name === "kind",
+      )[0];
+      assert.ok(kindSelect, "Inline Edit must render kind selector");
+      assert.equal(kindSelect.props.value, "skill");
+      const optionValues = findAllNodes(kindSelect, (n) => n.type === "option").map(
+        (o) => o.props?.value,
+      );
+      assert.deepEqual(optionValues, ["preference", "experience", "fact", "skill"]);
+
+      // Verify Host PATCH /api/local/litemem-memory/memory accepts kind='skill'
+      const latest = store.getById(skillId)!;
+      const patchRes = await memoryRoute.fetch(
+        new Request(`http://localhost${LITEMEM_MEMORY_ITEM_PATH}`, {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            id: skillId,
+            kind: "skill",
+            title: "Production Rollback SOP (Updated)",
+            expected_updated_at: latest.updated_at,
+          }),
+        }),
+      );
+      assert.equal(patchRes.status, 200);
+      assert.equal(store.getById(skillId)?.title, "Production Rollback SOP (Updated)");
+      assert.equal(store.getById(skillId)?.kind, "skill");
+
+      unmount();
+      uiStore.disposeAll();
+      disposePlugin();
+      adapter.dispose();
+    } finally {
+      await srv.close();
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

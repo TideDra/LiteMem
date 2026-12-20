@@ -10,6 +10,7 @@ import {
   type DshToolDefinition,
   type DshToolRunContext,
   type DshToolSchema,
+  type MemoryRecord,
   type SearchParams,
   type SearchResponse,
   type UpdateParams,
@@ -25,12 +26,12 @@ const LITEMEM_TOOL_NAME_SET = new Set<string>([...LITEMEM_TOOL_NAMES, SESSION_SE
 
 /**
  * Strict 3-Role Single-Writer Tool Gate per DESIGN.md §4.1:
- * - `main`: allows `memory_search` + `session_search` + `trigger_memory_update` + all host dev tools;
+ * - `main`: allows `memory_search` + `memory_get` + `session_search` + `trigger_memory_update` + all host dev tools;
  *   HARD-DENIES `memory_create`, `memory_update`, `memory_delete` and guides Main Agent
  *   to invoke `trigger_memory_update`.
- * - `fork_read_watcher`: allows ONLY `memory_search`; HARD-DENIES `session_search`, all write tools,
- *   `trigger_memory_update`, and every host dev tool.
- * - `fork_write_extractor`: allows ONLY `memory_search`, `memory_create`,
+ * - `fork_read_watcher`: allows ONLY `memory_search` and `memory_get`; HARD-DENIES `session_search`,
+ *   all write tools, `trigger_memory_update`, and every host dev tool.
+ * - `fork_write_extractor`: allows ONLY `memory_search`, `memory_get`, `memory_create`,
  *   `memory_update`, `memory_delete`; HARD-DENIES `session_search`, `trigger_memory_update`, and every
  *   host dev tool.
  */
@@ -52,20 +53,21 @@ export function evaluateToolAccess(role: AdapterRole, toolName: string): ToolAcc
   }
 
   if (role === "fork_read_watcher") {
-    if (toolName === "memory_search") {
+    if (toolName === "memory_search" || toolName === "memory_get") {
       return { allowed: true };
     }
     return {
       allowed: false,
       reason:
         `Read-only Fork Read Watcher policy: tool '${toolName}' is forbidden. ` +
-        `Only 'memory_search' is permitted; finish by returning JSON {"selected_ids":[...]}.`,
+        `Only 'memory_search' and 'memory_get' are permitted; finish by returning JSON {"selected_ids":[...]}.`,
     };
   }
 
   // role === "fork_write_extractor"
   if (
     toolName === "memory_search" ||
+    toolName === "memory_get" ||
     toolName === "memory_create" ||
     toolName === "memory_update" ||
     toolName === "memory_delete"
@@ -77,14 +79,14 @@ export function evaluateToolAccess(role: AdapterRole, toolName: string): ToolAcc
       allowed: false,
       reason:
         `Fork Write Extractor cannot call 'trigger_memory_update' recursively. ` +
-        `Use memory_search, memory_create, memory_update, or memory_delete directly.`,
+        `Use memory_search, memory_get, memory_create, memory_update, or memory_delete directly.`,
     };
   }
   return {
     allowed: false,
     reason:
       `Fork Write Extractor policy: host tool '${toolName}' is forbidden. ` +
-      `Only memory_search, memory_create, memory_update, and memory_delete are permitted.`,
+      `Only memory_search, memory_get, memory_create, memory_update, and memory_delete are permitted.`,
   };
 }
 
@@ -93,23 +95,24 @@ export function isLiteMemToolName(name: string): boolean {
 }
 
 /**
- * Compact 5-tool schemas (~420 tokens total) registered identically across the
+ * Compact unified LiteMem tool schemas registered identically across the
  * entire session so Main Agent and all Forks share 100% byte-identical `tools[]`.
+ * (Exported as `UNIFIED_FIVE_TOOL_SCHEMAS` for backward compatibility; now includes `memory_get`.)
  */
 export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
   {
     name: "memory_search",
     description:
-      "Search personal memories (hybrid BM25 + vector RRF). Supports single query or queries[].",
+      "Search memories (hybrid BM25+vector). Returns content_mode ('full'|'summary'); call memory_get(id) for summary skills.",
     parameters: {
       type: "object",
       properties: {
         query: { type: "string", description: "Search query." },
         queries: { type: "array", items: { type: "string" }, description: "Batch queries." },
-        scope: { type: "string", description: "Target scope ('global' or 'repo:<canonical>')." },
+        scope: { type: "string", description: "Scope ('global' or 'repo:<canonical>')." },
         kinds: {
           type: "array",
-          items: { type: "string", enum: ["preference", "experience", "fact"] },
+          items: { type: "string", enum: ["preference", "experience", "fact", "skill"] },
         },
         exclude_ids: { type: "array", items: { type: "string" } },
         limit: { type: "integer", minimum: 1, maximum: 50 },
@@ -119,9 +122,22 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
     },
   },
   {
+    name: "memory_get",
+    description:
+      "Fetch full untruncated memory by ID (use for summary skills or title_map IDs before reading/updating).",
+    parameters: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string", description: "Memory ID." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "trigger_memory_update",
     description:
-      "Request the background Fork Write Extractor to persist or update durable user preferences, experiences, or facts from this conversation.",
+      "Request background Write Extractor to persist/update durable preferences, experiences, facts, or skills.",
     parameters: {
       type: "object",
       properties: {},
@@ -131,12 +147,12 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
   {
     name: "memory_create",
     description:
-      "Create a memory (Fork Write Extractor only; Main Agent must use trigger_memory_update).",
+      "Create a memory (Write Extractor only; Main must use trigger_memory_update).",
     parameters: {
       type: "object",
       required: ["kind", "title", "content"],
       properties: {
-        kind: { type: "string", enum: ["preference", "experience", "fact"] },
+        kind: { type: "string", enum: ["preference", "experience", "fact", "skill"] },
         scope: { type: "string" },
         title: { type: "string" },
         applies_when: { type: "string" },
@@ -146,7 +162,7 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
         pinned: {
           type: "boolean",
           description:
-            "Default false (omit or set false for ordinary memories). Set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every session bootstrap; keep scenario-specific global preferences false for on-demand recall.",
+            "Default false. Set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines (keep scenario-specific global preferences false); for skill, true pins 1-line title only.",
         },
         reason: { type: "string" },
         force: { type: "boolean" },
@@ -157,13 +173,13 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
   {
     name: "memory_update",
     description:
-      "Update a memory and optionally supersede duplicates via replaces[] (Fork Write Extractor only).",
+      "Update a memory and optionally supersede duplicates via replaces[] (Write Extractor only).",
     parameters: {
       type: "object",
       required: ["id"],
       properties: {
         id: { type: "string" },
-        kind: { type: "string", enum: ["preference", "experience", "fact"] },
+        kind: { type: "string", enum: ["preference", "experience", "fact", "skill"] },
         scope: { type: "string" },
         title: { type: "string" },
         applies_when: { type: "string" },
@@ -173,14 +189,14 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
         pinned: {
           type: "boolean",
           description:
-            "Default false (omit unless changing). Set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines that belong in every session bootstrap; keep scenario-specific global preferences false for on-demand recall.",
+            "Default false. Set true ONLY for unconditional strong user preferences or explicit must-follow requirements/redlines (keep scenario-specific global preferences false); for skill, true pins 1-line title only.",
         },
         reason: { type: "string" },
         replaces: { type: "array", items: { type: "string" } },
         expected_updated_at: {
           type: "number",
           description:
-            "Optimistic concurrency timestamp (updated_at) from memory_search. Returns CONFLICT with latest 'current' record if modified concurrently.",
+            "CAS updated_at from memory_search/memory_get; returns CONFLICT with current on concurrent edit.",
         },
       },
       additionalProperties: false,
@@ -189,7 +205,7 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
   {
     name: "memory_delete",
     description:
-      "Soft-delete an obsolete or incorrect memory (Fork Write Extractor only).",
+      "Soft-delete an obsolete memory (Write Extractor only).",
     parameters: {
       type: "object",
       required: ["id"],
@@ -199,7 +215,7 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = [
         expected_updated_at: {
           type: "number",
           description:
-            "Optimistic concurrency timestamp (updated_at) from memory_search. Returns CONFLICT with latest 'current' record if modified concurrently.",
+            "CAS updated_at from memory_search/memory_get; returns CONFLICT with current on concurrent edit.",
         },
       },
       additionalProperties: false,
@@ -297,6 +313,11 @@ export interface MainToolHandlers {
     params: SearchParams,
     result: SearchResponse,
   ) => void;
+  onMemoryGetResult?: (
+    exec: DshToolRunContext,
+    id: string,
+    memory: MemoryRecord,
+  ) => void;
   onSessionSearch?: (
     params: SessionSearchParams,
     exec: DshToolRunContext,
@@ -363,6 +384,52 @@ export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinit
     },
   };
 
+  const memoryGetTool: DshToolDefinition = {
+    ...schemaOf("memory_get"),
+    environment: "independent",
+    timeoutMs: 10_000,
+    isConcurrencySafe: () => true,
+    output: { schema: GENERIC_OBJECT_OUTPUT_SCHEMA, render: jsonTextRender },
+    async execute(args: unknown, exec: DshToolRunContext): Promise<unknown> {
+      const obj =
+        args && typeof args === "object" && !Array.isArray(args)
+          ? (args as Record<string, unknown>)
+          : {};
+      const id = typeof obj["id"] === "string" ? obj["id"].trim() : "";
+      if (id.length === 0) {
+        throw new Error('Field "id" must be a non-empty string');
+      }
+      try {
+        const res = await handlers.client.getMemory(id, exec.signal);
+        if (res?.memory) {
+          if (res.memory.status !== "active") {
+            return {
+              found: false,
+              status: res.memory.status,
+              ...(res.memory.superseded_by ? { superseded_by: res.memory.superseded_by } : {}),
+              memory: null,
+            };
+          }
+          try {
+            handlers.onMemoryGetResult?.(exec, id, res.memory);
+          } catch {
+            // Activity tracking must never disrupt tool execution.
+          }
+          return { found: true, memory: res.memory };
+        }
+        return { found: false, memory: null };
+      } catch (err) {
+        if (
+          err instanceof LiteMemClientError &&
+          (err.code === "NOT_FOUND" || err.statusCode === 404)
+        ) {
+          return { found: false, memory: null };
+        }
+        throw err;
+      }
+    },
+  };
+
   const triggerUpdateTool: DshToolDefinition = {
     ...schemaOf("trigger_memory_update"),
     environment: "independent",
@@ -418,6 +485,7 @@ export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinit
 
   const tools: DshToolDefinition[] = [
     memorySearchTool,
+    memoryGetTool,
     triggerUpdateTool,
     makeMainDeniedWriteTool("memory_create"),
     makeMainDeniedWriteTool("memory_update"),
@@ -516,6 +584,44 @@ export async function executeLiteMemForkTool(params: {
         };
         const value = await params.client.search(searchParams, reqOpts);
         return { ok: true, value };
+      }
+
+      case "memory_get": {
+        const id = typeof obj["id"] === "string" ? obj["id"].trim() : "";
+        if (id.length === 0) {
+          return {
+            ok: false,
+            error: 'Field "id" must be a non-empty string',
+            errorCode: "INVALID_FIELD",
+            statusCode: 400,
+          };
+        }
+        try {
+          const res = await params.client.getMemory(id, reqOpts);
+          if (!res?.memory) {
+            return { ok: true, value: { found: false, memory: null } };
+          }
+          if (res.memory.status !== "active") {
+            return {
+              ok: true,
+              value: {
+                found: false,
+                status: res.memory.status,
+                ...(res.memory.superseded_by ? { superseded_by: res.memory.superseded_by } : {}),
+                memory: null,
+              },
+            };
+          }
+          return { ok: true, value: { found: true, memory: res.memory } };
+        } catch (err) {
+          if (
+            err instanceof LiteMemClientError &&
+            (err.code === "NOT_FOUND" || err.statusCode === 404)
+          ) {
+            return { ok: true, value: { found: false, memory: null } };
+          }
+          throw err;
+        }
       }
 
       case "memory_create": {

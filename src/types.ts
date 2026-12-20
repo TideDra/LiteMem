@@ -1,10 +1,16 @@
-export type MemoryKind = "preference" | "experience" | "fact";
+export type MemoryKind = "preference" | "experience" | "fact" | "skill";
 export type MemoryOrigin = "user" | "agent";
 export type MemoryStatus = "active" | "superseded" | "deleted";
 export type RevisionAction = "create" | "update" | "supersede" | "delete";
 export type RetrievalMode = "hybrid" | "bm25_only";
+export type ContentMode = "full" | "summary";
 
-export const MEMORY_KINDS: readonly MemoryKind[] = ["preference", "experience", "fact"] as const;
+export const MEMORY_KINDS: readonly MemoryKind[] = [
+  "preference",
+  "experience",
+  "fact",
+  "skill",
+] as const;
 export const MEMORY_ORIGINS: readonly MemoryOrigin[] = ["user", "agent"] as const;
 export const MEMORY_STATUSES: readonly MemoryStatus[] = ["active", "superseded", "deleted"] as const;
 
@@ -72,6 +78,10 @@ export interface SearchResultItem {
   bm25_score: number | null;
   vector_score: number | null;
   channels: Array<"bm25" | "vector">;
+  content_mode: ContentMode;
+  truncated: boolean;
+  total_chars?: number;
+  sections?: string[];
 }
 
 export interface SearchResponse {

@@ -2,11 +2,23 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { resolveConfig } from "../src/config.ts";
-import { blobToFloat32, normalizeVector, type EmbeddingProvider } from "../src/embedding.ts";
+import {
+  blobToFloat32,
+  float32ToBlob,
+  formatEmbeddingInput,
+  normalizeVector,
+  type EmbeddingProvider,
+} from "../src/embedding.ts";
 import { computeContentHash } from "../src/id.ts";
-import { LiteMemError, MemoryStore } from "../src/store.ts";
+import {
+  extractMarkdownSections,
+  LiteMemError,
+  MemoryStore,
+  SKILL_SUMMARY_PREVIEW_CHARS,
+} from "../src/store.ts";
 
 /**
  * Deterministic semantic-axis mock embedding provider for unit testing vector search,
@@ -74,7 +86,7 @@ function makeTempDbPath(): { dir: string; dbPath: string } {
 }
 
 describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search", () => {
-  it("initializes exact 4 SQLite tables, WAL mode, foreign_keys, and user_version=1", () => {
+  it("initializes exact 4 SQLite tables, WAL mode, foreign_keys, and user_version=2", () => {
     const { dir, dbPath } = makeTempDbPath();
     const store = new MemoryStore({
       config: { dbPath, embedding: { enabled: false } },
@@ -97,7 +109,7 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
       assert.equal(fk.foreign_keys, 1);
 
       const uv = store.db.prepare("PRAGMA user_version").get() as { user_version: number };
-      assert.equal(uv.user_version, 1);
+      assert.equal(uv.user_version, 2);
     } finally {
       store.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -2045,6 +2057,885 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
       assert.ok(bootMin.estimated_tokens <= 50);
     } finally {
       overflowStore.close();
+    }
+  });
+
+  it("migrates a real v1 SQLite database atomically and idempotently to v2 preserving all 4 tables, superseded_by, embeddings, revisions, and FTS5", async () => {
+    const { dir, dbPath } = makeTempDbPath();
+
+    // 1. Construct a real schema v1 database directly via node:sqlite
+    const v1 = new DatabaseSync(dbPath, { enableForeignKeyConstraints: true });
+    v1.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE memories (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('preference', 'experience', 'fact')),
+        scope TEXT NOT NULL DEFAULT 'global',
+        title TEXT NOT NULL,
+        applies_when TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        keywords TEXT NOT NULL DEFAULT '',
+        origin TEXT NOT NULL DEFAULT 'agent' CHECK (origin IN ('user', 'agent')),
+        pinned INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'deleted')),
+        superseded_by TEXT REFERENCES memories(id),
+        content_hash TEXT NOT NULL,
+        source_session TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_confirmed_at INTEGER NOT NULL
+      );
+      CREATE INDEX idx_memories_active_lookup
+        ON memories (status, scope, kind, pinned DESC, updated_at DESC);
+      CREATE INDEX idx_memories_active_hash
+        ON memories (content_hash) WHERE status = 'active';
+      CREATE VIRTUAL TABLE memories_fts USING fts5(
+        memory_id UNINDEXED,
+        scope UNINDEXED,
+        kind UNINDEXED,
+        title_tokens,
+        keyword_tokens,
+        body_tokens,
+        tokenize = 'unicode61 remove_diacritics 2'
+      );
+      CREATE TABLE memory_embeddings (
+        memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+        model TEXT NOT NULL,
+        dim INTEGER NOT NULL,
+        vector BLOB NOT NULL,
+        content_hash TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE memory_revisions (
+        rev_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        memory_id TEXT NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('create', 'update', 'supersede', 'delete')),
+        prev_snapshot TEXT,
+        reason TEXT,
+        source_session TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX idx_memory_revisions_memory_id
+        ON memory_revisions (memory_id, rev_id DESC);
+      CREATE INDEX idx_memory_revisions_source_session
+        ON memory_revisions (source_session, rev_id DESC);
+      PRAGMA user_version = 1;
+    `);
+
+    const vecPref = normalizeVector([1, 0, 0, 0, 0, 0, 0, 0]);
+    const vecExp = normalizeVector([0, 1, 0, 0, 0, 0, 0, 0]);
+    const insertMem = v1.prepare(`
+      INSERT INTO memories (
+        id, kind, scope, title, applies_when, content, keywords,
+        origin, pinned, status, superseded_by, content_hash,
+        source_session, created_at, updated_at, last_confirmed_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    insertMem.run(
+      "m_pref_1",
+      "preference",
+      "global",
+      "Prefer SQLite WAL",
+      "creating local DBs",
+      "Always enable WAL mode for concurrent reads.",
+      "sqlite wal",
+      "user",
+      1,
+      "active",
+      null,
+      computeContentHash("Prefer SQLite WAL", "creating local DBs", "Always enable WAL mode for concurrent reads."),
+      "sess-v1",
+      1700000001,
+      1700000002,
+      1700000003,
+    );
+    insertMem.run(
+      "m_exp_new",
+      "experience",
+      "repo:litemem",
+      "FTS5 tokenizing fix",
+      "searching CJK text",
+      "Use sliding bigrams for CJK runs in FTS5.",
+      "fts5 cjk bigrams",
+      "agent",
+      0,
+      "active",
+      null,
+      computeContentHash("FTS5 tokenizing fix", "searching CJK text", "Use sliding bigrams for CJK runs in FTS5."),
+      "sess-v1",
+      1700000010,
+      1700000020,
+      1700000030,
+    );
+    insertMem.run(
+      "m_exp_old",
+      "experience",
+      "repo:litemem",
+      "Old FTS5 note",
+      "searching text",
+      "Legacy FTS note replaced by bigram fix.",
+      "fts5",
+      "agent",
+      0,
+      "superseded",
+      "m_exp_new",
+      computeContentHash("Old FTS5 note", "searching text", "Legacy FTS note replaced by bigram fix."),
+      "sess-v1",
+      1700000004,
+      1700000019,
+      1700000004,
+    );
+    insertMem.run(
+      "m_fact_del",
+      "fact",
+      "repo:litemem",
+      "Deleted fact",
+      "",
+      "Deprecated endpoint info.",
+      "deprecated",
+      "agent",
+      0,
+      "deleted",
+      null,
+      computeContentHash("Deleted fact", "", "Deprecated endpoint info."),
+      "sess-v1",
+      1700000005,
+      1700000025,
+      1700000005,
+    );
+
+    const insertEmb = v1.prepare(`
+      INSERT INTO memory_embeddings (memory_id, model, dim, vector, content_hash, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    insertEmb.run("m_pref_1", "mock-embed-v1", 8, float32ToBlob(vecPref), "h_pref_1", 1700000002);
+    insertEmb.run("m_exp_new", "mock-embed-v1", 8, float32ToBlob(vecExp), "h_exp_new", 1700000020);
+
+    const insertFts = v1.prepare(`
+      INSERT INTO memories_fts (memory_id, scope, kind, title_tokens, keyword_tokens, body_tokens)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    insertFts.run("m_pref_1", "global", "preference", "prefer sqlite wal", "sqlite wal", "always enable wal mode");
+    insertFts.run("m_exp_new", "repo:litemem", "experience", "fts5 tokenizing fix", "fts5 cjk bigrams", "sliding bigrams cjk");
+
+    const insertRev = v1.prepare(`
+      INSERT INTO memory_revisions (memory_id, action, prev_snapshot, reason, source_session, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    insertRev.run("m_pref_1", "create", null, "initial", "sess-v1", 1700000001);
+    insertRev.run("m_exp_old", "supersede", JSON.stringify({ id: "m_exp_old", title: "Old FTS5 note" }), "replaced", "sess-v1", 1700000019);
+
+    // Confirm v1 schema rejects kind='skill' BEFORE migration
+    assert.throws(() => {
+      insertMem.run(
+        "m_skill_reject",
+        "skill",
+        "global",
+        "Blocked",
+        "",
+        "Should fail on v1 CHECK constraint",
+        "",
+        "agent",
+        0,
+        "active",
+        null,
+        "hash",
+        "",
+        1700000099,
+        1700000099,
+        1700000099,
+      );
+    }, /CHECK constraint failed/i);
+    v1.close();
+
+    // 2. Open with MemoryStore -> triggers lossless v1 -> v2 migration
+    const store = new MemoryStore({
+      config: { dbPath },
+      embeddingProvider: new MockEmbeddingProvider(),
+    });
+    try {
+      const uv = store.db.prepare("PRAGMA user_version").get() as { user_version: number };
+      assert.equal(uv.user_version, 2);
+
+      const fk = store.db.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number };
+      assert.equal(fk.foreign_keys, 1);
+
+      const fkCheck = store.db.prepare("PRAGMA foreign_key_check").all();
+      assert.deepEqual(fkCheck, []);
+
+      const tables = store.db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'memories_fts_%' ORDER BY name",
+        )
+        .all() as Array<{ name: string }>;
+      assert.deepEqual(
+        tables.map((t) => t.name),
+        ["memories", "memories_fts", "memory_embeddings", "memory_revisions"],
+      );
+
+      const indexes = store.db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'memories' AND name LIKE 'idx_%' ORDER BY name")
+        .all() as Array<{ name: string }>;
+      assert.deepEqual(
+        indexes.map((i) => i.name),
+        ["idx_memories_active_hash", "idx_memories_active_lookup"],
+      );
+
+      // Verify all memories rows, timestamps, statuses, and superseded_by links preserved verbatim
+      const pref = store.getById("m_pref_1");
+      assert.ok(pref);
+      assert.equal(pref.created_at, 1700000001);
+      assert.equal(pref.updated_at, 1700000002);
+      assert.equal(pref.last_confirmed_at, 1700000003);
+      assert.equal(pref.pinned, true);
+      assert.equal(pref.origin, "user");
+
+      const oldExp = store.getById("m_exp_old");
+      assert.ok(oldExp);
+      assert.equal(oldExp.status, "superseded");
+      assert.equal(oldExp.superseded_by, "m_exp_new");
+
+      const delFact = store.getById("m_fact_del");
+      assert.ok(delFact);
+      assert.equal(delFact.status, "deleted");
+
+      // CRITICAL: memory_embeddings MUST NOT have been cascade-deleted during rebuild!
+      const embCount = store.db
+        .prepare("SELECT COUNT(*) AS c FROM memory_embeddings")
+        .get() as { c: number };
+      assert.equal(Number(embCount.c), 2);
+      assert.equal(store.vectorCache.size, 2);
+      assert.ok(store.vectorCache.get("m_pref_1"));
+      assert.ok(store.vectorCache.get("m_exp_new"));
+
+      // Verify memory_revisions preserved verbatim
+      const revCount = store.db
+        .prepare("SELECT COUNT(*) AS c FROM memory_revisions")
+        .get() as { c: number };
+      assert.equal(Number(revCount.c), 2);
+
+      // Verify memories_fts preserved & searchable
+      const ftsHit = await store.search({ query: "sliding bigrams", scope: "repo:litemem" });
+      assert.ok(ftsHit.results.some((r) => r.memory.id === "m_exp_new"));
+
+      // Verify kind='skill' now succeeds cleanly
+      const skillCreated = await store.create({
+        kind: "skill",
+        scope: "repo:litemem",
+        title: "SQLite Migration Runbook",
+        applies_when: "upgrading schema version",
+        content: "# Migration\n## Backup\nRun sqlite3 .backup before altering tables.",
+        keywords: "sqlite migration backup",
+        force: true,
+      });
+      assert.equal(skillCreated.status, "created");
+      assert.equal(skillCreated.memory!.kind, "skill");
+
+      // Verify FK constraints still actively enforced after rebuild (both self-FK and ON DELETE CASCADE)
+      assert.throws(() => {
+        store.db
+          .prepare(
+            `INSERT INTO memories (
+              id, kind, scope, title, applies_when, content, keywords,
+              origin, pinned, status, superseded_by, content_hash,
+              source_session, created_at, updated_at, last_confirmed_at
+            ) VALUES ('bad_fk', 'fact', 'global', 'Bad', '', 'x', '', 'agent', 0, 'superseded', 'nonexistent_id', 'h', '', 1, 1, 1)`,
+          )
+          .run();
+      }, /FOREIGN KEY constraint failed/i);
+
+      // Verify ON DELETE CASCADE from memories -> memory_embeddings is still wired properly
+      const tempId = skillCreated.memory!.id;
+      const embBefore = store.db
+        .prepare("SELECT COUNT(*) AS c FROM memory_embeddings WHERE memory_id = ?")
+        .get(tempId) as { c: number };
+      assert.equal(Number(embBefore.c), 1);
+      store.db.prepare("DELETE FROM memories WHERE id = ?").run(tempId);
+      const embAfter = store.db
+        .prepare("SELECT COUNT(*) AS c FROM memory_embeddings WHERE memory_id = ?")
+        .get(tempId) as { c: number };
+      assert.equal(Number(embAfter.c), 0);
+    } finally {
+      store.close();
+    }
+
+    // 3. Reopen migrated DB to verify idempotency
+    const reopened = new MemoryStore({
+      config: { dbPath },
+      embeddingProvider: new MockEmbeddingProvider(),
+    });
+    try {
+      const uv = reopened.db.prepare("PRAGMA user_version").get() as { user_version: number };
+      assert.equal(uv.user_version, 2);
+      assert.equal(reopened.vectorCache.size, 2);
+      assert.ok(reopened.getById("m_pref_1"));
+      assert.equal(reopened.getById("m_exp_old")?.superseded_by, "m_exp_new");
+    } finally {
+      reopened.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts markdown sections accurately and uses heading-focused embedding for skills while keeping full-body BM25", async () => {
+    const mdWithFences = [
+      "# Primary Runbook",
+      "Intro line.",
+      "## Step 1: Preflight ##",
+      "```bash",
+      "# bash comment inside backtick fence MUST be ignored",
+      "## not a heading",
+      "```",
+      "### Substep A",
+      "#### Level 4 heading MUST be ignored",
+      "~~~python",
+      "# python comment inside tilde fence MUST be ignored",
+      "~~~",
+      "## Step 1: Preflight", // duplicate -> deduplicated
+      "   ## Indented Heading",
+      "    # Four-space indented code block MUST be ignored",
+      ...Array.from({ length: 25 }, (_, i) => `### Extra Section ${i + 1}`),
+    ].join("\n");
+
+    const sections = extractMarkdownSections(mdWithFences);
+    assert.equal(sections.length, 20, "Sections must be capped at 20");
+    assert.deepEqual(sections.slice(0, 4), [
+      "Primary Runbook",
+      "Step 1: Preflight",
+      "Substep A",
+      "Indented Heading",
+    ]);
+    assert.ok(!sections.some((s) => s.includes("bash comment")));
+    assert.ok(!sections.some((s) => s.includes("python comment")));
+    assert.ok(!sections.some((s) => s.includes("Level 4")));
+    assert.ok(!sections.some((s) => s.includes("Four-space")));
+
+    // Capture exact text sent to EmbeddingProvider
+    const recordedEmbedInputs: string[] = [];
+    const baseMock = new MockEmbeddingProvider();
+    const recordingEmbedder: EmbeddingProvider = {
+      enabled: true,
+      model: baseMock.model,
+      async embed(texts: string[]): Promise<Float32Array[]> {
+        recordedEmbedInputs.push(...texts);
+        return baseMock.embed(texts);
+      },
+    };
+
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:" },
+      embeddingProvider: recordingEmbedder,
+    });
+    try {
+      const filler = "Routine verification step checking cluster node readiness and pod logs. ".repeat(35);
+      const longSop = [
+        "# Docker Wolfi Release SOP",
+        "Build reproducible minimal Wolfi container images for production rollouts.",
+        "",
+        "## Preflight Checks",
+        "Verify registry credentials and base image digest pinning.",
+        "",
+        "## Deep Diagnostic Appendix",
+        filler,
+        "If rollover fails with ERR_QUANTUM_QUORUM_77, invoke `deploy-cli --x-hyperion-drain-42 --force-epoch` to recover.",
+      ].join("\n");
+      assert.ok(longSop.length > 2000);
+
+      const created = await store.create({
+        kind: "skill",
+        scope: "repo:infra",
+        title: "Wolfi Container Release Procedure",
+        applies_when: "building or rolling out Wolfi container images",
+        keywords: "wolfi docker release rollout",
+        content: longSop,
+      });
+      assert.equal(created.status, "created");
+
+      assert.equal(recordedEmbedInputs.length, 1);
+      const skillEmbedText = recordedEmbedInputs[0]!;
+      assert.ok(skillEmbedText.includes("Wolfi Container Release Procedure"));
+      assert.ok(skillEmbedText.includes("building or rolling out Wolfi container images"));
+      assert.ok(skillEmbedText.includes("Keywords: wolfi docker release rollout"));
+      assert.ok(
+        skillEmbedText.includes(
+          "Sections: Docker Wolfi Release SOP | Preflight Checks | Deep Diagnostic Appendix",
+        ),
+      );
+      assert.ok(
+        !skillEmbedText.includes("ERR_QUANTUM_QUORUM_77"),
+        "Deep-body tail beyond lead excerpt must NOT dilute skill embedding vector",
+      );
+      assert.ok(
+        !skillEmbedText.includes("--x-hyperion-drain-42"),
+        "Deep CLI flags beyond lead excerpt must NOT dilute skill embedding vector",
+      );
+
+      // Verify FTS5 STILL indexes the FULL content so exact deep-body CLI flags & error codes match BM25!
+      const cliFlagSearch = await store.search({
+        query: "--x-hyperion-drain-42 ERR_QUANTUM_QUORUM_77",
+        scope: "repo:infra",
+      });
+      assert.equal(cliFlagSearch.results.length, 1);
+      assert.equal(cliFlagSearch.results[0]!.memory.id, created.memory!.id);
+      assert.ok(cliFlagSearch.results[0]!.channels.includes("bm25"));
+
+      // Verify updating keywords on a skill triggers re-embedding
+      const beforeUpdateCalls = recordedEmbedInputs.length;
+      await store.update({
+        id: created.memory!.id,
+        keywords: "wolfi docker release rollout apko melange",
+      });
+      assert.ok(
+        recordedEmbedInputs.length > beforeUpdateCalls,
+        "Updating keywords on a skill must trigger re-embedding",
+      );
+      assert.ok(recordedEmbedInputs[recordedEmbedInputs.length - 1]!.includes("apko melange"));
+
+      // Verify non-skill formatEmbeddingInput remains unchanged
+      const prefEmbed = formatEmbeddingInput({
+        kind: "preference",
+        scope: "global",
+        title: "Use UTC",
+        applies_when: "formatting timestamps",
+        content: "Always emit ISO-8601 UTC timestamps.",
+      });
+      assert.equal(
+        prefEmbed,
+        "[preference] [global] Use UTC\nWhen: formatting timestamps\nAlways emit ISO-8601 UTC timestamps.",
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  it("enforces bootstrap skill title_map priority (overflow prefs -> pinned skills -> current-scope items) and excludes non-pinned global skills from repo title_map", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    try {
+      const prefFit = await store.create({
+        kind: "preference",
+        scope: "repo:alpha",
+        origin: "user",
+        pinned: true,
+        title: "Pinned repo pref 1",
+        content: "Always run unit tests before committing changes to alpha.",
+        force: true,
+      });
+      const prefOverflow = await store.create({
+        kind: "preference",
+        scope: "global",
+        origin: "agent",
+        pinned: true,
+        title: "Overflowed global pinned preference",
+        content:
+          "Detailed global preference rule that exceeds the tight preference token budget when testing overflow downgrading into title_map so it becomes tier (a) ahead of pinned skills. Always verify backup checksums, validate schema migration idempotency, inspect foreign key integrity, and confirm rollback readiness across every production environment before promoting any release artifact.",
+        force: true,
+      });
+
+      const skillPinnedRepoUser = await store.create({
+        kind: "skill",
+        scope: "repo:alpha",
+        origin: "user",
+        pinned: true,
+        title: "Alpha Deploy Runbook",
+        applies_when: "deploying alpha",
+        content: "# Alpha Deploy\n" + "Detailed multi-KB procedure step. ".repeat(40),
+        force: true,
+      });
+      const skillPinnedRepoAgent = await store.create({
+        kind: "skill",
+        scope: "repo:alpha",
+        origin: "agent",
+        pinned: true,
+        title: "Alpha Rollback Runbook",
+        applies_when: "rolling back alpha",
+        content: "# Alpha Rollback\nSteps to roll back.",
+        force: true,
+      });
+      const skillPinnedGlobalUser = await store.create({
+        kind: "skill",
+        scope: "global",
+        origin: "user",
+        pinned: true,
+        title: "Global Incident Triage SOP",
+        applies_when: "triaging production outages",
+        content: "# Incident Triage\n## Severity\nPage on-call immediately.",
+        force: true,
+      });
+      const skillPinnedGlobalAgent = await store.create({
+        kind: "skill",
+        scope: "global",
+        origin: "agent",
+        pinned: true,
+        title: "Global Log Collection SOP",
+        applies_when: "collecting diagnostics",
+        content: "# Log Collection\nGather journalctl logs.",
+        force: true,
+      });
+      const skillUnpinnedRepo = await store.create({
+        kind: "skill",
+        scope: "repo:alpha",
+        origin: "user",
+        pinned: false,
+        title: "Alpha Local Profiling Skill",
+        applies_when: "profiling alpha CPU",
+        content: "# Profiling\nRun perf record.",
+        force: true,
+      });
+      const skillUnpinnedGlobal = await store.create({
+        kind: "skill",
+        scope: "global",
+        origin: "user",
+        pinned: false,
+        title: "Global Unpinned MI300X Skill",
+        applies_when: "benchmarking MI300X",
+        content: "# MI300X Benchmark\nRun rocprof.",
+        force: true,
+      });
+      const prefUnpinnedRepo = await store.create({
+        kind: "preference",
+        scope: "repo:alpha",
+        origin: "user",
+        pinned: false,
+        title: "Alpha unpinned pref",
+        content: "Prefer verbose test diffs in alpha.",
+        force: true,
+      });
+      const expRepo = await store.create({
+        kind: "experience",
+        scope: "repo:alpha",
+        origin: "agent",
+        pinned: false,
+        title: "Alpha cache gotcha",
+        content: "Delete .turbo cache after major Node upgrades.",
+        force: true,
+      });
+
+      // Full-budget repo bootstrap: NO skill EVER enters full-body `preferences`
+      const repoBoot = store.bootstrap({ scope: "repo:alpha" });
+      assert.deepEqual(
+        repoBoot.preferences.map((p) => p.id),
+        [prefFit.memory!.id, prefOverflow.memory!.id],
+      );
+      assert.ok(repoBoot.preferences.every((p) => p.kind === "preference"));
+
+      // Strict title_map ordering:
+      // (b) pinned skills: repo user -> repo agent -> global user -> global agent
+      // (c) current repo remaining: unpinned repo skill -> unpinned repo pref -> repo experience
+      // Non-pinned global skill MUST NOT appear in repo title_map!
+      assert.deepEqual(repoBoot.title_map_ids, [
+        skillPinnedRepoUser.memory!.id,
+        skillPinnedRepoAgent.memory!.id,
+        skillPinnedGlobalUser.memory!.id,
+        skillPinnedGlobalAgent.memory!.id,
+        skillUnpinnedRepo.memory!.id,
+        prefUnpinnedRepo.memory!.id,
+        expRepo.memory!.id,
+      ]);
+      assert.ok(
+        !repoBoot.title_map_ids.includes(skillUnpinnedGlobal.memory!.id),
+        "Non-pinned global skill must NOT crowd repo-scoped title_map",
+      );
+      // Zero duplicates and zero overlap with included_ids
+      assert.equal(new Set(repoBoot.title_map_ids).size, repoBoot.title_map_ids.length);
+      for (const id of repoBoot.title_map_ids) {
+        assert.ok(!repoBoot.included_ids.includes(id));
+      }
+
+      // Overflow scenario: overflowed pinned pref (tier a) MUST precede pinned skills (tier b)
+      // max_tokens=120 -> reservedForMap=36 -> prefBudget=84 -> prefFit (~21 tokens) fits, prefOverflow (~105 tokens) overflows
+      const tightBoot = store.bootstrap({ scope: "repo:alpha", max_tokens: 120 });
+      assert.equal(tightBoot.truncated, true);
+      assert.ok(tightBoot.estimated_tokens <= 120);
+      assert.deepEqual(tightBoot.preferences.map((p) => p.id), [prefFit.memory!.id]);
+      assert.ok(tightBoot.title_map.length >= 2);
+      assert.equal(tightBoot.title_map[0]!.id, prefOverflow.memory!.id);
+      assert.equal(tightBoot.title_map[1]!.id, skillPinnedRepoUser.memory!.id);
+      assert.equal(new Set(tightBoot.title_map_ids).size, tightBoot.title_map_ids.length);
+
+      // Global scope bootstrap: non-pinned global skill DOES appear in global title_map (after pinned global skills)
+      const globalBoot = store.bootstrap({ scope: "global" });
+      assert.ok(globalBoot.preferences.every((p) => p.kind === "preference"));
+      assert.deepEqual(globalBoot.title_map_ids, [
+        skillPinnedGlobalUser.memory!.id,
+        skillPinnedGlobalAgent.memory!.id,
+        skillUnpinnedGlobal.memory!.id,
+      ]);
+      assert.ok(!globalBoot.included_ids.includes(skillPinnedGlobalUser.memory!.id));
+      assert.ok(!globalBoot.included_ids.includes(skillUnpinnedGlobal.memory!.id));
+    } finally {
+      store.close();
+    }
+  });
+
+  it("projects explicit content_mode ('full' | 'summary'), truncated, total_chars, and sections in search() & recall() without mutating DB", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:" },
+      embeddingProvider: new MockEmbeddingProvider(),
+    });
+    try {
+      const longSkillContent = [
+        "# MuJoCo Gripper Calibration SOP",
+        "Follow these steps whenever recalibrating the dual-finger robot gripper in MuJoCo simulations.",
+        "",
+        "## Prerequisites",
+        "Verify mjcf XML joint limits, actuator gain bounds, and sensor frame alignment before running sweeps.",
+        "",
+        "## Calibration Procedure",
+        "Run `python calibrate_gripper.py --mode=torque --tolerance=0.002` across 5 grasping poses and assert residual drift < 0.5mm.",
+        "",
+        "## Verification & Rollback",
+        "Compare contact force curves against golden baselines; restore `gripper_v2.xml` if slip rate exceeds 1%.",
+      ].join("\n");
+      assert.ok(longSkillContent.length > SKILL_SUMMARY_PREVIEW_CHARS);
+
+      const shortSkillContent = "# Quick Gripper Check\nRun `pytest test_gripper_smoke.py` after XML edits.";
+      assert.ok(shortSkillContent.length <= SKILL_SUMMARY_PREVIEW_CHARS);
+
+      const longSkill = await store.create({
+        kind: "skill",
+        scope: "repo:robotics",
+        title: "MuJoCo Gripper Calibration SOP",
+        applies_when: "calibrating MuJoCo robot gripper",
+        keywords: "mujoco gripper calibration robot",
+        content: longSkillContent,
+        force: true,
+      });
+      const shortSkill = await store.create({
+        kind: "skill",
+        scope: "repo:robotics",
+        title: "Quick Gripper Smoke Check",
+        applies_when: "verifying gripper smoke test",
+        keywords: "mujoco gripper smoke check",
+        content: shortSkillContent,
+        force: true,
+      });
+      const exp = await store.create({
+        kind: "experience",
+        scope: "repo:robotics",
+        title: "Gripper damping stability note",
+        applies_when: "tuning MuJoCo gripper damping",
+        keywords: "mujoco gripper damping",
+        content: "Set joint damping >= 0.15 to prevent high-frequency oscillation during grasp closure.",
+        force: true,
+      });
+
+      const searchRes = await store.search({
+        query: "mujoco gripper calibration smoke damping",
+        scope: "repo:robotics",
+        limit: 10,
+      });
+
+      const longHit = searchRes.results.find((r) => r.memory.id === longSkill.memory!.id);
+      const shortHit = searchRes.results.find((r) => r.memory.id === shortSkill.memory!.id);
+      const expHit = searchRes.results.find((r) => r.memory.id === exp.memory!.id);
+
+      assert.ok(longHit, "Long skill must appear in search results");
+      assert.equal(longHit.content_mode, "summary");
+      assert.equal(longHit.truncated, true);
+      assert.equal(longHit.total_chars, longSkillContent.length);
+      assert.deepEqual(longHit.sections, [
+        "MuJoCo Gripper Calibration SOP",
+        "Prerequisites",
+        "Calibration Procedure",
+        "Verification & Rollback",
+      ]);
+      assert.ok(longHit.memory.content.length <= SKILL_SUMMARY_PREVIEW_CHARS);
+      assert.ok(longHit.memory.content.endsWith("..."));
+
+      assert.ok(shortHit, "Short skill must appear in search results");
+      assert.equal(shortHit.content_mode, "full");
+      assert.equal(shortHit.truncated, false);
+      assert.equal(shortHit.memory.content, shortSkillContent);
+      assert.deepEqual(shortHit.sections, ["Quick Gripper Check"]);
+
+      assert.ok(expHit, "Experience must appear in search results");
+      assert.equal(expHit.content_mode, "full");
+      assert.equal(expHit.truncated, false);
+      assert.equal(expHit.memory.content, exp.memory!.content);
+
+      // Verify recall() applies identical summary projection AND preserves Gate 1 full-body evaluation
+      const recallRes = await store.recall({
+        query: "mujoco gripper calibration torque tolerance",
+        scope: "repo:robotics",
+        limit: 5,
+      });
+      const recalledLong = recallRes.results.find((r) => r.memory.id === longSkill.memory!.id);
+      assert.ok(recalledLong, "Long skill must pass recall gates");
+      assert.equal(recalledLong.content_mode, "summary");
+      assert.equal(recalledLong.truncated, true);
+      assert.equal(recalledLong.total_chars, longSkillContent.length);
+      assert.deepEqual(recalledLong.sections, [
+        "MuJoCo Gripper Calibration SOP",
+        "Prerequisites",
+        "Calibration Procedure",
+        "Verification & Rollback",
+      ]);
+      assert.ok(recalledLong.memory.content.length <= SKILL_SUMMARY_PREVIEW_CHARS);
+
+      // Verify DB was NEVER mutated and getById() always returns 100% full untruncated content
+      const fullFetched = store.getById(longSkill.memory!.id);
+      assert.ok(fullFetched);
+      assert.equal(fullFetched.content, longSkillContent);
+    } finally {
+      store.close();
+    }
+  });
+
+  it("treats kind='skill' identically to experience/fact for cross-repo search, recall gates, and countUnsurfacedCandidates", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:" },
+      embeddingProvider: new MockEmbeddingProvider(),
+    });
+    try {
+      const otherRepoSkill = await store.create({
+        kind: "skill",
+        scope: "repo:other",
+        title: "SQLite WAL Corruption Recovery SOP",
+        applies_when: "recovering corrupted SQLite WAL databases",
+        keywords: "sqlite wal corruption recovery integrity_check",
+        content:
+          "# SQLite WAL Recovery\n## Step 1\nRun PRAGMA integrity_check and dump via .recover.\n" +
+          "Detailed verification checklist for WAL checkpoints and shm cleanup. ".repeat(8),
+        force: true,
+      });
+      const otherRepoPref = await store.create({
+        kind: "preference",
+        scope: "repo:other",
+        title: "SQLite WAL preference in other repo",
+        keywords: "sqlite wal corruption recovery",
+        content: "Always use WAL mode in repo:other.",
+        force: true,
+      });
+      const currentRepoSkill = await store.create({
+        kind: "skill",
+        scope: "repo:current",
+        title: "Current Repo SQLite WAL Setup",
+        applies_when: "configuring SQLite WAL",
+        keywords: "sqlite wal setup",
+        content: "# Setup\nEnable WAL.",
+        force: true,
+      });
+
+      // 1. countUnsurfacedCandidates: cross-repo skill is counted, cross-repo preference is strictly excluded
+      const candidates = store.countUnsurfacedCandidates({ scope: "repo:current" });
+      assert.equal(candidates.total_active, 3);
+      assert.equal(candidates.unsurfaced_count, 2);
+
+      const candidatesExcluded = store.countUnsurfacedCandidates({
+        scope: "repo:current",
+        exclude_ids: [currentRepoSkill.memory!.id],
+      });
+      assert.equal(candidatesExcluded.unsurfaced_count, 1);
+
+      // 2. Default repo-scoped search admits cross-repo skill (with otherRepoBoost) and excludes cross-repo pref
+      const searchDefault = await store.search({
+        query: "sqlite wal corruption recovery",
+        scope: "repo:current",
+      });
+      assert.ok(searchDefault.results.some((r) => r.memory.id === otherRepoSkill.memory!.id));
+      assert.ok(!searchDefault.results.some((r) => r.memory.id === otherRepoPref.memory!.id));
+
+      // Strict include_other_scopes=false blocks cross-repo skill too
+      const searchStrict = await store.search({
+        query: "sqlite wal corruption recovery",
+        scope: "repo:current",
+        include_other_scopes: false,
+      });
+      assert.ok(!searchStrict.results.some((r) => r.memory.id === otherRepoSkill.memory!.id));
+
+      // 3. Cross-repo recall admits high-confidence cross-repo skill (in summary mode) and never leaks otherRepoPref
+      const recallHigh = await store.recall({
+        query: "sqlite wal corruption recovery integrity_check",
+        scope: "repo:current",
+      });
+      const crossSkillHit = recallHigh.results.find((r) => r.memory.id === otherRepoSkill.memory!.id);
+      assert.ok(crossSkillHit, "High-confidence cross-repo skill must pass cross-repo recall gates");
+      assert.equal(crossSkillHit.content_mode, "summary");
+      assert.equal(crossSkillHit.truncated, true);
+      assert.ok(!recallHigh.results.some((r) => r.memory.id === otherRepoPref.memory!.id));
+    } finally {
+      store.close();
+    }
+  });
+
+  it("bounds adversarial multi-KB ATX headings in extractMarkdownSections(), search(), and recall() summaries", async () => {
+    // 1. Single 8,000-char ATX heading + 20x 100-char headings
+    const giantHeading = `# ${"x".repeat(8000)}`;
+    const manyLongHeadings = Array.from(
+      { length: 20 },
+      (_, i) => `## Section ${String(i + 1).padStart(2, "0")} ${"y".repeat(95)}`,
+    ).join("\n");
+    const adversarialDoc = `${giantHeading}\n${manyLongHeadings}\n\nNormal trailing body text.`;
+
+    const extracted = extractMarkdownSections(adversarialDoc);
+    assert.ok(extracted.length >= 1 && extracted.length <= 20);
+    for (const h of extracted) {
+      assert.ok(h.length <= 120, `Each extracted heading must be <= 120 chars, got ${h.length}`);
+    }
+    assert.ok(extracted[0]!.endsWith("..."), "Truncated 8,000-char heading must end with ...");
+    const totalHeadingChars = extracted.reduce((sum, h) => sum + h.length, 0);
+    assert.ok(
+      totalHeadingChars <= 600,
+      `Aggregate heading chars must be <= 600, got ${totalHeadingChars}`,
+    );
+
+    // 2. End-to-end search() & recall() summary projection stays compact (< 1.2KB)
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    try {
+      const created = await store.create({
+        kind: "skill",
+        scope: "repo:adv",
+        title: "Adversarial Heading Skill",
+        applies_when: "testing adversarial markdown headings",
+        keywords: "adversarial heading compact summary",
+        content: adversarialDoc,
+        force: true,
+      });
+      assert.equal(created.status, "created");
+
+      const sRes = await store.search({
+        query: "adversarial heading compact summary",
+        scope: "repo:adv",
+      });
+      assert.equal(sRes.results.length, 1);
+      const sItem = sRes.results[0]!;
+      assert.equal(sItem.content_mode, "summary");
+      assert.equal(sItem.truncated, true);
+      assert.equal(sItem.total_chars, adversarialDoc.length);
+      assert.ok(sItem.memory.content.length <= SKILL_SUMMARY_PREVIEW_CHARS);
+      const searchSerializedLen = JSON.stringify({
+        content: sItem.memory.content,
+        sections: sItem.sections,
+      }).length;
+      assert.ok(
+        searchSerializedLen < 1200,
+        `search() summary projection must stay well under 1.2KB, got ${searchSerializedLen}`,
+      );
+
+      const rRes = await store.recall({
+        query: "adversarial heading compact summary",
+        scope: "repo:adv",
+      });
+      assert.equal(rRes.results.length, 1);
+      const rItem = rRes.results[0]!;
+      assert.equal(rItem.content_mode, "summary");
+      assert.equal(rItem.truncated, true);
+      assert.ok(rItem.memory.content.length <= SKILL_SUMMARY_PREVIEW_CHARS);
+      const recallSerializedLen = JSON.stringify({
+        content: rItem.memory.content,
+        sections: rItem.sections,
+      }).length;
+      assert.ok(
+        recallSerializedLen < 1200,
+        `recall() summary projection must stay well under 1.2KB, got ${recallSerializedLen}`,
+      );
+    } finally {
+      store.close();
     }
   });
 });

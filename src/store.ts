@@ -4,11 +4,15 @@ import { resolveConfig } from "./config.ts";
 import { openDatabase, withTransaction } from "./db.ts";
 import {
   blobToFloat32,
+  extractMarkdownSections,
   float32ToBlob,
   formatEmbeddingInput,
   OpenAIEmbeddingClient,
   type EmbeddingProvider,
 } from "./embedding.ts";
+
+export { extractMarkdownSections };
+export const SKILL_SUMMARY_PREVIEW_CHARS = 320;
 import { computeContentHash, estimateTokens, generateMemoryId } from "./id.ts";
 import {
   buildFtsQuery,
@@ -153,7 +157,74 @@ function assertStatus(status: unknown): MemoryStatus {
 const CROSS_REPO_SHARED_KINDS: ReadonlySet<MemoryKind> = new Set<MemoryKind>([
   "experience",
   "fact",
+  "skill",
 ]);
+
+interface RawSearchResultItem {
+  memory: MemoryRecord;
+  score: number;
+  bm25_score: number | null;
+  vector_score: number | null;
+  channels: Array<"bm25" | "vector">;
+}
+
+function buildSkillSummaryPreview(
+  content: string,
+  maxChars: number = SKILL_SUMMARY_PREVIEW_CHARS,
+): string {
+  if (content.length <= maxChars) return content;
+  const budget = Math.max(1, maxChars - 3);
+  const rawSlice = content.slice(0, budget);
+  const minCut = Math.floor(budget * 0.75);
+  const cut = Math.max(rawSlice.lastIndexOf("\n"), rawSlice.lastIndexOf(" "));
+  const end = cut >= minCut ? cut : budget;
+  return `${content.slice(0, end).trimEnd()}...`;
+}
+
+function projectSearchResultItem(raw: RawSearchResultItem): SearchResultItem {
+  const mem = raw.memory;
+  if (mem.kind !== "skill") {
+    return {
+      memory: mem,
+      score: raw.score,
+      bm25_score: raw.bm25_score,
+      vector_score: raw.vector_score,
+      channels: raw.channels,
+      content_mode: "full",
+      truncated: false,
+    };
+  }
+
+  const sections = extractMarkdownSections(mem.content);
+  if (mem.content.length > SKILL_SUMMARY_PREVIEW_CHARS) {
+    return {
+      memory: {
+        ...mem,
+        content: buildSkillSummaryPreview(mem.content, SKILL_SUMMARY_PREVIEW_CHARS),
+      },
+      score: raw.score,
+      bm25_score: raw.bm25_score,
+      vector_score: raw.vector_score,
+      channels: raw.channels,
+      content_mode: "summary",
+      truncated: true,
+      total_chars: mem.content.length,
+      sections,
+    };
+  }
+
+  return {
+    memory: mem,
+    score: raw.score,
+    bm25_score: raw.bm25_score,
+    vector_score: raw.vector_score,
+    channels: raw.channels,
+    content_mode: "full",
+    truncated: false,
+    total_chars: mem.content.length,
+    sections,
+  };
+}
 
 function normalizeScope(scope: string | undefined): string {
   const trimmed = (scope ?? "global").trim();
@@ -661,16 +732,21 @@ export class MemoryStore {
 
   /**
    * Hybrid search: FTS5 BM25 Top-K + in-memory Float32Array exact dot-product Top-K -> RRF(k=60).
-   * Supports single `query` or batch `queries[]`, current-repo scope boost (x1.1), and graceful bm25_only fallback.
+   * Supports single `query` or batch `queries[]`, current-repo scope boost (x1.1), graceful bm25_only fallback,
+   * and explicit `content_mode` ("full" | "summary") projection for long `skill` records.
    */
   async search(params: SearchParams): Promise<SearchResponse> {
-    return this.searchInternal(params);
+    const raw = await this.searchInternal(params);
+    return {
+      mode: raw.mode,
+      results: raw.results.map(projectSearchResultItem),
+    };
   }
 
   private async searchInternal(
     params: SearchParams,
     options?: { embeddingTimeoutMs?: number },
-  ): Promise<SearchResponse> {
+  ): Promise<{ mode: RetrievalMode; results: RawSearchResultItem[] }> {
     this.syncVectorCacheIfExternallyModified();
     const rawQueries: string[] = [];
     if (Array.isArray(params.queries)) {
@@ -828,7 +904,7 @@ export class MemoryStore {
     }
 
     const memMap = this.loadActiveMemoriesByIds(Array.from(aggregated.keys()));
-    const results: SearchResultItem[] = [];
+    const results: RawSearchResultItem[] = [];
     const boostScope = isRepoScope ? scope : null;
     const otherRepoBoost =
       Number.isFinite(this.config.retrieval.otherRepoBoost) && this.config.retrieval.otherRepoBoost > 0
@@ -1003,6 +1079,7 @@ export class MemoryStore {
         scope,
         title,
         applies_when: appliesWhen,
+        keywords,
         content,
       });
       const embedResult = await this.embedSafe([embedInput]);
@@ -1205,7 +1282,8 @@ export class MemoryStore {
         nextScope !== prev.scope ||
         nextTitle !== prev.title ||
         nextAppliesWhen !== prev.applies_when ||
-        nextContent !== prev.content;
+        nextContent !== prev.content ||
+        ((nextKind === "skill" || prev.kind === "skill") && nextKeywords !== prev.keywords);
 
       // Validate and snapshot memories to be superseded
       const replaceIds = Array.from(
@@ -1232,6 +1310,7 @@ export class MemoryStore {
           scope: nextScope,
           title: nextTitle,
           applies_when: nextAppliesWhen,
+          keywords: nextKeywords,
           content: nextContent,
         });
         const embedResult = await this.embedSafe([embedInput]);
@@ -1553,7 +1632,51 @@ export class MemoryStore {
             .all(scope, scope)
     ) as unknown as RawMemoryRow[];
 
-    const mapRows =
+    interface RawTitleMapRow {
+      id: string;
+      kind: string;
+      scope: string;
+      title: string;
+      applies_when: string;
+      source_session: string;
+      updated_at: number;
+    }
+
+    const pinnedSkillRows: RawTitleMapRow[] =
+      titleMapLimit > 0
+        ? ((scope === "global"
+            ? this.db
+                .prepare(
+                  `SELECT id, kind, scope, title, applies_when, source_session, updated_at
+                   FROM memories
+                   WHERE status = 'active'
+                     AND kind = 'skill'
+                     AND pinned = 1
+                     AND scope = 'global'
+                   ORDER BY CASE WHEN origin = 'user' THEN 0 ELSE 1 END ASC,
+                            last_confirmed_at DESC,
+                            updated_at DESC
+                   LIMIT ?`,
+                )
+                .all(titleMapLimit)
+            : this.db
+                .prepare(
+                  `SELECT id, kind, scope, title, applies_when, source_session, updated_at
+                   FROM memories
+                   WHERE status = 'active'
+                     AND kind = 'skill'
+                     AND pinned = 1
+                     AND scope IN (?, 'global')
+                   ORDER BY CASE WHEN scope = ? THEN 0 ELSE 1 END ASC,
+                            CASE WHEN origin = 'user' THEN 0 ELSE 1 END ASC,
+                            last_confirmed_at DESC,
+                            updated_at DESC
+                   LIMIT ?`,
+                )
+                .all(scope, scope, titleMapLimit)) as unknown as RawTitleMapRow[])
+        : [];
+
+    const mapRows: RawTitleMapRow[] =
       titleMapLimit > 0
         ? (this.db
             .prepare(
@@ -1561,23 +1684,21 @@ export class MemoryStore {
                FROM memories
                WHERE status = 'active'
                  AND scope = ?
-                 AND ((kind = 'preference' AND pinned = 0) OR kind IN ('experience', 'fact'))
-               ORDER BY CASE WHEN kind = 'preference' THEN 0 ELSE 1 END ASC,
+                 AND (
+                   (kind = 'skill' AND pinned = 0)
+                   OR (kind = 'preference' AND pinned = 0)
+                   OR kind IN ('experience', 'fact')
+                 )
+               ORDER BY CASE WHEN kind = 'skill' THEN 0
+                             WHEN kind = 'preference' THEN 1
+                             ELSE 2 END ASC,
                         pinned DESC,
                         CASE WHEN origin = 'user' THEN 0 ELSE 1 END ASC,
                         last_confirmed_at DESC,
                         updated_at DESC
                LIMIT ?`,
             )
-            .all(scope, titleMapLimit) as unknown as Array<{
-            id: string;
-            kind: string;
-            scope: string;
-            title: string;
-            applies_when: string;
-            source_session: string;
-            updated_at: number;
-          }>)
+            .all(scope, titleMapLimit) as unknown as RawTitleMapRow[])
         : [];
 
     const estimatePreferenceTokens = (mem: MemoryRecord): number => {
@@ -1605,11 +1726,15 @@ export class MemoryStore {
         ? Math.min(this.config.bootstrap.titleMapReservedTokens, Math.floor(maxTokens * 0.3))
         : 0;
 
-    // Measure baseline workspace title_map token footprint so preferences can use all unused
-    // budget when there is no overflow, while reserving `reservedForMap` when preferences overflow.
+    // Measure baseline title_map token footprint (pinned skills + current-scope non-pinned items)
+    // so preferences can use all unused budget when there is no overflow, while reserving
+    // `reservedForMap` when preferences overflow.
     let baselineWorkspaceMapTokens = 0;
     let baselineWorkspaceMapCount = 0;
-    for (const row of mapRows) {
+    const seenBaselineIds = new Set<string>();
+    for (const row of [...pinnedSkillRows, ...mapRows]) {
+      if (seenBaselineIds.has(row.id)) continue;
+      if (baselineWorkspaceMapCount >= titleMapLimit) break;
       const lineTokens = estimateTitleMapLineTokens(row);
       if (
         baselineWorkspaceMapCount > 0 &&
@@ -1620,6 +1745,7 @@ export class MemoryStore {
       if (baselineWorkspaceMapTokens + lineTokens > maxTokens) {
         break;
       }
+      seenBaselineIds.add(row.id);
       baselineWorkspaceMapTokens += lineTokens;
       baselineWorkspaceMapCount++;
     }
@@ -1658,10 +1784,15 @@ export class MemoryStore {
       prefTokens += tokens;
     }
 
-    // Build title_map: prioritize overflowed preferences ahead of routine workspace experience/fact
-    // entries within the dynamic `reservedForMap` budget, always respecting `titleMapLimit` and `maxTokens`.
+    // Build title_map in strict priority order:
+    //   (a) overflowed pinned=1 preferences
+    //   (b) pinned=1 skills for current_scope + global
+    //   (c) current-scope remaining items: non-pinned skill, non-pinned preference, experience/fact
+    // All excluded from `included_ids`, zero duplicate IDs, strictly respecting `titleMapLimit` and `maxTokens`.
     const titleMap: TitleMapItem[] = [];
     let mapTokens = 0;
+    const includedIdSet = new Set(preferences.map((p) => p.id));
+    const seenTitleMapIds = new Set<string>();
 
     if (titleMapLimit > 0) {
       const remainingBudget = Math.max(0, maxTokens - prefTokens);
@@ -1675,6 +1806,15 @@ export class MemoryStore {
           source_session: mem.source_session,
           updated_at: mem.updated_at,
         })),
+        ...pinnedSkillRows.map((row) => ({
+          id: row.id,
+          kind: row.kind as MemoryKind,
+          scope: row.scope,
+          title: row.title,
+          applies_when: row.applies_when,
+          source_session: row.source_session,
+          updated_at: Number(row.updated_at),
+        })),
         ...mapRows.map((row) => ({
           id: row.id,
           kind: row.kind as MemoryKind,
@@ -1687,6 +1827,9 @@ export class MemoryStore {
       ];
 
       for (const candidate of mapCandidates) {
+        if (seenTitleMapIds.has(candidate.id) || includedIdSet.has(candidate.id)) {
+          continue;
+        }
         if (titleMap.length >= titleMapLimit) {
           break;
         }
@@ -1699,6 +1842,7 @@ export class MemoryStore {
           truncated = true;
           break;
         }
+        seenTitleMapIds.add(candidate.id);
         titleMap.push(candidate);
         mapTokens += lineTokens;
       }
@@ -1846,7 +1990,7 @@ export class MemoryStore {
         ? this.config.recall.strongBm25Threshold
         : this.config.recall.strongBm25Threshold * Math.min(1, smallCorpusIdf / referenceIdf);
 
-    const passed: SearchResultItem[] = [];
+    const passed: RawSearchResultItem[] = [];
 
     for (const item of searchRes.results) {
       const isCrossRepoHit =
@@ -1979,7 +2123,7 @@ export class MemoryStore {
 
     return {
       mode: searchRes.mode,
-      results: passed,
+      results: passed.map(projectSearchResultItem),
       filtered: passed.length === 0,
       latency_ms: Number((performance.now() - started).toFixed(2)),
     };
@@ -2224,7 +2368,7 @@ export class MemoryStore {
     const offset = Math.max(0, Math.floor(params.offset ?? 0));
 
     if (params.query && params.query.trim().length > 0) {
-      const searchRes = await this.search({
+      const searchRes = await this.searchInternal({
         query: params.query.trim(),
         scope: params.scope,
         kinds: params.kind ? [assertKind(params.kind)] : undefined,

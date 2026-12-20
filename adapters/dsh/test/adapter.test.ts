@@ -26,6 +26,7 @@ import {
   parseSelectedIdsJson,
   renderBootstrapBlock,
   renderMemoryVerbatim,
+  renderRecallBlock,
   resolveAdapterConfig,
   runForkLlmLoop,
   UNIFIED_FIVE_TOOL_SCHEMAS,
@@ -340,6 +341,7 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
       assert.deepEqual(names, [
         "memory_create",
         "memory_delete",
+        "memory_get",
         "memory_search",
         "memory_update",
         "session_search",
@@ -752,7 +754,7 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
         description: t.description,
         parameters: t.parameters,
       }));
-      assert.equal(allUnifiedTools.length, 8, "2 host tools + 5 LiteMem tools + session_search");
+      assert.equal(allUnifiedTools.length, 9, "2 host tools + 6 LiteMem tools + session_search");
 
       const systemMsg: DshMessage = {
         id: "sys-1",
@@ -1505,5 +1507,74 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
     } finally {
       await adapter.dispose();
     }
+  });
+
+  it("defensively bounds adversarial 8,000-char ATX headings and content inside renderRecallBlock() <litemem-skill-summary>", async () => {
+    const giantHeading = "x".repeat(8000);
+    const adversarialDoc = `# ${giantHeading}\n\n${"Detailed step text. ".repeat(100)}`;
+
+    // 1. Direct defensive check: even if upstream passes raw unbounded 8,000-char sections & content
+    const directRendered = renderRecallBlock(
+      [
+        {
+          memory: {
+            id: "sk_adv_direct",
+            kind: "skill",
+            scope: "repo:/work/adv",
+            title: "Adversarial Direct Skill",
+            applies_when: "testing direct defensive bounds",
+            content: adversarialDoc,
+            keywords: "adversarial",
+            origin: "agent",
+            pinned: false,
+            status: "active",
+            superseded_by: null,
+            content_hash: "h",
+            source_session: "",
+            created_at: Date.now(),
+            updated_at: Date.now(),
+            last_confirmed_at: Date.now(),
+          },
+          score: 0.9,
+          bm25_score: 8.0,
+          vector_score: 0.8,
+          channels: ["bm25", "vector"],
+          content_mode: "summary",
+          truncated: true,
+          total_chars: adversarialDoc.length,
+          sections: [giantHeading, ...Array.from({ length: 25 }, (_, i) => `Heading ${i} ${"z".repeat(150)}`)],
+        },
+      ],
+      "recall",
+    )!;
+    assert.ok(directRendered.includes('<litemem-skill-summary id="sk_adv_direct"'));
+    assert.ok(
+      directRendered.length < 1500,
+      `Direct <litemem-skill-summary> must stay strictly < 1.5KB, got ${directRendered.length}`,
+    );
+
+    // 2. End-to-end through MemoryStore.recall() -> renderRecallBlock()
+    const created = await store.create({
+      kind: "skill",
+      scope: "repo:/work/adv",
+      title: "Adversarial Store Heading Skill",
+      applies_when: "testing store recall summary bounds",
+      keywords: "adversarial_store_heading_8k",
+      content: adversarialDoc,
+      force: true,
+    });
+    assert.equal(created.status, "created");
+
+    const recallRes = await store.recall({
+      query: "adversarial_store_heading_8k",
+      scope: "repo:/work/adv",
+    });
+    assert.ok(recallRes.results.some((r) => r.memory.id === created.memory!.id));
+    const rendered = renderRecallBlock(recallRes.results, "recall")!;
+    assert.ok(rendered.includes(`<litemem-skill-summary id="${created.memory!.id}"`));
+    assert.ok(
+      rendered.length < 1500,
+      `End-to-end <litemem-skill-summary> must stay strictly < 1.5KB, got ${rendered.length}`,
+    );
   });
 });

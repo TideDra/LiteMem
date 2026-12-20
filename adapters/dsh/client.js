@@ -471,6 +471,7 @@
           "source.recall": "Recall",
           "source.fork-watcher": "Read Watcher",
           "source.memory_search": "Search",
+          "source.memory_get": "读取",
           "score.vectorHybrid": "向量相似度 {pct}%（BM25 + 向量）",
           "score.vectorOnly": "向量相似度 {pct}%",
           "score.bm25Only": "关键词匹配 (BM25)",
@@ -487,15 +488,17 @@
           "kind.preference": "偏好",
           "kind.experience": "经验",
           "kind.fact": "事实",
+          "kind.skill": "技能",
           "field.id": "ID",
           "field.scope": "作用域",
           "field.appliesWhen": "适用条件",
           "field.query": "检索词",
           "field.reason": "变更说明",
           "field.revision": "修订号",
-          "detail.titleMapOnly": "仅注入标题地图索引（完整正文需通过 memory_search 读取）。",
+          "detail.titleMapOnly": "仅注入标题地图索引（技能可通过 memory_get 读取完整正文，其他可通过 memory_search 读取）。",
           "detail.noContent": "无正文内容。",
           "badge.pinned": "置顶",
+          "badge.summaryOnly": "摘要",
           "badge.deleted": "已删除",
           "badge.superseded": "已覆盖",
           "crud.edit": "编辑",
@@ -545,6 +548,7 @@
           "source.recall": "Recall",
           "source.fork-watcher": "Read Watcher",
           "source.memory_search": "Search",
+          "source.memory_get": "Get",
           "score.vectorHybrid": "Vector similarity {pct}% (BM25 + Vector)",
           "score.vectorOnly": "Vector similarity {pct}%",
           "score.bm25Only": "Keyword match (BM25)",
@@ -561,15 +565,17 @@
           "kind.preference": "preference",
           "kind.experience": "experience",
           "kind.fact": "fact",
+          "kind.skill": "Skill",
           "field.id": "ID",
           "field.scope": "Scope",
           "field.appliesWhen": "Applies when",
           "field.query": "Query",
           "field.reason": "Reason",
           "field.revision": "Revision",
-          "detail.titleMapOnly": "Title map index entry only (call memory_search for full body).",
+          "detail.titleMapOnly": "Title map index entry only (call memory_get for skills or memory_search for full body).",
           "detail.noContent": "No body content.",
           "badge.pinned": "Pinned",
+          "badge.summaryOnly": "Summary",
           "badge.deleted": "Deleted",
           "badge.superseded": "Superseded",
           "crud.edit": "Edit",
@@ -612,6 +618,7 @@
         recall: 1,
         "fork-watcher": 2,
         memory_search: 3,
+        memory_get: 4,
       };
 
       let attachedLocaleService = null;
@@ -731,6 +738,7 @@
           idx++;
         }
         const content = rawLines.slice(idx).join("\n").trim();
+        const contentMode = attrs.content_mode === "summary" ? "summary" : "full";
         return {
           source,
           id,
@@ -739,6 +747,7 @@
           title,
           ...(appliesWhen ? { appliesWhen } : {}),
           content,
+          contentMode,
           isTitleMap: false,
         };
       }
@@ -754,11 +763,70 @@
         return items;
       }
 
+      function parseSkillSummaryElement(rawAttrs, innerText, source, fallbackScope) {
+        const attrs = parseXmlAttrs(rawAttrs);
+        const id = (attrs.id || "").trim();
+        if (!id) return null;
+        const kind = (attrs.kind || "skill").trim();
+        const scope = (attrs.scope || fallbackScope || "").trim() || undefined;
+        const totalCharsNum = attrs.total_chars ? Number(attrs.total_chars) : NaN;
+        const rawLines = String(innerText || "")
+          .replace(/^\r?\n/, "")
+          .replace(/\r?\n$/, "")
+          .split(/\r?\n/);
+
+        let idx = 0;
+        let title = id;
+        let appliesWhen;
+        let sections;
+        if (idx < rawLines.length && rawLines[idx].startsWith("Title: ")) {
+          title = rawLines[idx].slice("Title: ".length).trim() || id;
+          idx++;
+        }
+        if (idx < rawLines.length && rawLines[idx].startsWith("Applies when: ")) {
+          appliesWhen = rawLines[idx].slice("Applies when: ".length).trim();
+          idx++;
+        }
+        if (idx < rawLines.length && rawLines[idx].startsWith("Sections: ")) {
+          sections = rawLines[idx]
+            .slice("Sections: ".length)
+            .split("|")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          idx++;
+        }
+        const content = rawLines.slice(idx).join("\n").trim();
+        return {
+          source,
+          id,
+          kind,
+          ...(scope ? { scope } : {}),
+          title,
+          ...(appliesWhen ? { appliesWhen } : {}),
+          content,
+          contentMode: "summary",
+          ...(Number.isFinite(totalCharsNum) ? { totalChars: totalCharsNum } : {}),
+          ...(sections && sections.length > 0 ? { sections } : {}),
+          isTitleMap: false,
+        };
+      }
+
+      function parseSkillSummaryTagsFromBlock(body, source, fallbackScope) {
+        const items = [];
+        const sumRe = /<litemem-skill-summary\b([^>]*)>([\s\S]*?)<\/litemem-skill-summary>/gu;
+        let m;
+        while ((m = sumRe.exec(body)) !== null) {
+          const parsed = parseSkillSummaryElement(m[1], m[2], source, fallbackScope);
+          if (parsed) items.push(parsed);
+        }
+        return items;
+      }
+
       function parseTitleMapLines(body, bootstrapScope) {
         const items = [];
         const lines = body.split(/\r?\n/);
         const bulletRe =
-          /^- \[(preference|experience|fact)\]\s+\(([^,)]+)(?:,\s*[^)]*)?\)\s+(.+?)(?:\s+—\s+when:\s+(.+))?$/u;
+          /^- \[(preference|experience|fact|skill)\]\s+\((?:id=)?([^,)]+)(?:,\s*[^)]*)?\)\s+(.+?)(?:\s+—\s+when:\s+(.+))?$/u;
         for (const rawLine of lines) {
           const line = rawLine.trim();
           const m = bulletRe.exec(line);
@@ -805,7 +873,9 @@
           const source = attrs.source === "fork-watcher" ? "fork-watcher" : "recall";
           const body = rm[2] || "";
           const memItems = parseMemoryTagsFromBlock(body, source, undefined);
+          const skillSummaryItems = parseSkillSummaryTagsFromBlock(body, source, undefined);
           for (const item of memItems) reads.push(item);
+          for (const item of skillSummaryItems) reads.push(item);
         }
 
         return reads;
@@ -937,6 +1007,15 @@
                     ? { appliesWhen: mem.applies_when.trim() }
                     : {}),
                   content: typeof mem.content === "string" ? mem.content : "",
+                  ...(item.content_mode === "summary" || item.content_mode === "full"
+                    ? { contentMode: item.content_mode }
+                    : {}),
+                  ...(typeof item.total_chars === "number" && Number.isFinite(item.total_chars)
+                    ? { totalChars: item.total_chars }
+                    : {}),
+                  ...(Array.isArray(item.sections) && item.sections.length > 0
+                    ? { sections: item.sections.filter((s) => typeof s === "string") }
+                    : {}),
                   ...(typeof item.score === "number" && Number.isFinite(item.score)
                     ? { score: item.score }
                     : {}),
@@ -948,6 +1027,34 @@
               }
             } catch {
               // Ignore non-JSON memory_search tool output
+            }
+          } else if (toolName === "memory_get" && text.length > 0) {
+            try {
+              const parsed = JSON.parse(text);
+              const mem =
+                parsed && typeof parsed === "object" && parsed.found !== false
+                  ? parsed.memory
+                  : null;
+              if (mem && typeof mem === "object" && typeof mem.id === "string" && mem.id.trim()) {
+                out.reads.push({
+                  source: "memory_get",
+                  id: mem.id.trim(),
+                  ...(typeof mem.kind === "string" ? { kind: mem.kind } : {}),
+                  ...(typeof mem.scope === "string" ? { scope: mem.scope } : {}),
+                  title:
+                    typeof mem.title === "string" && mem.title.trim()
+                      ? mem.title.trim()
+                      : mem.id.trim(),
+                  ...(typeof mem.applies_when === "string" && mem.applies_when.trim()
+                    ? { appliesWhen: mem.applies_when.trim() }
+                    : {}),
+                  content: typeof mem.content === "string" ? mem.content : "",
+                  contentMode: "full",
+                  isTitleMap: false,
+                });
+              }
+            } catch {
+              // Ignore non-JSON memory_get tool output
             }
           }
         }
@@ -1094,7 +1201,7 @@
         const signature = out.reads
           .map(
             (r) =>
-              `${r.source}:${r.id}:${r.isTitleMap ? 1 : 0}:${r.title}:${typeof r.vectorScore === "number" ? r.vectorScore : ""}:${Array.isArray(r.channels) ? r.channels.join(",") : ""}`,
+              `${r.source}:${r.id}:${r.isTitleMap ? 1 : 0}:${r.contentMode || ""}:${r.title}:${typeof r.vectorScore === "number" ? r.vectorScore : ""}:${Array.isArray(r.channels) ? r.channels.join(",") : ""}`,
           )
           .join("|");
         return {
@@ -1168,6 +1275,21 @@
               : {}),
           ...(existing.appliesWhen ? {} : item.appliesWhen ? { appliesWhen: item.appliesWhen } : {}),
           ...(existing.content ? {} : item.content ? { content: item.content } : {}),
+          ...(existing.contentMode
+            ? {}
+            : item.contentMode
+              ? { contentMode: item.contentMode }
+              : {}),
+          ...(typeof existing.totalChars === "number"
+            ? {}
+            : typeof item.totalChars === "number"
+              ? { totalChars: item.totalChars }
+              : {}),
+          ...(Array.isArray(existing.sections) && existing.sections.length > 0
+            ? {}
+            : Array.isArray(item.sections) && item.sections.length > 0
+              ? { sections: item.sections }
+              : {}),
           ...(typeof existing.score === "number" && Number.isFinite(existing.score)
             ? {}
             : typeof item.score === "number" && Number.isFinite(item.score)
@@ -1996,6 +2118,7 @@
                   h("option", { value: "preference" }, formatMessage("kind.preference")),
                   h("option", { value: "experience" }, formatMessage("kind.experience")),
                   h("option", { value: "fact" }, formatMessage("kind.fact")),
+                  h("option", { value: "skill" }, formatMessage("kind.skill")),
                 ),
               ),
               h(
@@ -2170,6 +2293,9 @@
                 ? h("span", { className: "litemem-tail-badge litemem-tail-badge-pinned" }, formatMessage("badge.pinned"))
                 : null,
               kindLabel ? h("span", { className: "litemem-tail-badge" }, kindLabel) : null,
+              display.contentMode === "summary"
+                ? h("span", { className: "litemem-tail-badge" }, formatMessage("badge.summaryOnly"))
+                : null,
               shortScope
                 ? h("span", { className: "litemem-tail-badge", title: display.scope }, shortScope)
                 : null,
@@ -2274,6 +2400,9 @@
                 : null,
               h("span", { className: "litemem-tail-badge litemem-tail-badge-source" }, triggerLabel),
               kindLabel ? h("span", { className: "litemem-tail-badge" }, kindLabel) : null,
+              display.contentMode === "summary"
+                ? h("span", { className: "litemem-tail-badge" }, formatMessage("badge.summaryOnly"))
+                : null,
               shortScope
                 ? h("span", { className: "litemem-tail-badge", title: display.scope }, shortScope)
                 : null,
@@ -2344,7 +2473,10 @@
         return {
           title: typeof memory?.title === "string" ? memory.title : "",
           kind:
-            memory?.kind === "preference" || memory?.kind === "experience" || memory?.kind === "fact"
+            memory?.kind === "preference" ||
+            memory?.kind === "experience" ||
+            memory?.kind === "fact" ||
+            memory?.kind === "skill"
               ? memory.kind
               : "fact",
           scope: typeof memory?.scope === "string" && memory.scope ? memory.scope : "global",

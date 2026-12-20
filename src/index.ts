@@ -3,10 +3,15 @@ export { openDatabase, SCHEMA_VERSION, withTransaction } from "./db.ts";
 export {
   blobToFloat32,
   EmbeddingError,
+  extractMarkdownSections,
   float32ToBlob,
   formatEmbeddingInput,
+  MAX_SECTION_HEADING_CHARS,
+  MAX_SKILL_SECTIONS,
+  MAX_TOTAL_SECTIONS_CHARS,
   normalizeVector,
   OpenAIEmbeddingClient,
+  SKILL_EMBEDDING_LEAD_CHARS,
   type EmbedOptions,
   type EmbeddingProvider,
 } from "./embedding.ts";
@@ -32,6 +37,7 @@ export {
 export {
   LiteMemError,
   MemoryStore,
+  SKILL_SUMMARY_PREVIEW_CHARS,
   type MemoryStoreOptions,
   type WriteFenceOptions,
 } from "./store.ts";

@@ -2,12 +2,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('preference', 'experience', 'fact')),
+  kind TEXT NOT NULL CHECK (kind IN ('preference', 'experience', 'fact', 'skill')),
   scope TEXT NOT NULL DEFAULT 'global',
   title TEXT NOT NULL,
   applies_when TEXT NOT NULL DEFAULT '',
@@ -66,6 +66,85 @@ CREATE INDEX IF NOT EXISTS idx_memory_revisions_source_session
   ON memory_revisions (source_session, rev_id DESC);
 `;
 
+function migrateV1ToV2(db: DatabaseSync): void {
+  // SQLite 12-step table rebuild: PRAGMA foreign_keys MUST be toggled OUTSIDE a transaction.
+  // Disabling foreign_keys prevents DROP TABLE memories from triggering ON DELETE CASCADE
+  // on memory_embeddings and preserves all self-referencing superseded_by links.
+  db.exec("PRAGMA foreign_keys = OFF;");
+  try {
+    withTransaction(db, () => {
+      // Re-check user_version inside BEGIN IMMEDIATE for cross-process idempotency.
+      const uvRow = db.prepare("PRAGMA user_version").get() as
+        | { user_version?: number }
+        | undefined;
+      if (Number(uvRow?.user_version ?? 0) >= 2) {
+        return;
+      }
+
+      db.exec("DROP TABLE IF EXISTS memories_v2_new;");
+      db.exec(`
+        CREATE TABLE memories_v2_new (
+          id TEXT PRIMARY KEY,
+          kind TEXT NOT NULL CHECK (kind IN ('preference', 'experience', 'fact', 'skill')),
+          scope TEXT NOT NULL DEFAULT 'global',
+          title TEXT NOT NULL,
+          applies_when TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL,
+          keywords TEXT NOT NULL DEFAULT '',
+          origin TEXT NOT NULL DEFAULT 'agent' CHECK (origin IN ('user', 'agent')),
+          pinned INTEGER NOT NULL DEFAULT 0,
+          status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'deleted')),
+          superseded_by TEXT REFERENCES memories(id),
+          content_hash TEXT NOT NULL,
+          source_session TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          last_confirmed_at INTEGER NOT NULL
+        );
+
+        INSERT INTO memories_v2_new (
+          id, kind, scope, title, applies_when, content, keywords,
+          origin, pinned, status, superseded_by, content_hash,
+          source_session, created_at, updated_at, last_confirmed_at
+        )
+        SELECT
+          id, kind, scope, title, applies_when, content, keywords,
+          origin, pinned, status, superseded_by, content_hash,
+          source_session, created_at, updated_at, last_confirmed_at
+        FROM memories;
+
+        DROP TABLE memories;
+
+        ALTER TABLE memories_v2_new RENAME TO memories;
+
+        CREATE INDEX IF NOT EXISTS idx_memories_active_lookup
+          ON memories (status, scope, kind, pinned DESC, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_memories_active_hash
+          ON memories (content_hash) WHERE status = 'active';
+      `);
+
+      const fkViolations = db.prepare("PRAGMA foreign_key_check").all();
+      if (fkViolations.length > 0) {
+        throw new Error(
+          `SQLite v1->v2 migration failed foreign_key_check with ${fkViolations.length} violation(s)`,
+        );
+      }
+
+      db.exec("PRAGMA user_version = 2;");
+    });
+  } finally {
+    db.exec("PRAGMA foreign_keys = ON;");
+  }
+
+  const postFkViolations = db.prepare("PRAGMA foreign_key_check").all();
+  if (postFkViolations.length > 0) {
+    throw new Error(
+      `Post-migration foreign_key_check failed with ${postFkViolations.length} violation(s)`,
+    );
+  }
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ":memory:" && !dbPath.startsWith("file:")) {
     const dir = path.dirname(path.resolve(dbPath));
@@ -83,8 +162,25 @@ export function openDatabase(dbPath: string): DatabaseSync {
   db.exec("PRAGMA busy_timeout = 5000;");
   db.exec("PRAGMA foreign_keys = ON;");
 
-  db.exec(SCHEMA_SQL);
-  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  const hasMemoriesTable = Boolean(
+    db
+      .prepare("SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'memories'")
+      .get(),
+  );
+  const currentVersion = Number(
+    (db.prepare("PRAGMA user_version").get() as { user_version?: number } | undefined)
+      ?.user_version ?? 0,
+  );
+
+  if (!hasMemoriesTable) {
+    db.exec(SCHEMA_SQL);
+    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+  } else {
+    if (currentVersion < 2) {
+      migrateV1ToV2(db);
+    }
+    db.exec(SCHEMA_SQL);
+  }
 
   return db;
 }

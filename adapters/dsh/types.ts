@@ -1,5 +1,6 @@
 import type {
   BootstrapResponse,
+  ContentMode,
   CreateParams,
   CreateResponse,
   DeleteParams,
@@ -12,6 +13,7 @@ import type {
   RecallResponse,
   SearchParams,
   SearchResponse,
+  SearchResultItem,
   SessionRevisionItem,
   UpdateParams,
   UpdateResponse,
@@ -25,6 +27,7 @@ import type {
 
 export type {
   BootstrapResponse,
+  ContentMode,
   CreateParams,
   CreateResponse,
   DeleteParams,
@@ -37,6 +40,7 @@ export type {
   RecallResponse,
   SearchParams,
   SearchResponse,
+  SearchResultItem,
   SessionRevisionItem,
   UpdateParams,
   UpdateResponse,
@@ -72,6 +76,7 @@ export type ResolvedSidecarRoute =
 
 export const LITEMEM_TOOL_NAMES = [
   "memory_search",
+  "memory_get",
   "trigger_memory_update",
   "memory_create",
   "memory_update",
@@ -543,7 +548,12 @@ export interface WriteExtractionSummary {
   error?: string;
 }
 
-export type TurnReadSource = "bootstrap" | "recall" | "fork-watcher" | "memory_search";
+export type TurnReadSource =
+  | "bootstrap"
+  | "recall"
+  | "fork-watcher"
+  | "memory_search"
+  | "memory_get";
 
 export interface TurnReadActivityItem {
   readonly source: TurnReadSource;
@@ -553,6 +563,9 @@ export interface TurnReadActivityItem {
   readonly title: string;
   readonly appliesWhen?: string;
   readonly content?: string;
+  readonly contentMode?: ContentMode;
+  readonly totalChars?: number;
+  readonly sections?: readonly string[];
   readonly score?: number;
   readonly vectorScore?: number;
   readonly channels?: readonly ("bm25" | "vector")[];

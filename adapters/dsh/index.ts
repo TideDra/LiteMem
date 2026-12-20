@@ -43,6 +43,7 @@ export {
 export {
   buildReadWatcherPrompt,
   buildShadowWatchInstruction,
+  MAX_WATCHER_FULL_SKILLS,
   parseSelectedIdsJson,
   runForkReadWatcher,
 } from "./read-watcher.ts";
@@ -52,6 +53,8 @@ export {
   createAdapterUserMessage,
   extractAlreadySurfacedIds,
   extractHumanPromptText,
+  extractSkillHintIds,
+  extractSurfacedMemoryIds,
   formatRelativeAge,
   isHumanUserMessage,
   messageText,
@@ -59,6 +62,7 @@ export {
   renderBootstrapBlock,
   renderMemoryVerbatim,
   renderRecallBlock,
+  renderSkillSummary,
 } from "./render.ts";
 export {
   DEFAULT_LITEMEM_DSH_CONFIG,

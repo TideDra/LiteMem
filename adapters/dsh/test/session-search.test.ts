@@ -1055,7 +1055,7 @@ describe("DSH session_search isolated FTS5 tool", () => {
     assert.equal(SESSION_SEARCH_TOOL_NAME, "session_search");
     assert.equal(SESSION_SEARCH_TOOL_SCHEMA.name, "session_search");
     assert.equal(isLiteMemToolName("session_search"), true);
-    assert.equal(SHADOW_FOUR_TOOL_SCHEMAS.length, 4, "SHADOW_FOUR_TOOL_SCHEMAS must stay strictly 4 tools");
+    assert.equal(SHADOW_FOUR_TOOL_SCHEMAS.length, 5, "SHADOW_FOUR_TOOL_SCHEMAS must stay strictly 5 LiteMem tools (incl. memory_get, excl. session_search/trigger_memory_update)");
     assert.ok(
       !SHADOW_FOUR_TOOL_SCHEMAS.some((t) => t.name === "session_search"),
       "Parallel Shadow must never include session_search",
@@ -1088,7 +1088,7 @@ describe("DSH session_search isolated FTS5 tool", () => {
     disabledAdapter.mount();
     try {
       assert.equal(disabledHost.registeredTools.has("session_search"), false);
-      assert.equal(disabledHost.registeredTools.size, 5);
+      assert.equal(disabledHost.registeredTools.size, 6);
     } finally {
       await disabledAdapter.dispose();
     }

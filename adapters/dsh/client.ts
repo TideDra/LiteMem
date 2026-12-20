@@ -269,16 +269,20 @@ export class LiteMemClient {
     return this.requestJson<SearchResponse>("POST", "/v1/search", params, opts);
   }
 
-  async getMemory(id: string, signal?: AbortSignal): Promise<GetMemoryResponse> {
+  async getMemory(
+    id: string,
+    signalOrOptions?: AbortSignal | LiteMemRequestOptions,
+  ): Promise<GetMemoryResponse> {
     const trimmed = typeof id === "string" ? id.trim() : "";
     if (trimmed.length === 0) {
       throw new LiteMemClientError("id is required", "VALIDATION_ERROR", 400);
     }
+    const opts = normalizeRequestOptions(signalOrOptions);
     return this.requestJson<GetMemoryResponse>(
       "GET",
       `/v1/memories/${encodeURIComponent(trimmed)}`,
       undefined,
-      { signal },
+      opts,
     );
   }
 

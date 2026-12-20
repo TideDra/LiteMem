@@ -651,7 +651,7 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
         description: t.description,
         parameters: t.parameters,
       }));
-      assert.equal(allMainTools.length, 8);
+      assert.equal(allMainTools.length, 9);
 
       session.push(makeSystem("s0", "Main Gemini system prompt"));
       session.push(makeHuman("u1", "Investigate SQLITE_BUSY in shadow-test"));
@@ -923,7 +923,7 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
         assert.equal(call.sessionId, `litemem-shadow-${session.id}`);
         assert.equal(call.model, "gemini-4-hydrogen");
         assert.equal(call.reasoningEffort, "medium");
-        assert.equal(call.tools?.length, 4, "Shadow must always declare fixed 4 tools");
+        assert.equal(call.tools?.length, 5, "Shadow must always declare fixed 5 tools");
         assert.equal(sha256Json(call.tools), expectedToolsHash, `Shadow tools[] SHA-256 must be invariant at call #${i}`);
         assert.equal(call.messages[0]?.role, "system");
         assert.equal((call.messages[0]?.content[0] as { text: string }).text, expectedSysPrompt);
@@ -1427,7 +1427,7 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
       const phaseACall = host.llmCalls.at(-1)!;
       assert.equal(phaseACall.purpose, "litemem-shadow-write-extractor");
       assert.equal(phaseACall.model, "gemini-4-hydrogen");
-      assert.equal(phaseACall.tools?.length, 4);
+      assert.equal(phaseACall.tools?.length, 5);
 
       // Phase B: Main switches mid-session to gpt-6.3-astra -> shared-prefix Fork!
       session.push(makeHuman("u2", "TURN2_ON_GPT6"));

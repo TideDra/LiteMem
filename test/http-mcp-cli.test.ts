@@ -101,7 +101,7 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
       );
       assert.deepEqual(
         listTools.data!.result.tools.map((t) => t.name),
-        ["memory_search", "memory_create", "memory_update", "memory_delete"],
+        ["memory_search", "memory_get", "memory_create", "memory_update", "memory_delete"],
       );
 
       // 3. Create memories via MCP tools/call
@@ -1357,6 +1357,222 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
       releaseEmbed();
       await srv.close();
       store.close();
+    }
+  });
+
+  it("supports kind='skill' end-to-end over HTTP (/v1/search, /v1/recall, GET /v1/memories/:id), MCP (memory_get + updated schemas), and CLI (list --kind skill)", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-skill-http-"));
+    const dbPath = path.join(dir, "skill.db");
+    const store = new MemoryStore({
+      config: { dbPath },
+      embeddingProvider: new TopicEmbeddingProvider(),
+    });
+    const started = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+
+    try {
+      // 1. Verify MCP tools/list schemas include "skill" and memory_get
+      const listRes = await postJson<{
+        result: {
+          tools: Array<{
+            name: string;
+            description: string;
+            inputSchema: { properties?: Record<string, Record<string, unknown>> };
+          }>;
+        };
+      }>(`${started.url}/mcp`, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/list",
+      });
+      assert.equal(listRes.status, 200);
+      const tools = new Map(listRes.data!.result.tools.map((t) => [t.name, t]));
+      assert.ok(tools.has("memory_get"));
+      assert.ok(tools.get("memory_search")!.description.includes("content_mode"));
+      assert.ok(tools.get("memory_search")!.description.includes("memory_get"));
+      assert.deepEqual(
+        (tools.get("memory_search")!.inputSchema.properties!.kinds as { items: { enum: string[] } })
+          .items.enum,
+        ["preference", "experience", "fact", "skill"],
+      );
+      assert.deepEqual(
+        (tools.get("memory_create")!.inputSchema.properties!.kind as { enum: string[] }).enum,
+        ["preference", "experience", "fact", "skill"],
+      );
+      assert.deepEqual(
+        (tools.get("memory_update")!.inputSchema.properties!.kind as { enum: string[] }).enum,
+        ["preference", "experience", "fact", "skill"],
+      );
+
+      // 2. Create a long skill SOP (>320 chars) via MCP memory_create
+      const fullSkillContent = [
+        "# LiteMem SQLite Recovery Runbook",
+        "Complete operator runbook for recovering LiteMem SQLite WAL databases cleanly without losing revisions.",
+        "",
+        "## Pre-Recovery Snapshot",
+        "Always copy memory.sqlite, memory.sqlite-wal, and memory.sqlite-shm to a timestamped backup directory first.",
+        "",
+        "## Integrity Verification",
+        "Run `PRAGMA integrity_check;` and `PRAGMA foreign_key_check;` before restarting the HTTP server.",
+        "",
+        "## Reindex & Smoke Test",
+        "Execute `litemem reindex --force` and confirm `/v1/health` reports active_embeddings === active_memories.",
+      ].join("\n");
+      assert.ok(fullSkillContent.length > 320);
+
+      const createRes = await postJson<{
+        result: { isError: boolean; structuredContent: { status: string; memory: { id: string; content: string } } };
+      }>(`${started.url}/mcp`, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "memory_create",
+          arguments: {
+            kind: "skill",
+            scope: "repo:litemem",
+            pinned: true,
+            origin: "user",
+            title: "LiteMem SQLite Recovery Runbook",
+            applies_when: "recovering LiteMem SQLite WAL databases",
+            keywords: "litemem sqlite wal recovery integrity_check",
+            content: fullSkillContent,
+          },
+        },
+      });
+      assert.equal(createRes.status, 200);
+      assert.equal(createRes.data!.result.isError, false);
+      const skillId = createRes.data!.result.structuredContent.memory.id;
+
+      // 3. MCP memory_search returns summary projection (content_mode='summary', truncated=true, sections, total_chars)
+      const mcpSearch = await postJson<{
+        result: {
+          isError: boolean;
+          structuredContent: {
+            results: Array<{
+              memory: { id: string; content: string };
+              content_mode: string;
+              truncated: boolean;
+              total_chars?: number;
+              sections?: string[];
+            }>;
+          };
+        };
+      }>(`${started.url}/mcp`, {
+        jsonrpc: "2.0",
+        id: 3,
+        method: "tools/call",
+        params: {
+          name: "memory_search",
+          arguments: {
+            query: "LiteMem SQLite WAL recovery",
+            scope: "repo:litemem",
+            kinds: ["skill"],
+          },
+        },
+      });
+      assert.equal(mcpSearch.status, 200);
+      assert.equal(mcpSearch.data!.result.isError, false);
+      const searchItem = mcpSearch.data!.result.structuredContent.results[0]!;
+      assert.equal(searchItem.memory.id, skillId);
+      assert.equal(searchItem.content_mode, "summary");
+      assert.equal(searchItem.truncated, true);
+      assert.equal(searchItem.total_chars, fullSkillContent.length);
+      assert.deepEqual(searchItem.sections, [
+        "LiteMem SQLite Recovery Runbook",
+        "Pre-Recovery Snapshot",
+        "Integrity Verification",
+        "Reindex & Smoke Test",
+      ]);
+      assert.ok(searchItem.memory.content.length <= 320);
+
+      // 4. HTTP POST /v1/recall also returns explicit summary projection
+      const httpRecall = await postJson<RecallResponse>(`${started.url}/v1/recall`, {
+        query: "LiteMem SQLite WAL recovery integrity_check",
+        scope: "repo:litemem",
+      });
+      assert.equal(httpRecall.status, 200);
+      const recallItem = httpRecall.data!.results.find((r) => r.memory.id === skillId);
+      assert.ok(recallItem);
+      assert.equal(recallItem.content_mode, "summary");
+      assert.equal(recallItem.truncated, true);
+      assert.equal(recallItem.total_chars, fullSkillContent.length);
+      assert.ok(recallItem.memory.content.length <= 320);
+
+      // 5. MCP memory_get returns 100% full untruncated content
+      const mcpGet = await postJson<{
+        result: { isError: boolean; structuredContent: { memory: { id: string; content: string } } };
+      }>(`${started.url}/mcp`, {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: {
+          name: "memory_get",
+          arguments: { id: skillId },
+        },
+      });
+      assert.equal(mcpGet.status, 200);
+      assert.equal(mcpGet.data!.result.isError, false);
+      assert.equal(mcpGet.data!.result.structuredContent.memory.id, skillId);
+      assert.equal(mcpGet.data!.result.structuredContent.memory.content, fullSkillContent);
+
+      // 6. MCP memory_get with nonexistent ID returns isError: true NOT_FOUND
+      const mcpGetMissing = await postJson<{
+        result: { isError: boolean; structuredContent: { error: string } };
+      }>(`${started.url}/mcp`, {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: {
+          name: "memory_get",
+          arguments: { id: "nonexistent_skill_id" },
+        },
+      });
+      assert.equal(mcpGetMissing.status, 200);
+      assert.equal(mcpGetMissing.data!.result.isError, true);
+      assert.equal(mcpGetMissing.data!.result.structuredContent.error, "NOT_FOUND");
+
+      // 7. HTTP GET /v1/memories/:id returns 100% full untruncated content
+      const httpGet = await fetch(`${started.url}/v1/memories/${encodeURIComponent(skillId)}`);
+      assert.equal(httpGet.status, 200);
+      const httpGetBody = (await httpGet.json()) as { memory: { content: string } };
+      assert.equal(httpGetBody.memory.content, fullSkillContent);
+
+      // 8. CLI `list --kind skill --json` works cleanly
+      const cliOut = execFileSync(
+        process.execPath,
+        [CLI_PATH, "list", "--db", dbPath, "--no-embedding", "--kind", "skill", "--json"],
+        { encoding: "utf8" },
+      );
+      const parsedCli = JSON.parse(cliOut) as { total: number; items: Array<{ id: string; kind: string }> };
+      assert.equal(parsedCli.total, 1);
+      assert.equal(parsedCli.items[0]!.id, skillId);
+      assert.equal(parsedCli.items[0]!.kind, "skill");
+
+      // 9. MCP memory_get on a deleted skill returns { found: false, status: "deleted", memory: null } safely
+      await store.delete({ id: skillId, reason: "obsolete runbook" });
+      const mcpGetDeleted = await postJson<{
+        result: {
+          isError: boolean;
+          structuredContent: { found: boolean; status: string; memory: unknown };
+        };
+      }>(`${started.url}/mcp`, {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: {
+          name: "memory_get",
+          arguments: { id: skillId },
+        },
+      });
+      assert.equal(mcpGetDeleted.status, 200);
+      assert.equal(mcpGetDeleted.data!.result.isError, false);
+      assert.equal(mcpGetDeleted.data!.result.structuredContent.found, false);
+      assert.equal(mcpGetDeleted.data!.result.structuredContent.status, "deleted");
+      assert.equal(mcpGetDeleted.data!.result.structuredContent.memory, null);
+    } finally {
+      await started.close();
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });
