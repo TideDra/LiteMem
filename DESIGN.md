@@ -149,8 +149,12 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
   - **完整保留读路径**：`global` 作用域 Bootstrap、每轮 `/v1/recall`、Read Watcher 与 `memory_search` 照常工作。
   - **完全关闭写路径**：不计数/不调度任何自动写提取（`turn_end_throttle`、`idle_timer`、`pre_compact`、`session_end`）且绝不武装空闲定时器；`tools/pre-execute` 显式拒绝 `trigger_memory_update` 并说明只读临时会话原因；`onTriggerMemoryUpdate` 纵深防御直接返回 `{ status: "skipped", reason: "explicit_tool", ... }`（零 LLM 调用、零写入）；`memory_create`/`memory_update`/`memory_delete` 继续保持硬拦截。
 
-### 4.5 DSH Web UI 每轮记忆读写可见性（`conversation.chat.turnTail`，零构建 & 0 KV-Cache 影响）
-- **零侵入设计**：严禁向 LLM `messages[]` 注入任何额外消息，且 `trigger_memory_update()` 工具返回值严格只含精简摘要与 ID 列表（绝不序列化 `mutations` 或记忆正文至主会话上下文），100% 保持 0 KV-Cache 影响；前端 `adapters/dsh/client.js` 为零构建纯原生 JS（无生产依赖、无打包步骤），通过 `window.__ModuleLoader__.load({ id: "@local/dsh-litemem-memory", ... })` 注册并挂载至 DSH 原生 `conversation.chat.turnTail` 插槽。
+### 4.5 DSH Web UI 每轮记忆读写可见性（`conversation.chat.turnTail` + `conversation.input.dock`，零构建 & 0 KV-Cache 影响）
+- **零侵入设计**：严禁向 LLM `messages[]` 注入任何额外消息，且 `trigger_memory_update()` 工具返回值严格只含精简摘要与 ID 列表（绝不序列化 `mutations` 或记忆正文至主会话上下文），100% 保持 0 KV-Cache 影响；前端 `adapters/dsh/client.js` 为零构建纯原生 JS（无生产依赖、无打包步骤），通过 `window.__ModuleLoader__.load({ id: "@local/dsh-litemem-memory", ... })` 仅使用 DSH 官方公共插槽注册并挂载至 `conversation.chat.turnTail`（已结束轮次）与 `conversation.input.dock`（进行中轮次实时胶囊）。
+- **轮中实时胶囊与零重复无缝交接（`conversation.input.dock` → `conversation.chat.turnTail`）**：
+  - `RunningTurnMemoryDock` 挂载于输入框上方的 `conversation.input.dock` 插槽，仅当 `useChat` 快照中最新轮次严格处于运行中（`turn.status === "open"`、无 `turn/end` 且尚未生成 `turn-tail` 节点）且该轮已产生 `≥ 1` 条读/写活动时渲染带微弱脉冲点的实时胶囊（ZH：`本轮记忆活动（进行中）· 读 N 条 · 写 M 条` / EN：`Memory activity (live) · N read · M written`）；0 读 0 写轮次返回 `null`（零占位干扰）。
+  - 复用与 `TurnMemoryTail` 完全一致的快照解析、Host SSE 活动流（`recordTurnReads()` / `recordTurnWrites()` 轮中即时推送，共享按会话引用计数的单条 `EventSource` 连接，绝不重复建连）、相似度百分比 / `BM25` 徽章、`skill` / `memory_get` 徽章与乐观锁 CAS 行内编辑/删除；展开面板高度限定为 `max-height: min(45vh, 360px); overflow-y: auto;` 防止遮挡输入框。
+  - 当 `turn/end` 到达（`turn.status === "closed"` 或 `turn-tail` 节点落地）时，`RunningTurnMemoryDock` 在同一提交中立即返回 `null`，无缝交接给 `conversation.chat.turnTail`，保证零重复胶囊且卸载时双插槽注册完整清理。
 - **精准读可见性（真实历史，非重放猜测）**：严格校验 `node.kind === "context"` 且 `source.kind === "litemem-memory"`（绝不误解析用户消息中引用的 `<litemem-*>` XML），直接从 `useChat` 快照按 `turn.turn`（兼容 DSH 0.2.3 嵌套 `location.turn.turn`）解析该轮实际注入的 `<litemem-bootstrap>`（含全量偏好与标题图）与 `<litemem-recall source="recall|fork-watcher">`，以及该轮 `memory_search` 工具调用结果，并与 Host 内存活动记录去重互补。
 - **精准写可见性（时点准确、带外持久化归因 & SSE 实时失效）**：
   - `SessionWriteExtractor` 从既有 REST 响应（含精确 `revision_id`）带外采集结构化 `mutations`（零额外网络请求），Host 维护有界 LRU 活动表并将精确 `(sessionId, turn, triggerReason, revisionId)` 原子持久化至带外 JSON 文件（重启不丢失归因，绝不触碰 `memory.sqlite` 4 表 `user_version=1` 架构），绝不按时间戳或窗口兜底错归因。

@@ -906,7 +906,7 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
     assert.deepEqual([...mod.inject], ["slots"]);
 
     const slotCalls: Array<{ name: string; spec: any; component: any }> = [];
-    let slotDisposed = false;
+    const disposedSlots = new Set<string>();
     let activeLocale = "zh-CN";
     const localeSubs = new Set<() => void>();
 
@@ -918,7 +918,7 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
         register(spec: any, component: any) {
           slotCalls.push({ name: spec.name, spec, component });
           return () => {
-            slotDisposed = true;
+            disposedSlots.add(spec.name);
           };
         },
       },
@@ -940,10 +940,13 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
     };
 
     const disposePlugin = mod.apply(mockClientCtx);
-    assert.equal(slotCalls.length, 1);
+    assert.equal(slotCalls.length, 2);
     assert.equal(slotCalls[0]!.name, "conversation.chat.turnTail");
     assert.equal(slotCalls[0]!.spec.id, "litemem-memory-turn-tail");
     assert.deepEqual({ ...slotCalls[0]!.spec.inject("sess-42") }, { sessionId: "sess-42" });
+    assert.equal(slotCalls[1]!.name, "conversation.input.dock");
+    assert.equal(slotCalls[1]!.spec.id, "litemem-memory-running-dock");
+    assert.deepEqual({ ...slotCalls[1]!.spec.inject("sess-42") }, { sessionId: "sess-42" });
     assert.ok(styles.has("dsh-litemem-memory-styles"));
 
     const now = 1_700_200_000_000;
@@ -1489,7 +1492,8 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
     unmount();
     sseStore.disposeAll();
     disposePlugin();
-    assert.equal(slotDisposed, true);
+    assert.equal(disposedSlots.has("conversation.chat.turnTail"), true);
+    assert.equal(disposedSlots.has("conversation.input.dock"), true);
   });
 
   it("strictly matches writes by exact revisionId only (Turn 10 update:m rev4 never displays pre-window unattributed update:m rev2) and refreshes on the FIRST SSE ready event", async () => {
@@ -3678,6 +3682,746 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
       uiStore.disposeAll();
       disposePlugin();
       adapter.dispose();
+    } finally {
+      await srv.close();
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("DSH Live Mid-Turn Memory Dock (conversation.input.dock) & Seamless Handoff", () => {
+  function openTurnLoc(turn: number) {
+    return { kind: "turn", turn: { turn, status: "open", end: undefined, data: new Map() } };
+  }
+  function openStepLoc(turn: number, step: number) {
+    return { kind: "step", turn: { turn, status: "open", end: undefined, data: new Map() }, step: { step } };
+  }
+
+  it("renders null for open turn with 0 reads & 0 writes, streams live Recall/Watcher/memory_search/memory_get/writes with inline Edit & Delete CRUD, and hands off cleanly with zero duplicates on turn close", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-live-dock-crud-"));
+    const activityStorePath = path.join(tmpDir, "dsh-turn-activity.json");
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const client = new LiteMemClient({ baseUrl: srv.url });
+
+    try {
+      const skillMem = await store.create({
+        kind: "skill",
+        scope: "global",
+        title: "Canary Deploy SOP",
+        applies_when: "deploying canary",
+        keywords: "canary deploy sop",
+        content: [
+          "## Step 1: Verify Canary",
+          "Run canary health checks before promoting traffic.",
+          "",
+          "## Step 2: Promote",
+          "Shift 10% -> 50% -> 100% while monitoring p99 latency and error budgets across all availability zones. " +
+            "Roll back immediately if error rate exceeds 0.5% for 2 consecutive minutes.",
+        ].join("\n"),
+      });
+      const skillId = skillMem.memory!.id;
+
+      const watcherFact = await store.create({
+        kind: "experience",
+        scope: "repo:/work/app",
+        title: "Avoid parallel SQLite DDL",
+        applies_when: "running migrations",
+        keywords: "sqlite migration",
+        content: "Always serialize schema migrations with an exclusive transaction.",
+      });
+      const watcherId = watcherFact.memory!.id;
+
+      const searchFact = await store.create({
+        kind: "fact",
+        scope: "repo:/work/app",
+        title: "Metrics scrape port 9100",
+        applies_when: "checking prometheus",
+        keywords: "metrics port 9100",
+        content: "Prometheus scrapes /metrics on port 9100.",
+      });
+      const searchId = searchFact.memory!.id;
+
+      const llm = createScriptedLlm(() => textStopChunks("ok"));
+      const host = createMockHost({ llm, withConnection: true, useCordisInject: false });
+      const adapter = new LiteMemDshAdapter(
+        host.ctx,
+        { baseUrl: srv.url, activityStorePath, idleFlushMs: 0 },
+        client,
+      );
+      adapter.mount();
+
+      const activityRoute = host.registeredRoutes.get(LITEMEM_SESSION_ACTIVITY_PATH)!;
+      const memoryRoute = host.registeredRoutes.get(LITEMEM_MEMORY_ITEM_PATH)!;
+
+      // Separate mini-React instances so RunningTurnMemoryDock and TurnMemoryTail can coexist simultaneously!
+      const dockReact = createMiniReact();
+      const tailReact = createMiniReact();
+      const { mod: dockMod, styles: dockStyles } = loadClientModule(dockReact.ReactStub);
+      const { mod: tailMod } = loadClientModule(tailReact.ReactStub);
+
+      // Verify CSS caps expanded dock panel height cleanly above composer
+      let activeLocale = "zh-CN";
+      const localeSubs = new Set<() => void>();
+      const registeredSlots: string[] = [];
+      const disposedSlots: string[] = [];
+      const disposePlugin = dockMod.apply({
+        slots: {
+          inject(_name: string, fn: () => () => void) {
+            return fn();
+          },
+          register(spec: any) {
+            registeredSlots.push(`${spec.name}:${spec.id}`);
+            return () => {
+              disposedSlots.push(`${spec.name}:${spec.id}`);
+            };
+          },
+        },
+        inject(services: string[], cb: (scope: any) => any) {
+          if (services.includes("locale")) {
+            const cleanup = cb({
+              get: () => ({
+                getSnapshot: () => ({ active: activeLocale }),
+                subscribe: (fn: () => void) => {
+                  localeSubs.add(fn);
+                  return () => localeSubs.delete(fn);
+                },
+              }),
+            });
+            return { dispose: () => cleanup?.() };
+          }
+          return { dispose: () => {} };
+        },
+      });
+      assert.deepEqual(registeredSlots, [
+        "conversation.chat.turnTail:litemem-memory-turn-tail",
+        "conversation.input.dock:litemem-memory-running-dock",
+      ]);
+      const cssText = dockStyles.get("dsh-litemem-memory-styles")?.textContent ?? "";
+      assert.match(cssText, /\.litemem-dock-card\s*\{[^}]*max-height:\s*min\(45vh,\s*360px\)/u);
+      assert.match(cssText, /\.litemem-dock-card\s*\{[^}]*overflow-y:\s*auto/u);
+
+      // Shared EventSource spy to prove ref-counted single connection across dock & turnTail
+      const openedEventSources: Array<{
+        url: string;
+        closed: boolean;
+        listeners: Map<string, Set<() => void>>;
+        emit(type: string): void;
+      }> = [];
+      class FakeEventSource {
+        url: string;
+        closed = false;
+        listeners = new Map<string, Set<() => void>>();
+        constructor(url: string) {
+          this.url = url;
+          openedEventSources.push(this);
+        }
+        addEventListener(type: string, fn: () => void) {
+          let s = this.listeners.get(type);
+          if (!s) {
+            s = new Set();
+            this.listeners.set(type, s);
+          }
+          s.add(fn);
+        }
+        removeEventListener(type: string, fn: () => void) {
+          this.listeners.get(type)?.delete(fn);
+        }
+        emit(type: string) {
+          for (const fn of [...(this.listeners.get(type) ?? [])]) fn();
+        }
+        close() {
+          this.closed = true;
+        }
+      }
+
+      const now = 1_700_800_000_000;
+      let hostTurnsPayload: SessionMemoryActivityResponse = {
+        ok: true,
+        sessionId: "sess-live-1",
+        turns: [],
+        unattributedWrites: [],
+        updatedAt: now,
+      };
+
+      const sharedStore = dockMod._internals.createSessionActivityStore({
+        eventSourceImpl: FakeEventSource,
+        fetchImpl: async (url: string, init?: RequestInit) => {
+          if (url.startsWith(LITEMEM_MEMORY_ITEM_PATH)) {
+            return memoryRoute.fetch(new Request(`http://localhost${url}`, init));
+          }
+          if (url.startsWith(LITEMEM_SESSION_ACTIVITY_PATH)) {
+            return new Response(JSON.stringify(hostTurnsPayload), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return activityRoute.fetch(new Request(`http://localhost${url}`, init));
+        },
+      });
+      const DockComp = dockMod._internals.createRunningTurnMemoryDockComponent(sharedStore);
+      const TailComp = tailMod._internals.createTurnMemoryTailComponent(sharedStore);
+
+      // 1. Open Turn 1 with 0 reads & 0 writes -> dock returns null (zero placeholder clutter)
+      const emptyOpenNodes = new Map<string, any>([
+        [
+          "t1:user",
+          {
+            kind: "user",
+            location: openTurnLoc(1),
+            data: { time: now, content: [{ type: "text", text: "Hello" }] },
+          },
+        ],
+      ]);
+      let currentSnapshot: any = {
+        order: [...emptyOpenNodes.keys()],
+        nodes: emptyOpenNodes,
+        timeline: {
+          turnOrder: [1],
+          turns: new Map([[1, { turn: 1, status: "open", end: undefined, data: new Map() }]]),
+        },
+        locations: { getTurn: (t: number) => (t === 1 ? ["t1:user"] : []) },
+        legacy: { turnEnds: new Map() },
+      };
+      const useChat = (selector: (snap: any) => any) => selector(currentSnapshot);
+
+      assert.equal(dockMod._internals.resolveActiveOpenTurn(currentSnapshot), 1);
+      const emptyDock = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+      assert.equal(emptyDock, null, "Open turn with 0 reads and 0 writes MUST render null");
+      assert.equal(openedEventSources.length, 1, "Active open turn subscribes once to shared SSE");
+
+      // 2. Mid-turn activity streams in: Recall (skill summary) + Read Watcher + memory_search + memory_get + write!
+      const recallSkillXml = renderRecallBlock(
+        [
+          {
+            memory: skillMem.memory!,
+            score: 0.032,
+            bm25_score: 0.8,
+            vector_score: 0.89,
+            channels: ["bm25", "vector"],
+            content_mode: "summary",
+            truncated: true,
+            total_chars: skillMem.memory!.content.length,
+            sections: ["Step 1: Verify Canary", "Step 2: Promote"],
+          },
+        ],
+        "recall",
+        now + 10,
+      )!;
+      const watcherXml = renderRecallBlock([watcherFact.memory!], "fork-watcher", now + 20)!;
+
+      const liveNodes = new Map<string, any>([
+        [
+          "t1:user",
+          {
+            kind: "user",
+            location: openTurnLoc(1),
+            data: { time: now, content: [{ type: "text", text: "Deploy canary safely" }] },
+          },
+        ],
+        [
+          "t1:recall",
+          {
+            kind: "context",
+            location: openStepLoc(1, 1),
+            data: {
+              kind: "context",
+              time: now + 10,
+              source: { kind: "litemem-memory", stage: "recall" },
+              content: [{ type: "text", text: recallSkillXml }],
+            },
+          },
+        ],
+        [
+          "t1:watcher",
+          {
+            kind: "context",
+            location: openStepLoc(1, 2),
+            data: {
+              kind: "context",
+              time: now + 20,
+              source: { kind: "litemem-memory", stage: "fork-watcher" },
+              content: [{ type: "text", text: watcherXml }],
+            },
+          },
+        ],
+        [
+          "t1:search",
+          {
+            kind: "tool-call",
+            location: openStepLoc(1, 2),
+            data: {
+              root: {
+                kind: "tool-result",
+                name: "memory_search",
+                call: { name: "memory_search", argsRaw: JSON.stringify({ query: "metrics port" }) },
+                isError: false,
+                time: now + 30,
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      mode: "bm25_only",
+                      results: [
+                        {
+                          score: 0.02,
+                          channels: ["bm25"],
+                          memory: searchFact.memory!,
+                        },
+                      ],
+                    }),
+                  },
+                ],
+                subCalls: [],
+              },
+            },
+          },
+        ],
+        [
+          "t1:get",
+          {
+            kind: "tool-call",
+            location: openStepLoc(1, 3),
+            data: {
+              root: {
+                kind: "tool-result",
+                name: "memory_get",
+                call: { name: "memory_get", argsRaw: JSON.stringify({ id: skillId }) },
+                isError: false,
+                time: now + 40,
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({ found: true, memory: skillMem.memory! }),
+                  },
+                ],
+                subCalls: [],
+              },
+            },
+          },
+        ],
+      ]);
+
+      currentSnapshot = {
+        order: [...liveNodes.keys()],
+        nodes: liveNodes,
+        timeline: {
+          turnOrder: [1],
+          turns: new Map([[1, { turn: 1, status: "open", end: undefined, data: new Map() }]]),
+        },
+        locations: {
+          getTurn: (t: number) =>
+            t === 1 ? ["t1:user", "t1:recall", "t1:watcher", "t1:search", "t1:get"] : [],
+        },
+        legacy: { turnEnds: new Map() },
+      };
+
+      // Host also has enriched Recall vectorScore/channels + an explicit mid-turn write!
+      hostTurnsPayload = {
+        ok: true,
+        sessionId: "sess-live-1",
+        turns: [
+          {
+            turn: 1,
+            reads: [
+              {
+                source: "recall",
+                id: skillId,
+                kind: "skill",
+                scope: "global",
+                title: "Canary Deploy SOP",
+                content: skillMem.memory!.content,
+                contentMode: "summary",
+                vectorScore: 0.89,
+                channels: ["bm25", "vector"],
+                timestamp: now + 10,
+              },
+            ],
+            writes: [
+              {
+                triggerReason: "explicit_tool",
+                action: "create",
+                id: searchId,
+                revisionId: 101,
+                kind: "fact",
+                scope: "repo:/work/app",
+                title: "Metrics scrape port 9100",
+                content: "Prometheus scrapes /metrics on port 9100.",
+                timestamp: now + 45,
+              },
+            ],
+            updatedAt: now + 45,
+          },
+        ],
+        unattributedWrites: [],
+        updatedAt: now + 45,
+      };
+      openedEventSources[0]!.emit("activity");
+      await new Promise((r) => setTimeout(r, 15));
+
+      let dockTree = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+      assert.ok(dockTree, "Live dock MUST render when open turn has >= 1 read/write");
+      assert.equal(dockTree.props["data-dsh-plugin"], "litemem-memory-running-dock");
+      assert.equal(dockTree.props["data-litemem-live"], "true");
+      assert.equal(dockTree.props["data-litemem-reads"], "4");
+      assert.equal(dockTree.props["data-litemem-writes"], "1");
+      assert.match(collectText(dockTree), /本轮记忆活动（进行中）· 读 4 条 · 写 1 条/u);
+      const pulseDots = findAllNodes(dockTree, (n) => String(n.props?.className || "").includes("litemem-dock-pulse"));
+      assert.ok(pulseDots.length >= 1, "Live dock pill must include subtle pulsing indicator");
+
+      // Expand dock pill -> verify full items, similarity 89%, BM25, 技能/摘要/读取 badges, and .litemem-dock-card!
+      const dockTrigger = findAllNodes(
+        dockTree,
+        (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-dock-trigger"),
+      )[0];
+      dockTrigger.props.onClick();
+      dockTree = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+
+      const dockCards = findAllNodes(dockTree, (n) => String(n.props?.className || "").includes("litemem-dock-card"));
+      assert.equal(dockCards.length, 1, "Expanded dock must render capped .litemem-dock-card");
+      const expandedText = collectText(dockTree);
+      assert.match(expandedText, /本轮记忆活动（进行中）/u);
+      assert.match(expandedText, /Canary Deploy SOP/u);
+      assert.match(expandedText, /89%/u);
+      assert.match(expandedText, /BM25/u);
+      assert.match(expandedText, /技能/u);
+      assert.match(expandedText, /摘要/u);
+      assert.match(expandedText, /读取/u);
+      assert.match(expandedText, /Avoid parallel SQLite DDL/u);
+      assert.match(expandedText, /Metrics scrape port 9100/u);
+
+      // Live EN locale check
+      activeLocale = "en-US";
+      for (const fn of localeSubs) fn();
+      dockTree = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+      assert.match(collectText(dockTree), /Memory activity \(live\) · 4 read · 1 written/u);
+      assert.match(collectText(dockTree), /Turn Memory Activity \(live\)/u);
+      activeLocale = "zh-CN";
+      for (const fn of localeSubs) fn();
+      dockTree = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+
+      // 3. Inline Edit & Delete CRUD with CAS directly inside RunningTurnMemoryDock while turn is STILL OPEN!
+      const rowBtns = findAllNodes(
+        dockTree,
+        (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-row"),
+      );
+      // Expand watcherFact row (index 1: recall=0, fork-watcher=1, memory_search=2, memory_get=3)
+      rowBtns[1]!.props.onClick();
+      dockTree = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+      const editBtn = findAllNodes(
+        dockTree,
+        (n) => n.type === "button" && n.props?.["data-litemem-action"] === "edit",
+      )[0];
+      assert.ok(editBtn);
+      editBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 20));
+      dockTree = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+
+      const titleInput = findAllNodes(dockTree, (n) => n.type === "input" && n.props?.name === "title")[0];
+      assert.ok(titleInput, "Inline edit form must open inside live dock");
+      titleInput.props.onChange({ target: { value: "Avoid parallel SQLite DDL (Edited Live)" } });
+      dockTree = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+
+      const saveBtn = findAllNodes(
+        dockTree,
+        (n) => n.type === "button" && n.props?.["data-litemem-action"] === "save-edit",
+      )[0];
+      saveBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 20));
+      dockTree = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+      assert.equal(store.getById(watcherId)?.title, "Avoid parallel SQLite DDL (Edited Live)");
+      assert.match(collectText(dockTree), /Avoid parallel SQLite DDL \(Edited Live\)/u);
+
+      // Inline Delete with CAS on searchFact while turn is STILL OPEN
+      const rowBtnsAfterEdit = findAllNodes(
+        dockTree,
+        (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-tail-row"),
+      );
+      rowBtnsAfterEdit[2]!.props.onClick();
+      dockTree = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+      const deleteBtn = findAllNodes(
+        dockTree,
+        (n) => n.type === "button" && n.props?.["data-litemem-action"] === "delete",
+      )[0];
+      deleteBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 20));
+      dockTree = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+      const confirmDeleteBtn = findAllNodes(
+        dockTree,
+        (n) => n.type === "button" && n.props?.["data-litemem-action"] === "confirm-delete",
+      )[0];
+      assert.ok(confirmDeleteBtn && !confirmDeleteBtn.props.disabled);
+      confirmDeleteBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(store.getById(searchId)?.status, "deleted");
+
+      // 4. Seamless handoff on turn close:
+      // 4a. Even if status were still "open", presence of a `turn-tail` node MUST immediately hide dock!
+      const nodesWithTailOnly = new Map(liveNodes);
+      nodesWithTailOnly.set("t1:tail", {
+        kind: "turn-tail",
+        location: openTurnLoc(1),
+        data: { turn: 1, time: now + 90 },
+      });
+      const tailArrivedSnap = {
+        order: [...nodesWithTailOnly.keys()],
+        nodes: nodesWithTailOnly,
+        timeline: {
+          turnOrder: [1],
+          turns: new Map([[1, { turn: 1, status: "open", end: undefined, data: new Map() }]]),
+        },
+        locations: {
+          getTurn: (t: number) =>
+            t === 1 ? ["t1:user", "t1:recall", "t1:watcher", "t1:search", "t1:get", "t1:tail"] : [],
+        },
+        legacy: { turnEnds: new Map() },
+      };
+      assert.equal(
+        dockMod._internals.resolveActiveOpenTurn(tailArrivedSnap),
+        null,
+        "Arrival of turn-tail node MUST immediately deactivate live dock",
+      );
+
+      // 4b. Normal turn/end: status becomes "closed" AND turn-tail node arrives -> Dock returns null, TurnMemoryTail renders!
+      const closedNodes = new Map<string, any>([
+        ["t1:user", { ...liveNodes.get("t1:user"), location: turnLoc(1) }],
+        ["t1:recall", { ...liveNodes.get("t1:recall"), location: stepLoc(1, 1) }],
+        ["t1:watcher", { ...liveNodes.get("t1:watcher"), location: stepLoc(1, 2) }],
+        ["t1:search", { ...liveNodes.get("t1:search"), location: stepLoc(1, 2) }],
+        ["t1:get", { ...liveNodes.get("t1:get"), location: stepLoc(1, 3) }],
+        ["t1:tail", { kind: "turn-tail", location: turnLoc(1), data: { turn: 1, time: now + 100 } }],
+      ]);
+      currentSnapshot = {
+        order: [...closedNodes.keys()],
+        nodes: closedNodes,
+        timeline: {
+          turnOrder: [1],
+          turns: new Map([
+            [1, { turn: 1, status: "closed", end: { type: "turn/end" }, data: new Map([["turn-tail", { turn: 1 }]]) }],
+          ]),
+        },
+        locations: {
+          getTurn: (t: number) =>
+            t === 1 ? ["t1:user", "t1:recall", "t1:watcher", "t1:search", "t1:get", "t1:tail"] : [],
+        },
+        legacy: { turnEnds: new Map([[1, 10]]) },
+      };
+
+      const dockAfterClose = dockReact.renderTree(DockComp, { sessionId: "sess-live-1", useChat });
+      const tailAfterClose = tailReact.renderTree(TailComp, {
+        sessionId: "sess-live-1",
+        turn: { turn: 1 },
+        seq: 10,
+        useChat,
+      });
+
+      assert.equal(dockAfterClose, null, "Dock MUST immediately return null once turn closes (zero duplicate pills)");
+      assert.ok(tailAfterClose, "TurnMemoryTail MUST take over seamlessly once turn closes");
+      assert.match(collectText(tailAfterClose), /记忆活动 · 读 4 条 · 写 1 条/u);
+      // Ref-counted SSE sharing: STILL only 1 EventSource opened across the entire handoff (zero duplicate connections!)
+      assert.equal(openedEventSources.length, 1, "Dock and TurnMemoryTail MUST share one ref-counted EventSource");
+      assert.equal(openedEventSources[0]!.closed, false, "Shared EventSource stays alive across dock -> turnTail handoff");
+
+      // Unmounting both closes the shared EventSource cleanly
+      dockReact.unmount();
+      assert.equal(openedEventSources[0]!.closed, false, "EventSource stays open while TurnMemoryTail is still mounted");
+      tailReact.unmount();
+      assert.equal(openedEventSources[0]!.closed, true, "EventSource closes once last subscriber unmounts");
+
+      // Clean plugin teardown disposes BOTH slot registrations
+      sharedStore.disposeAll();
+      disposePlugin();
+      assert.deepEqual(
+        [...disposedSlots].sort(),
+        [
+          "conversation.chat.turnTail:litemem-memory-turn-tail",
+          "conversation.input.dock:litemem-memory-running-dock",
+        ].sort(),
+      );
+      await adapter.dispose();
+    } finally {
+      await srv.close();
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("emits live Host SSE invalidation on recordTurnReads() mid-turn (before turn/end) and refreshes vectorScore/channels in RunningTurnMemoryDock", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-live-read-sse-"));
+    const activityStorePath = path.join(tmpDir, "dsh-turn-activity.json");
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const realClient = new LiteMemClient({ baseUrl: srv.url });
+
+    try {
+      const fact = await store.create({
+        kind: "fact",
+        scope: "repo:/work/sse-reads",
+        title: "Zero-downtime deploy checklist",
+        applies_when: "deploying production",
+        keywords: "deploy checklist production",
+        content: "Drain connections for 30s before stopping pods.",
+      });
+      const factId = fact.memory!.id;
+
+      // Wrap client.recall to inject realistic hybrid vector_score + channels from LiteMem hybrid retrieval
+      const hybridClient = Object.create(realClient) as LiteMemClient;
+      hybridClient.recall = async (params, signal) => {
+        const res = await realClient.recall(params, signal);
+        return {
+          ...res,
+          mode: "hybrid",
+          results: res.results.map((r) => ({
+            ...r,
+            vector_score: 0.87,
+            channels: ["bm25", "vector"],
+          })),
+        };
+      };
+
+      const llm = createScriptedLlm(() => textStopChunks("ok"));
+      const host = createMockHost({ llm, withConnection: true, useCordisInject: false });
+      const adapter = new LiteMemDshAdapter(
+        host.ctx,
+        { baseUrl: srv.url, activityStorePath, idleFlushMs: 0 },
+        hybridClient,
+      );
+      adapter.mount();
+
+      const activityRoute = host.registeredRoutes.get(LITEMEM_SESSION_ACTIVITY_PATH)!;
+      const streamRoute = host.registeredRoutes.get(LITEMEM_SESSION_ACTIVITY_STREAM_PATH)!;
+
+      // Open real Host SSE stream BEFORE Turn 1 reads occur (and NEVER emit turn/end!)
+      const sseAbort = new AbortController();
+      const sseRes = await streamRoute.fetch(
+        new Request(`http://localhost${LITEMEM_SESSION_ACTIVITY_STREAM_PATH}?sessionId=sess-live-sse`, {
+          signal: sseAbort.signal,
+        }),
+      );
+      assert.equal(sseRes.status, 200);
+      const reader = sseRes.body!.getReader();
+      const decoder = new TextDecoder();
+      const readyChunk = await reader.read();
+      assert.equal(readyChunk.done, false);
+      assert.match(decoder.decode(readyChunk.value), /event: ready/u);
+
+      // Mount RunningTurnMemoryDock wired to real Host activityRoute + bridged EventSource
+      const { ReactStub, renderTree, unmount } = createMiniReact();
+      const { mod } = loadClientModule(ReactStub);
+      const openedSources: Array<{ emit(type: string): void; close(): void }> = [];
+      class BridgeEventSource {
+        listeners = new Map<string, Set<() => void>>();
+        constructor(_url: string) {
+          openedSources.push(this);
+        }
+        addEventListener(type: string, fn: () => void) {
+          let s = this.listeners.get(type);
+          if (!s) {
+            s = new Set();
+            this.listeners.set(type, s);
+          }
+          s.add(fn);
+        }
+        removeEventListener(type: string, fn: () => void) {
+          this.listeners.get(type)?.delete(fn);
+        }
+        emit(type: string) {
+          for (const fn of [...(this.listeners.get(type) ?? [])]) fn();
+        }
+        close() {
+          this.listeners.clear();
+        }
+      }
+
+      const uiStore = mod._internals.createSessionActivityStore({
+        eventSourceImpl: BridgeEventSource,
+        fetchImpl: async (url: string, init?: RequestInit) =>
+          activityRoute.fetch(new Request(`http://localhost${url}`, init)),
+      });
+      const DockComp = mod._internals.createRunningTurnMemoryDockComponent(uiStore);
+
+      const now = 1_700_900_000_000;
+      const openNodes = new Map<string, any>([
+        [
+          "t1:user",
+          {
+            kind: "user",
+            location: openTurnLoc(1),
+            data: { time: now, content: [{ type: "text", text: "deploy checklist production" }] },
+          },
+        ],
+      ]);
+      const openSnap = {
+        order: [...openNodes.keys()],
+        nodes: openNodes,
+        timeline: {
+          turnOrder: [1],
+          turns: new Map([[1, { turn: 1, status: "open", end: undefined, data: new Map() }]]),
+        },
+        locations: { getTurn: (t: number) => (t === 1 ? ["t1:user"] : []) },
+        legacy: { turnEnds: new Map() },
+      };
+      const useChat = (selector: (snap: any) => any) => selector(openSnap);
+
+      // Initially 0 reads -> dock returns null
+      assert.equal(renderTree(DockComp, { sessionId: "sess-live-sse", useChat }), null);
+
+      // Start Turn 1 on Host and trigger pre-step Recall (NO turn/end!) -> recordTurnReads() fires SSE mid-turn!
+      const { session, agent } = createMockSession("sess-live-sse", "/work/sse-reads");
+      host.emitSessionEvent(session, { type: "turn/start", data: { turn: 1 } });
+      const dec = await host.runPreStep({
+        agent,
+        messages: [makeUserMessage("deploy checklist production", "u-sse-1")],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+      });
+      assert.equal(dec.kind, "enter");
+
+      // Real Host SSE stream MUST immediately emit `event: activity` for turn 1 BEFORE turn/end!
+      const activityChunk = await reader.read();
+      assert.equal(activityChunk.done, false);
+      const ssePayload = decoder.decode(activityChunk.value);
+      assert.match(ssePayload, /event: activity/u);
+      assert.match(ssePayload, /"sessionId":"sess-live-sse"/u);
+      assert.match(ssePayload, /"turn":1/u);
+
+      // Deliver SSE notification to RunningTurnMemoryDock -> refreshes Host vectorScore (87%) & channels live!
+      openedSources[0]!.emit("activity");
+      await new Promise((r) => setTimeout(r, 20));
+
+      let dockTree = renderTree(DockComp, { sessionId: "sess-live-sse", useChat });
+      assert.ok(dockTree, "Live dock must appear immediately after mid-turn recordTurnReads SSE event");
+      assert.match(collectText(dockTree), /本轮记忆活动（进行中）· 读 1 条/u);
+
+      // Expand dock pill and verify Host-enriched 87% similarity + BM25+Vector tooltip are displayed mid-turn!
+      const pillBtn = findAllNodes(
+        dockTree,
+        (n) => n.type === "button" && String(n.props?.className || "").includes("litemem-dock-trigger"),
+      )[0];
+      pillBtn.props.onClick();
+      dockTree = renderTree(DockComp, { sessionId: "sess-live-sse", useChat });
+      const scoreEl = findAllNodes(
+        dockTree,
+        (n) => String(n.props?.className || "").includes("litemem-tail-score"),
+      )[0];
+      assert.ok(scoreEl, "Host-enriched vectorScore indicator must render mid-turn");
+      assert.equal(collectText(scoreEl), "87%");
+      assert.match(String(scoreEl.props?.title || ""), /BM25 \+ 向量/u);
+      assert.ok(
+        findAllNodes(dockTree, (n) => n.props?.["data-memory-id"] === factId).length === 1,
+        "Recalled memory row must render in live dock",
+      );
+
+      sseAbort.abort();
+      unmount();
+      uiStore.disposeAll();
+      await adapter.dispose();
     } finally {
       await srv.close();
       store.close();
