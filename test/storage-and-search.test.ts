@@ -86,7 +86,7 @@ function makeTempDbPath(): { dir: string; dbPath: string } {
 }
 
 describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search", () => {
-  it("initializes exact 4 SQLite tables, WAL mode, foreign_keys, and user_version=2", () => {
+  it("initializes exact 4 SQLite tables, WAL mode, foreign_keys, and user_version=3", () => {
     const { dir, dbPath } = makeTempDbPath();
     const store = new MemoryStore({
       config: { dbPath, embedding: { enabled: false } },
@@ -109,7 +109,12 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
       assert.equal(fk.foreign_keys, 1);
 
       const uv = store.db.prepare("PRAGMA user_version").get() as { user_version: number };
-      assert.equal(uv.user_version, 2);
+      assert.equal(uv.user_version, 3);
+
+      const cols = store.db.prepare("PRAGMA table_info(memories)").all() as Array<{ name: string }>;
+      const colNames = new Set(cols.map((c) => c.name));
+      assert.ok(colNames.has("recall_count"));
+      assert.ok(colNames.has("last_recalled_at"));
     } finally {
       store.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -2060,7 +2065,7 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
     }
   });
 
-  it("migrates a real v1 SQLite database atomically and idempotently to v2 preserving all 4 tables, superseded_by, embeddings, revisions, and FTS5", async () => {
+  it("migrates a real v1 SQLite database atomically and idempotently through v2 to v3 preserving all 4 tables, superseded_by, embeddings, revisions, and FTS5", async () => {
     const { dir, dbPath } = makeTempDbPath();
 
     // 1. Construct a real schema v1 database directly via node:sqlite
@@ -2250,14 +2255,14 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
     }, /CHECK constraint failed/i);
     v1.close();
 
-    // 2. Open with MemoryStore -> triggers lossless v1 -> v2 migration
+    // 2. Open with MemoryStore -> triggers lossless v1 -> v2 -> v3 sequential migration
     const store = new MemoryStore({
       config: { dbPath },
       embeddingProvider: new MockEmbeddingProvider(),
     });
     try {
       const uv = store.db.prepare("PRAGMA user_version").get() as { user_version: number };
-      assert.equal(uv.user_version, 2);
+      assert.equal(uv.user_version, 3);
 
       const fk = store.db.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number };
       assert.equal(fk.foreign_keys, 1);
@@ -2291,6 +2296,8 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
       assert.equal(pref.last_confirmed_at, 1700000003);
       assert.equal(pref.pinned, true);
       assert.equal(pref.origin, "user");
+      assert.equal(pref.recall_count, 0);
+      assert.equal(pref.last_recalled_at, 0);
 
       const oldExp = store.getById("m_exp_old");
       assert.ok(oldExp);
@@ -2368,9 +2375,11 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
     });
     try {
       const uv = reopened.db.prepare("PRAGMA user_version").get() as { user_version: number };
-      assert.equal(uv.user_version, 2);
+      assert.equal(uv.user_version, 3);
       assert.equal(reopened.vectorCache.size, 2);
       assert.ok(reopened.getById("m_pref_1"));
+      assert.equal(reopened.getById("m_pref_1")?.recall_count, 0);
+      assert.equal(reopened.getById("m_pref_1")?.last_recalled_at, 0);
       assert.equal(reopened.getById("m_exp_old")?.superseded_by, "m_exp_new");
     } finally {
       reopened.close();
@@ -3087,6 +3096,847 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
       assert.deepEqual(spyInst.calls, [[`Instruct: ${inst}\nQuery: MI300X OOM`]]);
     } finally {
       storeInst.close();
+    }
+  });
+
+  it("migrates a real v2 SQLite database idempotently to v3 preserving all 4 tables and enabling recall hit columns", async () => {
+    const { dir, dbPath } = makeTempDbPath();
+
+    // Build a genuine schema v2 DB directly (with skill kind supported, no recall_count / last_recalled_at)
+    const v2 = new DatabaseSync(dbPath, { enableForeignKeyConstraints: true });
+    v2.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE memories (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL CHECK (kind IN ('preference', 'experience', 'fact', 'skill')),
+        scope TEXT NOT NULL DEFAULT 'global',
+        title TEXT NOT NULL,
+        applies_when TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        keywords TEXT NOT NULL DEFAULT '',
+        origin TEXT NOT NULL DEFAULT 'agent' CHECK (origin IN ('user', 'agent')),
+        pinned INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'superseded', 'deleted')),
+        superseded_by TEXT REFERENCES memories(id),
+        content_hash TEXT NOT NULL,
+        source_session TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        last_confirmed_at INTEGER NOT NULL
+      );
+      CREATE INDEX idx_memories_active_lookup
+        ON memories (status, scope, kind, pinned DESC, updated_at DESC);
+      CREATE INDEX idx_memories_active_hash
+        ON memories (content_hash) WHERE status = 'active';
+      CREATE VIRTUAL TABLE memories_fts USING fts5(
+        memory_id UNINDEXED,
+        scope UNINDEXED,
+        kind UNINDEXED,
+        title_tokens,
+        keyword_tokens,
+        body_tokens,
+        tokenize = 'unicode61 remove_diacritics 2'
+      );
+      CREATE TABLE memory_embeddings (
+        memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+        model TEXT NOT NULL,
+        dim INTEGER NOT NULL,
+        vector BLOB NOT NULL,
+        content_hash TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE memory_revisions (
+        rev_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        memory_id TEXT NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('create', 'update', 'supersede', 'delete')),
+        prev_snapshot TEXT,
+        reason TEXT,
+        source_session TEXT,
+        created_at INTEGER NOT NULL
+      );
+      PRAGMA user_version = 2;
+    `);
+
+    const vecSkill = normalizeVector([0, 0, 1, 0, 0, 0, 0, 0]);
+    v2.prepare(
+      `INSERT INTO memories (
+         id, kind, scope, title, applies_when, content, keywords,
+         origin, pinned, status, superseded_by, content_hash,
+         source_session, created_at, updated_at, last_confirmed_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      "m_skill_v2",
+      "skill",
+      "global",
+      "Docker Build SOP",
+      "building wolfi containers",
+      "# Build\nUse wolfi base images.",
+      "docker wolfi",
+      "user",
+      1,
+      "active",
+      null,
+      computeContentHash("Docker Build SOP", "building wolfi containers", "# Build\nUse wolfi base images."),
+      "sess-v2",
+      1710000001,
+      1710000002,
+      1710000003,
+    );
+    v2.prepare(
+      `INSERT INTO memory_embeddings (memory_id, model, dim, vector, content_hash, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run("m_skill_v2", "mock-embed-v1", 8, float32ToBlob(vecSkill), "h_skill", 1710000002);
+    v2.prepare(
+      `INSERT INTO memories_fts (memory_id, scope, kind, title_tokens, keyword_tokens, body_tokens)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run("m_skill_v2", "global", "skill", "docker build sop", "docker wolfi", "wolfi base images");
+    v2.prepare(
+      `INSERT INTO memory_revisions (memory_id, action, prev_snapshot, reason, source_session, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    ).run("m_skill_v2", "create", null, "v2 initial", "sess-v2", 1710000001);
+    v2.close();
+
+    const store = new MemoryStore({
+      config: { dbPath },
+      embeddingProvider: new MockEmbeddingProvider(),
+    });
+    try {
+      const uv = store.db.prepare("PRAGMA user_version").get() as { user_version: number };
+      assert.equal(uv.user_version, 3);
+
+      const skill = store.getById("m_skill_v2");
+      assert.ok(skill);
+      assert.equal(skill.kind, "skill");
+      assert.equal(skill.updated_at, 1710000002);
+      assert.equal(skill.recall_count, 0);
+      assert.equal(skill.last_recalled_at, 0);
+      assert.equal(store.vectorCache.size, 1);
+      assert.equal(store.getRevisions("m_skill_v2").length, 1);
+
+      // Record a hit and close -> auto-flushes to disk
+      store.recordUsageHits(["m_skill_v2"], 1720000000);
+      assert.equal(store.getById("m_skill_v2")?.recall_count, 1);
+    } finally {
+      store.close();
+    }
+
+    // Reopen: idempotent v3 open preserves persisted recall_count and updated_at untouched
+    const reopened = new MemoryStore({
+      config: { dbPath },
+      embeddingProvider: new MockEmbeddingProvider(),
+    });
+    try {
+      const uv = reopened.db.prepare("PRAGMA user_version").get() as { user_version: number };
+      assert.equal(uv.user_version, 3);
+      const skill = reopened.getById("m_skill_v2");
+      assert.ok(skill);
+      assert.equal(skill.recall_count, 1);
+      assert.equal(skill.last_recalled_at, 1720000000);
+      assert.equal(skill.updated_at, 1710000002);
+      assert.equal(reopened.getRevisions("m_skill_v2").length, 1);
+      const searchRes = await reopened.search({ query: "wolfi containers" });
+      assert.ok(searchRes.results.some((r) => r.memory.id === "m_skill_v2"));
+    } finally {
+      reopened.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks write-behind recall hits without mutating updated_at or revisions, avoids CAS conflicts, and flushes cleanly on close()", async () => {
+    const { dir, dbPath } = makeTempDbPath();
+    const store = new MemoryStore({
+      config: { dbPath, consolidation: { usageFlushIntervalMs: 60_000 } },
+      embeddingProvider: new MockEmbeddingProvider(),
+    });
+
+    let memId = "";
+    let initialUpdatedAt = 0;
+
+    try {
+      const created = await store.create({
+        kind: "experience",
+        scope: "repo:litemem",
+        title: "SQLite WAL checkpoint tuning",
+        applies_when: "configuring SQLite WAL mode",
+        content: "Keep busy_timeout=5000 and synchronous=NORMAL for local WAL databases.",
+        keywords: "sqlite wal busy_timeout",
+        pinned: false,
+      });
+      assert.equal(created.status, "created");
+      memId = created.memory!.id;
+      initialUpdatedAt = created.memory!.updated_at;
+      assert.equal(created.memory!.recall_count, 0);
+      assert.equal(created.memory!.last_recalled_at, 0);
+
+      // bootstrap() and search() MUST NOT increment recall_count
+      store.bootstrap({ scope: "repo:litemem" });
+      const searchRes = await store.search({ query: "SQLite WAL busy_timeout", scope: "repo:litemem" });
+      assert.equal(searchRes.results.length, 1);
+      assert.equal(searchRes.results[0]!.memory.recall_count, 0);
+      assert.equal(store.getById(memId)!.recall_count, 0);
+
+      // recall() MUST record hit immediately via overlay (even before DB flush)
+      const recallRes = await store.recall({ query: "SQLite WAL busy_timeout", scope: "repo:litemem" });
+      assert.equal(recallRes.results.length, 1);
+      assert.equal(recallRes.results[0]!.memory.id, memId);
+      assert.equal(recallRes.results[0]!.memory.recall_count, 1);
+      assert.ok(recallRes.results[0]!.memory.last_recalled_at > 0);
+
+      // Readers (getById / list / search) see monotonic overlaid count immediately before flush
+      assert.equal(store.getById(memId)!.recall_count, 1);
+      const listRes = await store.list({ scope: "repo:litemem" });
+      assert.equal(listRes.items[0]!.recall_count, 1);
+      const searchAfter = await store.search({ query: "SQLite WAL busy_timeout", scope: "repo:litemem" });
+      assert.equal(searchAfter.results[0]!.memory.recall_count, 1);
+
+      // Raw SQLite row is still 0 before flush (proving zero-blocking write-behind buffer)
+      const rawBeforeFlush = store.db
+        .prepare("SELECT recall_count, updated_at FROM memories WHERE id = ?")
+        .get(memId) as { recall_count: number; updated_at: number };
+      assert.equal(rawBeforeFlush.recall_count, 0);
+      assert.equal(rawBeforeFlush.updated_at, initialUpdatedAt);
+
+      // Flush writes recall_count + last_recalled_at WITHOUT changing updated_at or writing revisions
+      const flushed = await store.flushUsageHits();
+      assert.equal(flushed, 1);
+      const rawAfterFlush = store.db
+        .prepare("SELECT recall_count, last_recalled_at, updated_at FROM memories WHERE id = ?")
+        .get(memId) as { recall_count: number; last_recalled_at: number; updated_at: number };
+      assert.equal(rawAfterFlush.recall_count, 1);
+      assert.ok(rawAfterFlush.last_recalled_at > 0);
+      assert.equal(rawAfterFlush.updated_at, initialUpdatedAt);
+      assert.equal(store.getRevisions(memId).length, 1);
+
+      // CRITICAL: CAS update with original expected_updated_at MUST succeed (no conflict from recall hits!)
+      const upd = await store.update({
+        id: memId,
+        expected_updated_at: initialUpdatedAt,
+        content: "Keep busy_timeout=5000, synchronous=NORMAL, and WAL mode for local SQLite.",
+        reason: "clarify WAL note",
+      });
+      assert.equal(upd.status, "updated");
+      assert.equal(upd.memory.recall_count, 1);
+
+      // Buffer another hit right before close() -> close() must flush cleanly & leave no hanging timer
+      const closeHitTs = Date.now() + 10_000;
+      store.recordUsageHits([memId], closeHitTs);
+      assert.equal(store.getById(memId)!.recall_count, 2);
+      assert.equal(store.getById(memId)!.last_recalled_at, closeHitTs);
+    } finally {
+      store.close();
+    }
+
+    const reopened = new MemoryStore({
+      config: { dbPath, embedding: { enabled: false } },
+    });
+    try {
+      const persisted = reopened.getById(memId);
+      assert.ok(persisted);
+      assert.equal(persisted.recall_count, 2);
+      assert.ok(persisted.last_recalled_at >= initialUpdatedAt);
+    } finally {
+      reopened.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("computes deterministic zero-LLM doctor() report covering near-dups, skill promotion/absorption, dead-path filtering, and 90-day cold stale facts", async () => {
+    const { dir, dbPath } = makeTempDbPath();
+    const skillAssetsDir = path.join(dir, "skill-assets");
+    fs.mkdirSync(skillAssetsDir, { recursive: true });
+    const existingAsset = path.join(skillAssetsDir, "valid-helper.sh");
+    fs.writeFileSync(existingAsset, "#!/bin/sh\necho ok\n", "utf8");
+    const missingAsset = path.join(skillAssetsDir, "missing-helper.sh");
+
+    // Deterministic vector provider keyed by explicit tags so cosine thresholds are exact
+    class TagVectorProvider implements EmbeddingProvider {
+      readonly enabled = true;
+      readonly model = "tag-vec-v1";
+      private nextOrthoAxis = 8;
+      async embed(texts: string[]): Promise<Float32Array[]> {
+        return texts.map((t) => {
+          const v = new Float32Array(32);
+          if (t.includes("[DUP_A]")) {
+            v[0] = 0.96;
+            v[1] = 0.28;
+          } else if (t.includes("[DUP_B]")) {
+            v[0] = 0.98;
+            v[1] = 0.20;
+          } else if (t.includes("[DUP_BIG]")) {
+            v[2] = 0.99;
+            v[3] = 0.14;
+          } else if (t.includes("[PROMO_1]")) {
+            v[4] = 0.95;
+            v[5] = 0.31;
+          } else if (t.includes("[PROMO_2]")) {
+            v[4] = 0.85;
+            v[5] = 0.52;
+          } else if (t.includes("[PROMO_3]")) {
+            v[4] = 0.90;
+            v[5] = 0.43;
+          } else if (t.includes("[ABSORB_SKILL]")) {
+            v[6] = 1.0;
+          } else if (t.includes("[ABSORB_EXP_1]")) {
+            v[6] = 0.85;
+            v[7] = 0.52;
+          } else if (t.includes("[ABSORB_EXP_2]")) {
+            v[6] = 0.80;
+            v[7] = -0.60;
+          } else {
+            // Distinct orthogonal axis per untagged document so unrelated records never cluster
+            const axis = this.nextOrthoAxis % 32;
+            this.nextOrthoAxis++;
+            v[axis] = 1.0;
+          }
+          return normalizeVector(v);
+        });
+      }
+    }
+
+    const store = new MemoryStore({
+      config: { dbPath, skillAssetsDir, consolidation: { staleFactDays: 90 } },
+      embeddingProvider: new TagVectorProvider(),
+    });
+
+    try {
+      // 0. Empty store reports needs_consolidation = false
+      const emptyReport = await store.doctor();
+      assert.equal(emptyReport.needs_consolidation, false);
+      assert.equal(emptyReport.summary.total_active, 0);
+
+      // 1. Near-duplicate cluster: same kind in compatible scopes (repo:a + global),
+      //    while repo:b with identical vector MUST stay excluded from repo:a-only pairing
+      const dupGlobal = await store.create({
+        kind: "fact",
+        scope: "global",
+        title: "Dup global fact [DUP_A]",
+        content: "Fact detail about alpha cluster [DUP_A].",
+        force: true,
+      });
+      const dupRepoA = await store.create({
+        kind: "fact",
+        scope: "repo:alpha",
+        title: "Dup repo alpha fact [DUP_B]",
+        content: "Fact detail about alpha cluster repo [DUP_B].",
+        force: true,
+      });
+      // Different kind with identical vector must NOT cluster with facts
+      await store.create({
+        kind: "preference",
+        scope: "global",
+        pinned: true,
+        title: "Pinned pref with same vector [DUP_A]",
+        content: "User preference pinned for bootstrap token check [DUP_A].",
+        force: true,
+      });
+
+      // Cluster cap test: 8 near-duplicate preferences in same scope -> cluster capped at max 6 members
+      for (let i = 0; i < 8; i++) {
+        await store.create({
+          kind: "preference",
+          scope: "repo:captest",
+          title: `Cap pref ${i} [DUP_BIG]`,
+          content: `Repeated cap rule number ${i} [DUP_BIG].`,
+          force: true,
+        });
+      }
+
+      // 2. Skill promotion: promote_new (3 same-scope experiences >= 0.68 cosine, combined >= 600 chars)
+      const longBody = "Detailed step-by-step debugging workflow notes for distributed cluster jobs. ".repeat(4);
+      const promo1 = await store.create({
+        kind: "experience",
+        scope: "repo:promo",
+        title: "Promo exp 1 [PROMO_1]",
+        content: `${longBody} [PROMO_1]`,
+        force: true,
+      });
+      const promo2 = await store.create({
+        kind: "experience",
+        scope: "repo:promo",
+        title: "Promo exp 2 [PROMO_2]",
+        content: `${longBody} [PROMO_2]`,
+        force: true,
+      });
+      const promo3 = await store.create({
+        kind: "experience",
+        scope: "repo:promo",
+        title: "Promo exp 3 [PROMO_3]",
+        content: `${longBody} [PROMO_3]`,
+        force: true,
+      });
+
+      // 3. Skill absorption: active skill + 2 compatible-scope experiences >= 0.70 cosine
+      const targetSkill = await store.create({
+        kind: "skill",
+        scope: "global",
+        title: "GPU Debugging Runbook [ABSORB_SKILL]",
+        content: `# GPU Debugging\nExisting asset: ${existingAsset} [ABSORB_SKILL]`,
+        force: true,
+      });
+      const absExp1 = await store.create({
+        kind: "experience",
+        scope: "repo:gpu",
+        title: "GPU NCCL timeout note [ABSORB_EXP_1]",
+        content: "Set NCCL_DEBUG=INFO when debugging hangs [ABSORB_EXP_1].",
+        force: true,
+      });
+      const absExp2 = await store.create({
+        kind: "experience",
+        scope: "global",
+        title: "GPU watchdog note [ABSORB_EXP_2]",
+        content: "Tune TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC [ABSORB_EXP_2].",
+        force: true,
+      });
+
+      // 4. Dead path candidates vs strict exclusions
+      const deadPathMem = await store.create({
+        kind: "skill",
+        scope: "global",
+        title: "Broken helper skill",
+        content:
+          `Run ${missingAsset} and ~/nonexistent-litemem-path-xyz/run.sh. ` +
+          `Ignore valid ${existingAsset}, URL https://example.com/home/user/nope.ts, ` +
+          `tmp /tmp/scratch-nope.log, placeholder ~/.local/share/litemem/skill-assets/<skill-slug>/run.py, ` +
+          `placeholder2 /home/alice/<project>/main.ts, glob /home/alice/logs/*.log, ` +
+          `remote /mnt/gnet/unmounted-dataset/file.bin, and route /v1/recall.`,
+        force: true,
+      });
+      // Preference citing missing path MUST NOT be flagged as dead_path_candidate
+      await store.create({
+        kind: "preference",
+        scope: "global",
+        title: "Pref mentioning old path",
+        content: `Avoid putting files in ${missingAsset}.`,
+        force: true,
+      });
+
+      // 5. Cold stale facts: ONLY unpinned kind='fact' >= 90 days since max(last_confirmed_at, last_recalled_at)
+      const now = 1_800_000_000_000;
+      const dayMs = 86_400_000;
+      const oldTs = now - 100 * dayMs;
+      const recentTs = now - 10 * dayMs;
+
+      const staleFactUnpinned = await store.create({
+        kind: "fact",
+        scope: "repo:stale",
+        title: "Stale unpinned fact",
+        content: "Old server IP 10.0.0.99",
+        force: true,
+      });
+      const staleFactPinned = await store.create({
+        kind: "fact",
+        scope: "repo:stale",
+        title: "Old pinned fact",
+        content: "Pinned fact should never be flagged stale.",
+        pinned: true,
+        force: true,
+      });
+      const recentRecalledFact = await store.create({
+        kind: "fact",
+        scope: "repo:stale",
+        title: "Old created but recently recalled fact",
+        content: "Still hot fact recalled 10 days ago.",
+        force: true,
+      });
+      const oldExp = await store.create({
+        kind: "experience",
+        scope: "repo:stale",
+        title: "Old experience never flagged stale",
+        content: "Old experience memory.",
+        force: true,
+      });
+      const oldPref = await store.create({
+        kind: "preference",
+        scope: "repo:stale",
+        title: "Old preference never flagged stale",
+        content: "Old preference memory.",
+        force: true,
+      });
+      const oldSkill = await store.create({
+        kind: "skill",
+        scope: "repo:stale",
+        title: "Old skill never flagged stale",
+        content: "# Old Skill\nNever stale.",
+        force: true,
+      });
+
+      const backdate = store.db.prepare(
+        "UPDATE memories SET created_at = ?, updated_at = ?, last_confirmed_at = ? WHERE id = ?",
+      );
+      for (const m of [
+        staleFactUnpinned.memory!,
+        staleFactPinned.memory!,
+        recentRecalledFact.memory!,
+        oldExp.memory!,
+        oldPref.memory!,
+        oldSkill.memory!,
+      ]) {
+        backdate.run(oldTs, oldTs, oldTs, m.id);
+      }
+
+      // Buffer pending usage hits (unflushed!) -> doctor() MUST flush them before computing report
+      store.recordUsageHits([recentRecalledFact.memory!.id], recentTs);
+      store.recordUsageHits([promo1.memory!.id], now - 1000);
+      store.recordUsageHits([promo1.memory!.id], now - 500);
+
+      const report = await store.doctor({ now });
+      assert.equal(report.needs_consolidation, true);
+      assert.equal(report.stale_fact_days, 90);
+
+      // Summary checks (including flushed hits & pinned preference tokens)
+      assert.equal(report.summary.total_recall_hits, 3);
+      assert.ok(report.summary.pinned_count >= 2);
+      assert.ok(report.summary.pinned_preference_tokens > 0);
+      assert.equal(report.summary.bootstrap_max_tokens, store.config.bootstrap.defaultMaxTokens);
+
+      // Near-duplicate clusters: fact cluster + capped preference cluster (<= 6 members)
+      const factDupCluster = report.near_duplicate_clusters.find((c) => c.kind === "fact");
+      assert.ok(factDupCluster);
+      const factDupIds = new Set(factDupCluster.members.map((m) => m.id));
+      assert.ok(factDupIds.has(dupGlobal.memory!.id));
+      assert.ok(factDupIds.has(dupRepoA.memory!.id));
+      assert.ok(factDupCluster.max_similarity >= 0.76);
+
+      const prefDupCluster = report.near_duplicate_clusters.find(
+        (c) => c.kind === "preference" && c.scopes.includes("repo:captest"),
+      );
+      assert.ok(prefDupCluster);
+      assert.equal(prefDupCluster.members.length, 6, "Near-duplicate cluster must be capped at 6 members");
+
+      // Skill promotion clusters: promote_new + absorb_into_skill
+      const promoteCluster = report.skill_promotion_clusters.find((c) => c.type === "promote_new");
+      assert.ok(promoteCluster);
+      assert.equal(promoteCluster.scope, "repo:promo");
+      assert.deepEqual(
+        new Set(promoteCluster.members.map((m) => m.id)),
+        new Set([promo1.memory!.id, promo2.memory!.id, promo3.memory!.id]),
+      );
+      assert.ok(promoteCluster.total_content_chars >= 600);
+
+      const absorbCluster = report.skill_promotion_clusters.find((c) => c.type === "absorb_into_skill");
+      assert.ok(absorbCluster);
+      assert.equal(absorbCluster.target_skill?.id, targetSkill.memory!.id);
+      assert.deepEqual(
+        new Set(absorbCluster.members.map((m) => m.id)),
+        new Set([absExp1.memory!.id, absExp2.memory!.id]),
+      );
+
+      // Dead path candidates: strictly flags missingAsset & ~/nonexistent-litemem-path-xyz/run.sh ONLY
+      assert.equal(report.dead_path_candidates.length, 1);
+      assert.equal(report.dead_path_candidates[0]!.memory.id, deadPathMem.memory!.id);
+      assert.deepEqual(report.dead_path_candidates[0]!.missing_paths, [
+        missingAsset,
+        "~/nonexistent-litemem-path-xyz/run.sh",
+      ]);
+
+      // Cold stale facts: ONLY staleFactUnpinned (never pinned, never recently recalled, never pref/exp/skill)
+      assert.deepEqual(
+        report.cold_stale_facts.map((f) => f.memory.id),
+        [staleFactUnpinned.memory!.id],
+      );
+      assert.equal(report.cold_stale_facts[0]!.age_days, 100);
+
+      // Hot & cold memories
+      assert.equal(report.hot_memories[0]!.id, promo1.memory!.id);
+      assert.equal(report.hot_memories[0]!.recall_count, 2);
+      assert.ok(report.cold_memories.length > 0);
+      assert.ok(report.cold_memories.every((m) => m.recall_count === 0));
+    } finally {
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("losslessly restores deleted and superseded memories, re-indexes FTS5 + VectorCache, records update revision, and rejects content_hash collisions", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:" },
+      embeddingProvider: new MockEmbeddingProvider(),
+    });
+    try {
+      const m1 = await store.create({
+        kind: "experience",
+        scope: "repo:litemem",
+        title: "Restore target deleted",
+        applies_when: "testing lossless delete restore",
+        content: "SQLite WAL restore verification content alpha.",
+        keywords: "sqlite wal restorealpha",
+        force: true,
+      });
+      const m2 = await store.create({
+        kind: "experience",
+        scope: "repo:litemem",
+        title: "Restore target superseded",
+        applies_when: "testing lossless supersede restore",
+        content: "MuJoCo gripper restore verification content beta.",
+        keywords: "mujoco gripper restorebeta",
+        force: true,
+      });
+      const m3 = await store.create({
+        kind: "experience",
+        scope: "repo:litemem",
+        title: "Replacement winner",
+        applies_when: "testing supersede",
+        content: "Docker container replacement winner content.",
+        keywords: "docker replacement",
+        force: true,
+      });
+
+      const id1 = m1.memory!.id;
+      const id2 = m2.memory!.id;
+      const id3 = m3.memory!.id;
+
+      // Delete m1 and supersede m2 via m3
+      await store.delete({ id: id1, reason: "mistaken delete", source_session: "sess-del" });
+      await store.update({
+        id: id3,
+        content: "Docker container replacement winner updated.",
+        replaces: [id2],
+        reason: "merged beta",
+      });
+      assert.equal(store.getById(id1)!.status, "deleted");
+      assert.equal(store.getById(id2)!.status, "superseded");
+      assert.equal(store.getById(id2)!.superseded_by, id3);
+      assert.equal(store.vectorCache.get(id1), undefined);
+      assert.equal(store.vectorCache.get(id2), undefined);
+
+      // 1. Restore deleted memory
+      const res1 = await store.restore({
+        id: id1,
+        reason: "accidental delete",
+        source_session: "sess-restore",
+      });
+      assert.equal(res1.status, "restored");
+      assert.equal(res1.memory.status, "active");
+      assert.equal(res1.memory.superseded_by, null);
+      assert.ok(store.vectorCache.get(id1), "VectorCache must be re-indexed on restore");
+
+      const search1 = await store.search({ query: "restorealpha", scope: "repo:litemem" });
+      assert.ok(search1.results.some((r) => r.memory.id === id1));
+
+      const revs1 = store.getRevisions(id1);
+      const lastRev1 = revs1[revs1.length - 1]!;
+      assert.equal(lastRev1.action, "update");
+      assert.equal(lastRev1.reason, "restore: accidental delete");
+      assert.ok(lastRev1.prev_snapshot);
+      assert.equal(JSON.parse(lastRev1.prev_snapshot!).status, "deleted");
+
+      // 2. Restore superseded memory
+      const res2 = await store.restore({ id: id2 });
+      assert.equal(res2.status, "restored");
+      assert.equal(res2.memory.status, "active");
+      assert.equal(res2.memory.superseded_by, null);
+      assert.ok(store.vectorCache.get(id2), "VectorCache must be re-indexed for superseded restore");
+
+      const search2 = await store.search({ query: "restorebeta", scope: "repo:litemem" });
+      assert.ok(search2.results.some((r) => r.memory.id === id2));
+
+      const revs2 = store.getRevisions(id2);
+      const lastRev2 = revs2[revs2.length - 1]!;
+      assert.equal(lastRev2.action, "update");
+      assert.match(lastRev2.reason ?? "", /^restore:/);
+      assert.equal(JSON.parse(lastRev2.prev_snapshot!).status, "superseded");
+      assert.equal(JSON.parse(lastRev2.prev_snapshot!).superseded_by, id3);
+
+      // 3. Restoring an already active memory fails cleanly with ALREADY_ACTIVE (409)
+      await assert.rejects(
+        () => store.restore({ id: id1 }),
+        (err: unknown) => err instanceof LiteMemError && err.code === "ALREADY_ACTIVE" && err.statusCode === 409,
+      );
+
+      // 4. Active content_hash collision on restore fails cleanly with CONTENT_HASH_CONFLICT (409)
+      await store.delete({ id: id1, reason: "delete before collision test" });
+      const clone = await store.create({
+        kind: "experience",
+        scope: "repo:litemem",
+        title: "Restore target deleted",
+        applies_when: "testing lossless delete restore",
+        content: "SQLite WAL restore verification content alpha.",
+        keywords: "sqlite wal restorealpha",
+        force: true,
+      });
+      assert.equal(clone.status, "created");
+
+      await assert.rejects(
+        () => store.restore({ id: id1 }),
+        (err: unknown) =>
+          err instanceof LiteMemError &&
+          err.code === "CONTENT_HASH_CONFLICT" &&
+          err.statusCode === 409 &&
+          (err.details?.conflicting_memory as { id?: string } | undefined)?.id === clone.memory!.id,
+      );
+      assert.equal(store.getById(id1)!.status, "deleted");
+    } finally {
+      store.close();
+    }
+  });
+
+  it("rejects non-boolean pinned values and enforces atomic in-transaction preserve_pinned protection against TOCTOU races", async () => {
+    let onEmbedHook: (() => void) | null = null;
+    class HookableEmbeddingProvider implements EmbeddingProvider {
+      readonly enabled = true;
+      readonly model = "hook-embed-v1";
+      async embed(texts: string[]): Promise<Float32Array[]> {
+        if (onEmbedHook) {
+          const fn = onEmbedHook;
+          onEmbedHook = null;
+          fn();
+        }
+        return texts.map(() => normalizeVector([1, 0, 0, 0, 0, 0, 0, 0]));
+      }
+    }
+
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:" },
+      embeddingProvider: new HookableEmbeddingProvider(),
+    });
+
+    try {
+      // 1. Reject non-boolean pinned on create()
+      for (const badPinned of [null, 0, 1, "", "false", "true"]) {
+        await assert.rejects(
+          () =>
+            store.create({
+              kind: "fact",
+              scope: "global",
+              title: "Invalid pinned create",
+              content: "Should reject non-boolean pinned.",
+              pinned: badPinned as unknown as boolean,
+              force: true,
+            }),
+          (err: unknown) =>
+            err instanceof LiteMemError && err.code === "INVALID_FIELD" && err.statusCode === 400,
+        );
+      }
+
+      const memA = await store.create({
+        kind: "experience",
+        scope: "global",
+        pinned: false,
+        title: "Survivor A",
+        content: "Original content A.",
+        force: true,
+      });
+      const memB = await store.create({
+        kind: "experience",
+        scope: "global",
+        pinned: false,
+        title: "Candidate B",
+        content: "Original content B.",
+        force: true,
+      });
+      const pinnedPref = await store.create({
+        kind: "preference",
+        scope: "global",
+        pinned: true,
+        title: "Pinned rule",
+        content: "Must stay pinned.",
+        force: true,
+      });
+      const unpinnedFact = await store.create({
+        kind: "fact",
+        scope: "global",
+        pinned: false,
+        title: "Deletable fact",
+        content: "Temporary fact.",
+        force: true,
+      });
+
+      // 2. Reject non-boolean pinned on update() — pinned record stays pinned: true
+      for (const badPinned of [null, 0, "", "false"]) {
+        await assert.rejects(
+          () =>
+            store.update({
+              id: pinnedPref.memory!.id,
+              pinned: badPinned as unknown as boolean,
+            }),
+          (err: unknown) =>
+            err instanceof LiteMemError && err.code === "INVALID_FIELD" && err.statusCode === 400,
+        );
+      }
+      assert.equal(store.getById(pinnedPref.memory!.id)!.pinned, true);
+
+      // 3. Atomic TOCTOU guard in update(A, { replaces: [B], preserve_pinned: true }):
+      //    B starts unpinned, gets pinned concurrently mid-embed right before SQLite BEGIN IMMEDIATE!
+      const revsABefore = store.getRevisions(memA.memory!.id).length;
+      const revsBBefore = store.getRevisions(memB.memory!.id).length;
+      onEmbedHook = () => {
+        store.db
+          .prepare("UPDATE memories SET pinned = 1, updated_at = updated_at + 1 WHERE id = ?")
+          .run(memB.memory!.id);
+      };
+
+      await assert.rejects(
+        () =>
+          store.update({
+            id: memA.memory!.id,
+            content: "Merged A+B without pinning",
+            replaces: [memB.memory!.id],
+            preserve_pinned: true,
+          }),
+        (err: unknown) =>
+          err instanceof LiteMemError && err.code === "PINNED_PROTECTED" && err.statusCode === 409,
+      );
+
+      // Atomic rollback verification: NEITHER A NOR B was mutated!
+      assert.equal(store.getById(memA.memory!.id)!.content, "Original content A.");
+      assert.equal(store.getById(memA.memory!.id)!.pinned, false);
+      assert.equal(store.getById(memB.memory!.id)!.status, "active");
+      assert.equal(store.getById(memB.memory!.id)!.pinned, true);
+      assert.equal(store.getRevisions(memA.memory!.id).length, revsABefore);
+      assert.equal(store.getRevisions(memB.memory!.id).length, revsBBefore);
+
+      // 4. Direct unpinning with preserve_pinned: true aborts with PINNED_PROTECTED (409)
+      await assert.rejects(
+        () =>
+          store.update({
+            id: pinnedPref.memory!.id,
+            pinned: false,
+            preserve_pinned: true,
+          }),
+        (err: unknown) =>
+          err instanceof LiteMemError && err.code === "PINNED_PROTECTED" && err.statusCode === 409,
+      );
+      assert.equal(store.getById(pinnedPref.memory!.id)!.pinned, true);
+
+      // 5. Superseding pinned B succeeds when surviving A sets pinned: true
+      const mergedOk = await store.update({
+        id: memA.memory!.id,
+        content: "Merged A+B preserving pinned",
+        pinned: true,
+        replaces: [memB.memory!.id],
+        preserve_pinned: true,
+      });
+      assert.equal(mergedOk.status, "updated");
+      assert.equal(mergedOk.memory.pinned, true);
+      assert.deepEqual(mergedOk.superseded_ids, [memB.memory!.id]);
+
+      // 6. delete() with preserve_pinned: true rejects pinned records & non-fact kinds, allows unpinned fact
+      await assert.rejects(
+        () => store.delete({ id: pinnedPref.memory!.id, preserve_pinned: true }),
+        (err: unknown) =>
+          err instanceof LiteMemError && err.code === "PINNED_PROTECTED" && err.statusCode === 409,
+      );
+      await assert.rejects(
+        () => store.delete({ id: memA.memory!.id, preserve_pinned: true }),
+        (err: unknown) =>
+          err instanceof LiteMemError && err.code === "PINNED_PROTECTED" && err.statusCode === 409,
+      );
+      // Concurrently pin unpinnedFact -> delete with preserve_pinned rejects
+      store.db.prepare("UPDATE memories SET pinned = 1 WHERE id = ?").run(unpinnedFact.memory!.id);
+      await assert.rejects(
+        () => store.delete({ id: unpinnedFact.memory!.id, preserve_pinned: true }),
+        (err: unknown) =>
+          err instanceof LiteMemError && err.code === "PINNED_PROTECTED" && err.statusCode === 409,
+      );
+      assert.equal(store.getById(unpinnedFact.memory!.id)!.status, "active");
+
+      // Unpinned fact succeeds
+      store.db.prepare("UPDATE memories SET pinned = 0 WHERE id = ?").run(unpinnedFact.memory!.id);
+      const delOk = await store.delete({ id: unpinnedFact.memory!.id, preserve_pinned: true });
+      assert.equal(delOk.status, "deleted");
+    } finally {
+      store.close();
     }
   });
 });

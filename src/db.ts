@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS memories (
@@ -21,7 +21,9 @@ CREATE TABLE IF NOT EXISTS memories (
   source_session TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  last_confirmed_at INTEGER NOT NULL
+  last_confirmed_at INTEGER NOT NULL,
+  recall_count INTEGER NOT NULL DEFAULT 0,
+  last_recalled_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_memories_active_lookup
@@ -145,6 +147,32 @@ function migrateV1ToV2(db: DatabaseSync): void {
   }
 }
 
+function migrateV2ToV3(db: DatabaseSync): void {
+  withTransaction(db, () => {
+    // Re-check user_version inside BEGIN IMMEDIATE for cross-process idempotency.
+    const uvRow = db.prepare("PRAGMA user_version").get() as
+      | { user_version?: number }
+      | undefined;
+    if (Number(uvRow?.user_version ?? 0) >= 3) {
+      return;
+    }
+
+    const columns = db.prepare("PRAGMA table_info(memories)").all() as unknown as Array<{
+      name?: string;
+    }>;
+    const colNames = new Set(columns.map((c) => c.name).filter((n): n is string => typeof n === "string"));
+
+    if (!colNames.has("recall_count")) {
+      db.exec("ALTER TABLE memories ADD COLUMN recall_count INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!colNames.has("last_recalled_at")) {
+      db.exec("ALTER TABLE memories ADD COLUMN last_recalled_at INTEGER NOT NULL DEFAULT 0;");
+    }
+
+    db.exec("PRAGMA user_version = 3;");
+  });
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ":memory:" && !dbPath.startsWith("file:")) {
     const dir = path.dirname(path.resolve(dbPath));
@@ -178,6 +206,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
   } else {
     if (currentVersion < 2) {
       migrateV1ToV2(db);
+    }
+    if (currentVersion < 3) {
+      migrateV2ToV3(db);
     }
     db.exec(SCHEMA_SQL);
   }

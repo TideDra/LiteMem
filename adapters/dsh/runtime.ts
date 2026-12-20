@@ -8,6 +8,16 @@ import {
 } from "../../src/config.ts";
 import { LiteMemClient, LiteMemClientError } from "./client.ts";
 import {
+  DEFAULT_CONSOLIDATE_MAX_CLUSTERS_PER_RUN,
+  DEFAULT_CONSOLIDATE_MAX_DELETES_PER_RUN,
+  DEFAULT_CONSOLIDATE_MAX_WRITES_PER_RUN,
+  DEFAULT_CONSOLIDATE_MIN_INTERVAL_MS,
+  DEFAULT_CONSOLIDATE_WEEKLY_INTERVAL_MS,
+  DEFAULT_CONSOLIDATE_WRITE_THRESHOLD,
+  GlobalConsolidator,
+  resolveDefaultConsolidatorStatePath,
+} from "./consolidator.ts";
+import {
   extractAssistantToolCallIds,
   extractCompletePairedPrefix,
   isInsideForkLlmCall,
@@ -50,6 +60,10 @@ import {
   LITEMEM_SESSION_ACTIVITY_STREAM_PATH,
   LITEMEM_TOOL_NAMES,
   type BootstrapResponse,
+  type ConsolidatorLlmRoute,
+  type ConsolidatorRunSummary,
+  type ConsolidatorState,
+  type ConsolidatorTrigger,
   type DeleteParams,
   type DshAgentLike,
   type DshConnectionLike,
@@ -134,6 +148,15 @@ export const DEFAULT_LITEMEM_DSH_CONFIG: LiteMemDshConfig = {
   sessionSearchDbPath: resolveDefaultSessionSearchDbPath(),
   sessionSearchDefaultMaxTokens: DEFAULT_SESSION_SEARCH_MAX_TOKENS,
   sessionSearchSyncBudgetMs: DEFAULT_SESSION_SEARCH_SYNC_BUDGET_MS,
+  enableAutoConsolidation: true,
+  consolidatorStatePath: resolveDefaultConsolidatorStatePath(undefined),
+  consolidateMinIntervalMs: DEFAULT_CONSOLIDATE_MIN_INTERVAL_MS,
+  consolidateWeeklyIntervalMs: DEFAULT_CONSOLIDATE_WEEKLY_INTERVAL_MS,
+  consolidateWriteThreshold: DEFAULT_CONSOLIDATE_WRITE_THRESHOLD,
+  consolidateMaxClustersPerRun: DEFAULT_CONSOLIDATE_MAX_CLUSTERS_PER_RUN,
+  consolidateMaxDeletesPerRun: DEFAULT_CONSOLIDATE_MAX_DELETES_PER_RUN,
+  consolidateMaxWritesPerRun: DEFAULT_CONSOLIDATE_MAX_WRITES_PER_RUN,
+  allowAutoConsolidationInTests: false,
   now: () => Date.now(),
 };
 
@@ -226,6 +249,25 @@ export function resolveAdapterConfig(
   const envShadowTargetRatio = parseRatioOption(env["LITEMEM_SHADOW_COMPACTION_TARGET_RATIO"]);
   const envReadOnlyDirs = parseReadOnlyDirsEnv(env["LITEMEM_READ_ONLY_DIRS"]);
   const envEnableSessionSearch = parseBooleanEnv(env["LITEMEM_SESSION_SEARCH_ENABLED"]);
+  const envEnableAutoConsolidation = parseBooleanEnv(env["LITEMEM_AUTO_CONSOLIDATION"]);
+  const envConsolidateMinIntervalMs = parsePositiveIntOption(
+    env["LITEMEM_CONSOLIDATE_MIN_INTERVAL_MS"],
+  );
+  const envConsolidateWeeklyIntervalMs = parsePositiveIntOption(
+    env["LITEMEM_CONSOLIDATE_WEEKLY_INTERVAL_MS"],
+  );
+  const envConsolidateWriteThreshold = parsePositiveIntOption(
+    env["LITEMEM_CONSOLIDATE_WRITE_THRESHOLD"],
+  );
+  const envConsolidateMaxClusters = parsePositiveIntOption(
+    env["LITEMEM_CONSOLIDATE_MAX_CLUSTERS"],
+  );
+  const envConsolidateMaxDeletes = parsePositiveIntOption(
+    env["LITEMEM_CONSOLIDATE_MAX_DELETES"],
+  );
+  const envConsolidateMaxWrites = parsePositiveIntOption(
+    env["LITEMEM_CONSOLIDATE_MAX_WRITES"],
+  );
   const resolvedSkillAssetsDir =
     input.skillAssetsDir !== undefined && input.skillAssetsDir.trim().length > 0
       ? input.skillAssetsDir.trim()
@@ -266,6 +308,44 @@ export function resolveAdapterConfig(
     input.shadowCompactionTargetRatio ?? envShadowTargetRatio,
   );
   const resolvedActivityStorePath = resolveDefaultActivityStorePath(input.activityStorePath, env);
+  const resolvedConsolidatorStatePath = resolveDefaultConsolidatorStatePath(
+    input.consolidatorStatePath,
+    env,
+  );
+  const resolvedEnableAutoConsolidation =
+    input.enableAutoConsolidation !== undefined
+      ? Boolean(input.enableAutoConsolidation)
+      : (envEnableAutoConsolidation ?? DEFAULT_LITEMEM_DSH_CONFIG.enableAutoConsolidation);
+  const resolvedConsolidateMinIntervalMs =
+    typeof input.consolidateMinIntervalMs === "number" &&
+    Number.isFinite(input.consolidateMinIntervalMs) &&
+    input.consolidateMinIntervalMs >= 0
+      ? Math.floor(input.consolidateMinIntervalMs)
+      : (envConsolidateMinIntervalMs ?? DEFAULT_LITEMEM_DSH_CONFIG.consolidateMinIntervalMs);
+  const resolvedConsolidateWeeklyIntervalMs =
+    typeof input.consolidateWeeklyIntervalMs === "number" &&
+    Number.isFinite(input.consolidateWeeklyIntervalMs) &&
+    input.consolidateWeeklyIntervalMs >= 0
+      ? Math.floor(input.consolidateWeeklyIntervalMs)
+      : (envConsolidateWeeklyIntervalMs ?? DEFAULT_LITEMEM_DSH_CONFIG.consolidateWeeklyIntervalMs);
+  const resolvedConsolidateWriteThreshold =
+    parsePositiveIntOption(input.consolidateWriteThreshold) ??
+    envConsolidateWriteThreshold ??
+    DEFAULT_LITEMEM_DSH_CONFIG.consolidateWriteThreshold;
+  const resolvedConsolidateMaxClusters =
+    parsePositiveIntOption(input.consolidateMaxClustersPerRun) ??
+    envConsolidateMaxClusters ??
+    DEFAULT_LITEMEM_DSH_CONFIG.consolidateMaxClustersPerRun;
+  const resolvedConsolidateMaxDeletes =
+    typeof input.consolidateMaxDeletesPerRun === "number" &&
+    Number.isFinite(input.consolidateMaxDeletesPerRun) &&
+    input.consolidateMaxDeletesPerRun >= 0
+      ? Math.floor(input.consolidateMaxDeletesPerRun)
+      : (envConsolidateMaxDeletes ?? DEFAULT_LITEMEM_DSH_CONFIG.consolidateMaxDeletesPerRun);
+  const resolvedConsolidateMaxWrites =
+    parsePositiveIntOption(input.consolidateMaxWritesPerRun) ??
+    envConsolidateMaxWrites ??
+    DEFAULT_LITEMEM_DSH_CONFIG.consolidateMaxWritesPerRun;
 
   const merged: LiteMemDshConfig = {
     ...DEFAULT_LITEMEM_DSH_CONFIG,
@@ -286,6 +366,15 @@ export function resolveAdapterConfig(
     sessionSearchDbPath: resolvedSessionSearchDbPath,
     sessionSearchDefaultMaxTokens: resolvedSessionSearchMaxTokens,
     sessionSearchSyncBudgetMs: resolvedSessionSearchSyncBudgetMs,
+    enableAutoConsolidation: resolvedEnableAutoConsolidation,
+    consolidatorStatePath: resolvedConsolidatorStatePath,
+    consolidateMinIntervalMs: resolvedConsolidateMinIntervalMs,
+    consolidateWeeklyIntervalMs: resolvedConsolidateWeeklyIntervalMs,
+    consolidateWriteThreshold: resolvedConsolidateWriteThreshold,
+    consolidateMaxClustersPerRun: resolvedConsolidateMaxClusters,
+    consolidateMaxDeletesPerRun: resolvedConsolidateMaxDeletes,
+    consolidateMaxWritesPerRun: resolvedConsolidateMaxWrites,
+    allowAutoConsolidationInTests: Boolean(input.allowAutoConsolidationInTests),
     // Always enforce Step 0 KV-Cache probe finding for Fork mode: never downgrade fork reasoning effort.
     forkReasoningPolicy: "inherit_main_effort",
   };
@@ -580,8 +669,12 @@ export class LiteMemDshAdapter {
   >();
   private readonly activeSseCleanups = new Set<() => void>();
   private readonly disposers: Array<() => void> = [];
+  private readonly consolidator: GlobalConsolidator;
+  private lastCapturedRoute: ConsolidatorLlmRoute | null = null;
+  private lastCapturedLlm: DshLlmLike | null = null;
   private sessionSearchIndex: SessionSearchIndex | null = null;
   private mounted = false;
+  private disposing = false;
 
   constructor(ctx: DshContextLike, input: PartialLiteMemDshConfig = {}, client?: LiteMemClient) {
     this.ctx = ctx;
@@ -592,6 +685,22 @@ export class LiteMemDshAdapter {
         baseUrl: this.config.baseUrl,
         timeoutMs: this.config.httpTimeoutMs,
       });
+    this.consolidator = new GlobalConsolidator({
+      client: this.client,
+      statePath: this.config.consolidatorStatePath,
+      skillAssetsDir: this.config.skillAssetsDir,
+      enableAutoConsolidation: this.config.enableAutoConsolidation,
+      minIntervalMs: this.config.consolidateMinIntervalMs,
+      weeklyIntervalMs: this.config.consolidateWeeklyIntervalMs,
+      writeThreshold: this.config.consolidateWriteThreshold,
+      maxClustersPerRun: this.config.consolidateMaxClustersPerRun,
+      maxDeletesPerRun: this.config.consolidateMaxDeletesPerRun,
+      maxWritesPerRun: this.config.consolidateMaxWritesPerRun,
+      writerLeaseTtlMs: this.config.writerLeaseTtlMs,
+      writerLeaseWaitMs: this.config.writerLeaseWaitMs,
+      now: this.config.now,
+      log: (msg) => this.log(msg),
+    });
   }
 
   private log(message: string): void {
@@ -645,6 +754,98 @@ export class LiteMemDshAdapter {
   /** Access the isolated read-only SessionSearchIndex (for diagnostics & tests). */
   getSessionSearchIndex(): SessionSearchIndex | null {
     return this.sessionSearchIndex;
+  }
+
+  /** Inspect persisted/in-memory GlobalConsolidator state (for diagnostics & tests). */
+  getConsolidatorState(): ConsolidatorState {
+    return this.consolidator.getState();
+  }
+
+  /**
+   * Explicitly run the autonomous global consolidator (used by tests or manual triggers).
+   * Resolves active LLM + model route from explicit options, target session, active non-readonly
+   * sessions, or last captured Main AgentLoop route.
+   */
+  async runConsolidationNow(options: {
+    sessionId?: string;
+    llm?: DshLlmLike;
+    route?: ConsolidatorLlmRoute;
+    trigger?: ConsolidatorTrigger;
+    signal?: AbortSignal;
+  } = {}): Promise<ConsolidatorRunSummary> {
+    let llm = options.llm;
+    let route = options.route;
+
+    const extractRouteFromState = (st: SessionRuntimeState): ConsolidatorLlmRoute | undefined => {
+      const snap = this.resolveForkSnapshot(st);
+      if (!snap?.provider || !snap?.model) return undefined;
+      return {
+        provider: snap.provider,
+        model: snap.model,
+        ...(snap.reasoningEffort !== undefined ? { reasoningEffort: snap.reasoningEffort } : {}),
+        ...(snap.temperature !== undefined ? { temperature: snap.temperature } : {}),
+        ...(snap.maxTokens !== undefined ? { maxTokens: snap.maxTokens } : {}),
+      };
+    };
+
+    if ((!llm || !route) && options.sessionId) {
+      const st = this.sessions.get(options.sessionId);
+      if (st) {
+        llm = llm ?? this.resolveLlm(st);
+        route = route ?? extractRouteFromState(st);
+      }
+    }
+
+    if (!llm || !route) {
+      for (const st of this.sessions.values()) {
+        if (st.disposed || st.readOnly || this.shouldSkipSession(st.session)) continue;
+        llm = llm ?? this.resolveLlm(st);
+        route = route ?? extractRouteFromState(st);
+        if (llm && route) break;
+      }
+    }
+
+    llm = llm ?? this.lastCapturedLlm ?? this.ctx.llm;
+    route = route ?? this.lastCapturedRoute ?? undefined;
+
+    return this.consolidator.run({
+      llm,
+      route,
+      trigger: options.trigger ?? "manual",
+      signal: options.signal,
+    });
+  }
+
+  private maybeTriggerAutoConsolidation(st: SessionRuntimeState): void {
+    if (this.disposing || st.readOnly || this.shouldSkipSession(st.session)) return;
+    const inTestRunner =
+      Boolean(process.env["NODE_TEST_CONTEXT"]) || process.execArgv.includes("--test");
+    if (inTestRunner && !this.config.allowAutoConsolidationInTests) {
+      return;
+    }
+    const trigger = this.consolidator.shouldAutoTrigger(this.config.now());
+    if (!trigger) return;
+
+    const snap = this.resolveForkSnapshot(st);
+    const route: ConsolidatorLlmRoute | undefined =
+      snap?.provider && snap?.model
+        ? {
+            provider: snap.provider,
+            model: snap.model,
+            ...(snap.reasoningEffort !== undefined ? { reasoningEffort: snap.reasoningEffort } : {}),
+            ...(snap.temperature !== undefined ? { temperature: snap.temperature } : {}),
+            ...(snap.maxTokens !== undefined ? { maxTokens: snap.maxTokens } : {}),
+          }
+        : (this.lastCapturedRoute ?? undefined);
+    const llm = this.resolveLlm(st) ?? this.lastCapturedLlm ?? this.ctx.llm;
+
+    void this.consolidator
+      .run({ llm, route, trigger })
+      .catch((err) => {
+        this.log(
+          `background consolidator error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
   }
 
   /**
@@ -1765,6 +1966,18 @@ export class LiteMemDshAdapter {
               ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
               sessionId: options.sessionId,
             };
+            if (!st.readOnly && !this.shouldSkipSession(st.session)) {
+              this.lastCapturedRoute = {
+                provider: options.provider,
+                model: options.model,
+                ...(options.reasoningEffort !== undefined
+                  ? { reasoningEffort: options.reasoningEffort }
+                  : {}),
+                ...(options.temperature !== undefined ? { temperature: options.temperature } : {}),
+                ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+              };
+              this.lastCapturedLlm = this.resolveLlm(st) ?? this.ctx.llm ?? null;
+            }
           }
         }
         return next();
@@ -1977,6 +2190,12 @@ export class LiteMemDshAdapter {
                   timestamp: nowMs,
                 })),
               );
+              const watcherHitIds = freshWatcherMemories.map((m) => m.id);
+              void this.client.reportUsageHits(watcherHitIds).catch((err) => {
+                this.log(
+                  `read-watcher usage-hits report failed (non-blocking): ${err instanceof Error ? err.message : String(err)}`,
+                );
+              });
             }
           } else {
             this.log(
@@ -2095,6 +2314,9 @@ export class LiteMemDshAdapter {
       summary = await st.writeExtractor.onSessionEnd(this.activeTurnNumber(st));
     }
     await Promise.all([...st.inFlightWatchers]);
+    if (!st.readOnly && !this.disposing) {
+      this.maybeTriggerAutoConsolidation(st);
+    }
     this.sessions.delete(sessionId);
     return summary;
   }
@@ -2103,9 +2325,13 @@ export class LiteMemDshAdapter {
   async dispose(): Promise<void> {
     if (!this.mounted) return;
     this.mounted = false;
+    this.disposing = true;
+
+    this.consolidator.abortActive("Adapter disposed");
 
     const sessionIds = [...this.sessions.keys()];
     await Promise.all(sessionIds.map((sid) => this.endSession(sid).catch(() => null)));
+    await this.consolidator.waitForIdle();
 
     if (this.sessionSearchIndex) {
       const idx = this.sessionSearchIndex;
@@ -2193,28 +2419,37 @@ export class LiteMemDshAdapter {
       idleFlushMs: readOnly ? 0 : this.config.idleFlushMs,
       now: this.config.now,
       onExtractionSettled: (summary, meta) => {
+        const writeCount =
+          summary.createdIds.length + summary.updatedIds.length + summary.deletedIds.length;
+        if (!state.readOnly && writeCount > 0) {
+          this.consolidator.recordWrites(writeCount);
+        }
         const mutations = meta.mutations;
-        if (mutations.length === 0) return;
-        const targetTurn =
-          meta.triggerTurn !== null && meta.triggerTurn > 0
-            ? meta.triggerTurn
-            : this.activeTurnNumber(state);
-        this.recordTurnWrites(
-          state.sessionId,
-          targetTurn,
-          mutations.map((m) => ({
-            triggerReason: summary.reason,
-            action: m.action,
-            id: m.id,
-            ...(typeof m.revisionId === "number" ? { revisionId: m.revisionId } : {}),
-            ...(m.kind !== undefined ? { kind: m.kind } : {}),
-            ...(m.scope !== undefined ? { scope: m.scope } : {}),
-            ...(m.title !== undefined ? { title: m.title } : {}),
-            ...(m.content !== undefined ? { content: m.content } : {}),
-            ...(m.reason !== undefined ? { reason: m.reason } : {}),
-            timestamp: meta.completedAt,
-          })),
-        );
+        if (mutations.length > 0) {
+          const targetTurn =
+            meta.triggerTurn !== null && meta.triggerTurn > 0
+              ? meta.triggerTurn
+              : this.activeTurnNumber(state);
+          this.recordTurnWrites(
+            state.sessionId,
+            targetTurn,
+            mutations.map((m) => ({
+              triggerReason: summary.reason,
+              action: m.action,
+              id: m.id,
+              ...(typeof m.revisionId === "number" ? { revisionId: m.revisionId } : {}),
+              ...(m.kind !== undefined ? { kind: m.kind } : {}),
+              ...(m.scope !== undefined ? { scope: m.scope } : {}),
+              ...(m.title !== undefined ? { title: m.title } : {}),
+              ...(m.content !== undefined ? { content: m.content } : {}),
+              ...(m.reason !== undefined ? { reason: m.reason } : {}),
+              timestamp: meta.completedAt,
+            })),
+          );
+        }
+        if (!state.readOnly && summary.reason === "idle_timer") {
+          this.maybeTriggerAutoConsolidation(state);
+        }
       },
       log: (msg) => this.log(msg),
     });
@@ -2509,11 +2744,17 @@ export class LiteMemDshAdapter {
         if (!st.readOnly) {
           const p = st.writeExtractor.onTurnEnd(endedTurn);
           if (p) {
-            void p.catch((err) => {
-              this.log(
-                `turn/end write extractor error: ${err instanceof Error ? err.message : String(err)}`,
-              );
-            });
+            void p
+              .catch((err) => {
+                this.log(
+                  `turn/end write extractor error: ${err instanceof Error ? err.message : String(err)}`,
+                );
+              })
+              .finally(() => {
+                this.maybeTriggerAutoConsolidation(st);
+              });
+          } else {
+            this.maybeTriggerAutoConsolidation(st);
           }
         }
         break;

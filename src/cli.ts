@@ -19,6 +19,8 @@ Commands:
   reindex     Rebuild FTS5 and vector embedding indexes for active memories
   stats       Show database statistics
   list        List or search memories with pagination
+  doctor      Run zero-LLM memory health & consolidation diagnostics
+  restore     Restore a deleted or superseded memory back to active
 
 Common Options:
   --db <path>                SQLite database path (env: LITEMEM_DB_PATH)
@@ -50,6 +52,14 @@ Command-Specific Options:
     --query <text>           Hybrid search query instead of chronological listing
     --limit <n>              Page size (default 20)
     --offset <n>             Pagination offset (default 0)
+    --json                   Output raw JSON
+
+  doctor:
+    --stale-fact-days <n>    Override cold stale fact age threshold in days (default 90)
+    --json                   Output raw JSON
+
+  restore <id>:
+    --reason <text>          Optional audit reason (stored with "restore:" prefix)
     --json                   Output raw JSON
 `;
 
@@ -86,10 +96,10 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
   const command = first;
   const rest = argv.slice(1);
 
-  const { values } = parseArgs({
+  const { values, positionals } = parseArgs({
     args: rest,
     strict: true,
-    allowPositionals: false,
+    allowPositionals: command === "restore",
     options: {
       db: { type: "string" },
       host: { type: "string" },
@@ -107,6 +117,8 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
       query: { type: "string" },
       limit: { type: "string" },
       offset: { type: "string" },
+      reason: { type: "string" },
+      "stale-fact-days": { type: "string" },
       json: { type: "boolean", default: false },
       help: { type: "boolean", short: "h", default: false },
     },
@@ -245,6 +257,73 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
               `  ${item.id}  [${item.kind}] [${item.scope}]${pin} ${item.title}\n`,
             );
           }
+        }
+      } finally {
+        store.close();
+      }
+      return 0;
+    }
+
+    case "doctor": {
+      let staleFactDays: number | undefined;
+      if (typeof values["stale-fact-days"] === "string") {
+        const parsed = Number.parseFloat(values["stale-fact-days"]);
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          throw new Error(`Invalid --stale-fact-days value: ${values["stale-fact-days"]}`);
+        }
+        staleFactDays = parsed;
+      }
+      const store = new MemoryStore({
+        config: configOverrides,
+        onWarning: (msg) => process.stderr.write(`[litemem] WARN: ${msg}\n`),
+      });
+      try {
+        const report = await store.doctor(
+          staleFactDays !== undefined ? { stale_fact_days: staleFactDays } : {},
+        );
+        if (values.json) {
+          process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+        } else {
+          const s = report.summary;
+          process.stdout.write(
+            `LiteMem Doctor:\n` +
+              `  Active memories:          ${s.total_active} (${JSON.stringify(s.by_kind)})\n` +
+              `  Pinned count:             ${s.pinned_count} (pref tokens: ${s.pinned_preference_tokens}/${s.bootstrap_max_tokens})\n` +
+              `  Recall hits / never hit:  ${s.total_recall_hits} / ${s.never_recalled_count}\n` +
+              `  Near-duplicate clusters:  ${report.near_duplicate_clusters.length}\n` +
+              `  Skill promotion clusters: ${report.skill_promotion_clusters.length}\n` +
+              `  Dead path candidates:     ${report.dead_path_candidates.length}\n` +
+              `  Cold stale facts (>${report.stale_fact_days}d): ${report.cold_stale_facts.length}\n` +
+              `  Needs consolidation:      ${report.needs_consolidation ? "yes" : "no"}\n`,
+          );
+        }
+      } finally {
+        store.close();
+      }
+      return 0;
+    }
+
+    case "restore": {
+      const targetId = positionals[0]?.trim() ?? "";
+      if (positionals.length !== 1 || targetId.length === 0) {
+        process.stderr.write("Usage: litemem restore <id> [--reason <text>] [--json]\n");
+        return 1;
+      }
+      const store = new MemoryStore({
+        config: configOverrides,
+        onWarning: (msg) => process.stderr.write(`[litemem] WARN: ${msg}\n`),
+      });
+      try {
+        const result = await store.restore({
+          id: targetId,
+          reason: typeof values.reason === "string" ? values.reason : undefined,
+        });
+        if (values.json) {
+          process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+        } else {
+          process.stdout.write(
+            `Restored memory ${result.memory.id} [${result.memory.kind}] [${result.memory.scope}] "${result.memory.title}" (revision=${result.revision_id})\n`,
+          );
         }
       } finally {
         store.close();

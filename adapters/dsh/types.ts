@@ -5,18 +5,30 @@ import type {
   CreateResponse,
   DeleteParams,
   DeleteResponse,
+  DoctorColdStaleFact,
+  DoctorDeadPathCandidate,
+  DoctorMemoryBrief,
+  DoctorNearDuplicateCluster,
+  DoctorParams,
+  DoctorReport,
+  DoctorSkillPromotionCluster,
+  DoctorSummary,
   GetMemoryResponse,
   HealthResponse,
   ListSessionRevisionsResponse,
   MemoryKind,
   MemoryRecord,
   RecallResponse,
+  RestoreParams,
+  RestoreResponse,
   SearchParams,
   SearchResponse,
   SearchResultItem,
   SessionRevisionItem,
   UpdateParams,
   UpdateResponse,
+  UsageHitsParams,
+  UsageHitsResponse,
   WatchCandidatesParams,
   WatchCandidatesResponse,
   WriterLeaseAcquireParams,
@@ -32,18 +44,30 @@ export type {
   CreateResponse,
   DeleteParams,
   DeleteResponse,
+  DoctorColdStaleFact,
+  DoctorDeadPathCandidate,
+  DoctorMemoryBrief,
+  DoctorNearDuplicateCluster,
+  DoctorParams,
+  DoctorReport,
+  DoctorSkillPromotionCluster,
+  DoctorSummary,
   GetMemoryResponse,
   HealthResponse,
   ListSessionRevisionsResponse,
   MemoryKind,
   MemoryRecord,
   RecallResponse,
+  RestoreParams,
+  RestoreResponse,
   SearchParams,
   SearchResponse,
   SearchResultItem,
   SessionRevisionItem,
   UpdateParams,
   UpdateResponse,
+  UsageHitsParams,
+  UsageHitsResponse,
   WatchCandidatesParams,
   WatchCandidatesResponse,
   WriterLeaseAcquireParams,
@@ -512,6 +536,24 @@ export interface LiteMemDshConfig {
   sessionSearchDefaultMaxTokens: number;
   /** Per-call incremental sync time budget in ms for `session_search`. Default: 2500 */
   sessionSearchSyncBudgetMs: number;
+  /** Enable autonomous background global consolidator (env: `LITEMEM_AUTO_CONSOLIDATION`). Default: true */
+  enableAutoConsolidation: boolean;
+  /** Path for consolidator JSON state persistence (`LITEMEM_CONSOLIDATOR_STATE_PATH`). Default: `~/.local/share/litemem/consolidator-state.json` (null in test runner unless configured). */
+  consolidatorStatePath: string | null;
+  /** Minimum interval between threshold-triggered consolidation runs in ms. Default: 24h */
+  consolidateMinIntervalMs: number;
+  /** Maximum interval between zero-LLM doctor checks in ms. Default: 7d */
+  consolidateWeeklyIntervalMs: number;
+  /** Minimum successful write mutations since last run to trigger threshold consolidation. Default: 20 */
+  consolidateWriteThreshold: number;
+  /** Max doctor clusters/candidates presented to LLM per consolidation run. Default: 5 */
+  consolidateMaxClustersPerRun: number;
+  /** Hard code-level cap on memory_delete executions per consolidation run. Default: 3 */
+  consolidateMaxDeletesPerRun: number;
+  /** Hard code-level cap on total write mutations per consolidation run. Default: 10 */
+  consolidateMaxWritesPerRun: number;
+  /** Allow automatic background consolidation triggering inside Node test runner (for isolated scheduling tests). Default: false */
+  allowAutoConsolidationInTests?: boolean;
   /** Clock function override (for deterministic tests). */
   now: () => number;
 }
@@ -637,4 +679,41 @@ export interface FrozenExtractionInput {
   readonly targetSeq: number;
   readonly cursorFromMessageIndex: number;
   readonly turnsDelta: number;
+}
+
+export type ConsolidatorTrigger = "auto_threshold" | "auto_weekly" | "manual";
+
+export interface ConsolidatorLlmRoute {
+  readonly provider: string;
+  readonly model: string;
+  readonly reasoningEffort?: string;
+  readonly temperature?: number;
+  readonly maxTokens?: number;
+}
+
+export interface ConsolidatorRunSummary {
+  readonly status: "completed" | "noop_clean" | "skipped" | "error";
+  readonly trigger: ConsolidatorTrigger;
+  readonly sourceSession: string;
+  readonly startedAt: number;
+  readonly finishedAt: number;
+  readonly clustersPresented: number;
+  readonly createdIds: string[];
+  readonly updatedIds: string[];
+  readonly supersededIds: string[];
+  readonly deletedIds: string[];
+  readonly writesUsed: number;
+  readonly deletesUsed: number;
+  readonly guardrailRejections: number;
+  readonly toolCallsExecuted: number;
+  readonly summary: string;
+  readonly error?: string;
+}
+
+export interface ConsolidatorState {
+  version: 1;
+  lastRunAt: number;
+  lastDoctorAt: number;
+  writesSinceLastRun: number;
+  lastSummary: ConsolidatorRunSummary | null;
 }

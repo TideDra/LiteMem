@@ -194,5 +194,22 @@ export function resolveConfig(
         overrides.bootstrap?.defaultTitleMapLimit ?? parsePositiveInt(env.LITEMEM_BOOTSTRAP_TITLE_MAP_LIMIT, 20),
       titleMapReservedTokens: overrides.bootstrap?.titleMapReservedTokens ?? 1000,
     },
+    consolidation: {
+      staleFactDays:
+        overrides.consolidation?.staleFactDays ??
+        parsePositiveInt(env.LITEMEM_CONSOLIDATE_STALE_FACT_DAYS, 90),
+      nearDuplicateCosine:
+        overrides.consolidation?.nearDuplicateCosine ??
+        parseNumber(env.LITEMEM_CONSOLIDATE_NEAR_DUP_COSINE, 0.76),
+      skillPromoteCosine:
+        overrides.consolidation?.skillPromoteCosine ??
+        parseNumber(env.LITEMEM_CONSOLIDATE_SKILL_PROMOTE_COSINE, 0.68),
+      skillAbsorbCosine:
+        overrides.consolidation?.skillAbsorbCosine ??
+        parseNumber(env.LITEMEM_CONSOLIDATE_SKILL_ABSORB_COSINE, 0.7),
+      usageFlushIntervalMs:
+        overrides.consolidation?.usageFlushIntervalMs ??
+        parsePositiveInt(env.LITEMEM_USAGE_FLUSH_INTERVAL_MS, 5000),
+    },
   };
 }

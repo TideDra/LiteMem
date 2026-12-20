@@ -24,7 +24,11 @@ export interface VectorHit {
   score: number;
 }
 
-function dotProduct(a: Float32Array, b: Float32Array, len: number): number {
+export function dotProduct(
+  a: Float32Array,
+  b: Float32Array,
+  len: number = Math.min(a.length, b.length),
+): number {
   let s0 = 0;
   let s1 = 0;
   let s2 = 0;

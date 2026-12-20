@@ -1,4 +1,6 @@
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { resolveConfig } from "./config.ts";
 import { openDatabase, withTransaction } from "./db.ts";
@@ -32,6 +34,13 @@ import {
   type CreateResponse,
   type DeleteParams,
   type DeleteResponse,
+  type DoctorColdStaleFact,
+  type DoctorDeadPathCandidate,
+  type DoctorMemoryBrief,
+  type DoctorNearDuplicateCluster,
+  type DoctorParams,
+  type DoctorReport,
+  type DoctorSkillPromotionCluster,
   type HealthResponse,
   type ListParams,
   type ListResponse,
@@ -45,6 +54,8 @@ import {
   type RecallResponse,
   type ReindexParams,
   type ReindexResponse,
+  type RestoreParams,
+  type RestoreResponse,
   type RetrievalMode,
   type RevisionAction,
   type RevisionRecord,
@@ -60,7 +71,7 @@ import {
   type WatchCandidatesParams,
   type WatchCandidatesResponse,
 } from "./types.ts";
-import { VectorCache } from "./vector-cache.ts";
+import { dotProduct, VectorCache } from "./vector-cache.ts";
 import { WriteQueue } from "./write-queue.ts";
 
 export class LiteMemError extends Error {
@@ -99,6 +110,8 @@ interface RawMemoryRow {
   created_at: number;
   updated_at: number;
   last_confirmed_at: number;
+  recall_count?: number;
+  last_recalled_at?: number;
 }
 
 function rowToMemory(row: RawMemoryRow): MemoryRecord {
@@ -119,6 +132,8 @@ function rowToMemory(row: RawMemoryRow): MemoryRecord {
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
     last_confirmed_at: Number(row.last_confirmed_at),
+    recall_count: Number(row.recall_count ?? 0),
+    last_recalled_at: Number(row.last_recalled_at ?? 0),
   };
 }
 
@@ -239,6 +254,184 @@ function requireNonEmptyString(value: unknown, field: string): string {
   return value.trim();
 }
 
+function assertOptionalBoolean(value: unknown, field: string): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    throw new LiteMemError("INVALID_FIELD", `Field "${field}" must be a boolean`, 400);
+  }
+  return value;
+}
+
+function estimatePreferenceTokens(mem: MemoryRecord): number {
+  const rendered = mem.applies_when
+    ? `${mem.title}\nWhen: ${mem.applies_when}\n${mem.content}`
+    : `${mem.title}\n${mem.content}`;
+  return estimateTokens(rendered);
+}
+
+function areScopesCompatible(scopeA: string, scopeB: string): boolean {
+  return scopeA === scopeB || scopeA === "global" || scopeB === "global";
+}
+
+function toDoctorBrief(mem: MemoryRecord): DoctorMemoryBrief {
+  return {
+    id: mem.id,
+    kind: mem.kind,
+    scope: mem.scope,
+    title: mem.title,
+    pinned: mem.pinned,
+    recall_count: mem.recall_count,
+    last_recalled_at: mem.last_recalled_at,
+    last_confirmed_at: mem.last_confirmed_at,
+    updated_at: mem.updated_at,
+    created_at: mem.created_at,
+  };
+}
+
+class UnionFind {
+  private readonly parent: number[];
+  private readonly rank: number[];
+
+  constructor(size: number) {
+    this.parent = Array.from({ length: size }, (_, i) => i);
+    this.rank = new Array<number>(size).fill(0);
+  }
+
+  find(x: number): number {
+    let root = x;
+    while (this.parent[root]! !== root) {
+      root = this.parent[root]!;
+    }
+    let cur = x;
+    while (cur !== root) {
+      const next = this.parent[cur]!;
+      this.parent[cur] = root;
+      cur = next;
+    }
+    return root;
+  }
+
+  union(a: number, b: number): void {
+    const ra = this.find(a);
+    const rb = this.find(b);
+    if (ra === rb) return;
+    const rankA = this.rank[ra]!;
+    const rankB = this.rank[rb]!;
+    if (rankA < rankB) {
+      this.parent[ra] = rb;
+    } else if (rankA > rankB) {
+      this.parent[rb] = ra;
+    } else {
+      this.parent[rb] = ra;
+      this.rank[ra] = rankA + 1;
+    }
+  }
+}
+
+const URL_PATTERN = /\b(?:https?|file|ssh|git|ws|wss|s3|ftp|ftps):\/\/\S+/giu;
+const REMOTE_SCP_PATTERN = /\b[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:\/[^\s"'`<>()[\]{},;]+/gu;
+const HOST_COLON_PATH_PATTERN = /\b[A-Za-z0-9][A-Za-z0-9._-]{1,}:\/[^\s"'`<>()[\]{},;]+/gu;
+const MS_PER_DAY = 86_400_000;
+
+function isPathWithinRoot(resolvedPath: string, resolvedRoot: string): boolean {
+  const rootClean = resolvedRoot.replace(/\/+$/, "");
+  if (rootClean.length === 0) return false;
+  return resolvedPath.startsWith(`${rootClean}/`);
+}
+
+function extractLocalDeadPaths(text: string, skillAssetsDir: string): string[] {
+  if (!text || (!text.includes("/") && !text.includes("~/"))) {
+    return [];
+  }
+
+  const sanitized = text
+    .replace(URL_PATTERN, " ")
+    .replace(REMOTE_SCP_PATTERN, " ")
+    .replace(HOST_COLON_PATH_PATTERN, " ");
+
+  const homeDir = path.resolve(os.homedir());
+  const resolvedSkillAssetsDir =
+    skillAssetsDir.trim().length > 0 ? path.resolve(skillAssetsDir) : "";
+  const xdgDataHomeRaw = process.env.XDG_DATA_HOME?.trim();
+  const resolvedXdgDataHome =
+    xdgDataHomeRaw &&
+    path.isAbsolute(xdgDataHomeRaw) &&
+    path.resolve(xdgDataHomeRaw) !== "/tmp" &&
+    !isPathWithinRoot(path.resolve(xdgDataHomeRaw), "/tmp")
+      ? path.resolve(xdgDataHomeRaw)
+      : "";
+
+  const tokenRe = /(?:^|[\s"'`([=,：：（【《、，；])((?:~\/|\/)[^\s"'`)\],;：）。】》、，；]+)/gu;
+  const missing: string[] = [];
+  const seen = new Set<string>();
+
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(sanitized)) !== null) {
+    let rawCandidate = match[1]!;
+    rawCandidate = rawCandidate.replace(/[.,:;!?]+$/u, "");
+    rawCandidate = rawCandidate.replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/u, "");
+    if (rawCandidate.length < 3) continue;
+
+    // Exclude placeholders (<slug>, <project>), template braces/vars, globs (*, ?), and ellipses
+    if (
+      rawCandidate.includes("<") ||
+      rawCandidate.includes(">") ||
+      rawCandidate.includes("{") ||
+      rawCandidate.includes("}") ||
+      rawCandidate.includes("$") ||
+      rawCandidate.includes("*") ||
+      rawCandidate.includes("?") ||
+      rawCandidate.includes("[") ||
+      rawCandidate.includes("]") ||
+      rawCandidate.includes("...")
+    ) {
+      continue;
+    }
+
+    const expanded = rawCandidate.startsWith("~/")
+      ? path.join(homeDir, rawCandidate.slice(2))
+      : rawCandidate;
+    if (!path.isAbsolute(expanded)) continue;
+    const resolved = path.resolve(expanded);
+
+    // Exclude unmounted remote paths like /mnt/gnet/... when mount root is absent
+    const mntMatch = /^\/mnt\/([^/]+)/u.exec(resolved);
+    if (mntMatch) {
+      const mountRoot = `/mnt/${mntMatch[1]}`;
+      if (!fs.existsSync(mountRoot)) {
+        continue;
+      }
+    }
+
+    const underSkillAssets =
+      resolvedSkillAssetsDir.length > 0 && isPathWithinRoot(resolved, resolvedSkillAssetsDir);
+
+    // Exclude ephemeral /tmp paths unless explicitly inside configured skillAssetsDir
+    if (!underSkillAssets && (resolved === "/tmp" || resolved.startsWith("/tmp/"))) {
+      continue;
+    }
+
+    const underHomeDir = isPathWithinRoot(resolved, homeDir);
+    const underSlashHome =
+      resolved.startsWith("/home/") && resolved.split("/").filter(Boolean).length >= 3;
+    const underXdgData =
+      resolvedXdgDataHome.length > 0 && isPathWithinRoot(resolved, resolvedXdgDataHome);
+
+    if (!underSkillAssets && !underHomeDir && !underSlashHome && !underXdgData) {
+      continue;
+    }
+
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+
+    if (!fs.existsSync(resolved)) {
+      missing.push(rawCandidate);
+    }
+  }
+
+  return missing;
+}
+
 export interface MemoryStoreOptions {
   config?: PartialLiteMemConfig;
   embeddingProvider?: EmbeddingProvider;
@@ -264,6 +457,8 @@ export class MemoryStore {
   private readonly startedAt = Date.now();
   private lastDataVersion = 0;
   private closed = false;
+  private readonly pendingUsageHits = new Map<string, { count: number; lastAt: number }>();
+  private usageFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: MemoryStoreOptions = {}) {
     this.config = resolveConfig(options.config);
@@ -341,9 +536,128 @@ export class MemoryStore {
     this.vectorCache.loadAll(entries);
   }
 
+  private clearUsageFlushTimer(): void {
+    if (this.usageFlushTimer !== null) {
+      clearTimeout(this.usageFlushTimer);
+      this.usageFlushTimer = null;
+    }
+  }
+
+  private applyPendingUsageHit(mem: MemoryRecord): MemoryRecord {
+    if (mem.status !== "active") return mem;
+    const pending = this.pendingUsageHits.get(mem.id);
+    if (!pending) return mem;
+    return {
+      ...mem,
+      recall_count: mem.recall_count + pending.count,
+      last_recalled_at: Math.max(mem.last_recalled_at, pending.lastAt),
+    };
+  }
+
+  /**
+   * Buffer genuine on-demand recall/read hits in O(1) with zero blocking on the hot path.
+   * Flushes asynchronously via an unref()'d throttled timer inside WriteQueue without ever
+   * touching `updated_at`, `memory_revisions`, FTS5, or `VectorCache`.
+   */
+  recordUsageHits(ids: readonly string[], timestamp?: number): number {
+    if (this.closed || !Array.isArray(ids) || ids.length === 0) {
+      return 0;
+    }
+    const ts =
+      typeof timestamp === "number" && Number.isFinite(timestamp) && timestamp > 0
+        ? Math.floor(timestamp)
+        : Date.now();
+    const unique = new Set<string>();
+    for (const raw of ids) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (trimmed.length > 0) {
+        unique.add(trimmed);
+      }
+    }
+    if (unique.size === 0) {
+      return 0;
+    }
+
+    for (const id of unique) {
+      const prev = this.pendingUsageHits.get(id);
+      if (prev) {
+        prev.count += 1;
+        if (ts > prev.lastAt) {
+          prev.lastAt = ts;
+        }
+      } else {
+        this.pendingUsageHits.set(id, { count: 1, lastAt: ts });
+      }
+    }
+
+    if (this.usageFlushTimer === null && !this.closed) {
+      const delayMs = this.config.consolidation.usageFlushIntervalMs;
+      this.usageFlushTimer = setTimeout(() => {
+        this.usageFlushTimer = null;
+        void this.flushUsageHits().catch((err) => {
+          this.warn("Failed to flush pending usage hits", err);
+        });
+      }, delayMs);
+      this.usageFlushTimer.unref?.();
+    }
+
+    return unique.size;
+  }
+
+  private flushUsageHitsSyncInTx(): number {
+    if (this.closed || this.pendingUsageHits.size === 0) {
+      return 0;
+    }
+    const entries = Array.from(this.pendingUsageHits.entries());
+    let updatedRows = 0;
+    withTransaction(this.db, () => {
+      const stmt = this.db.prepare(
+        `UPDATE memories
+         SET recall_count = recall_count + ?,
+             last_recalled_at = MAX(last_recalled_at, ?)
+         WHERE id = ? AND status = 'active'`,
+      );
+      for (const [id, hit] of entries) {
+        const info = stmt.run(hit.count, hit.lastAt, id);
+        if (Number(info.changes) > 0) {
+          updatedRows++;
+        }
+      }
+    });
+    for (const [id] of entries) {
+      this.pendingUsageHits.delete(id);
+    }
+    return updatedRows;
+  }
+
+  /**
+   * Flush all buffered recall usage hits into SQLite in a single transaction via WriteQueue.
+   * Never modifies `updated_at`, `memory_revisions`, FTS5, or `VectorCache`.
+   */
+  async flushUsageHits(): Promise<number> {
+    this.clearUsageFlushTimer();
+    if (this.closed || this.pendingUsageHits.size === 0) {
+      return 0;
+    }
+    return this.writeQueue.enqueue(() => {
+      if (this.closed || this.pendingUsageHits.size === 0) {
+        return 0;
+      }
+      return this.flushUsageHitsSyncInTx();
+    });
+  }
+
   close(): void {
     if (!this.closed) {
+      this.clearUsageFlushTimer();
+      try {
+        this.flushUsageHitsSyncInTx();
+      } catch (err) {
+        this.warn("Failed to flush pending usage hits on close", err);
+      }
       this.closed = true;
+      this.pendingUsageHits.clear();
       this.vectorCache.clear();
       this.db.close();
     }
@@ -353,7 +667,7 @@ export class MemoryStore {
     const row = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id) as
       | RawMemoryRow
       | undefined;
-    return row ? rowToMemory(row) : null;
+    return row ? this.applyPendingUsageHit(rowToMemory(row)) : null;
   }
 
   getRevisions(memoryId: string): RevisionRecord[] {
@@ -655,7 +969,7 @@ export class MemoryStore {
       .prepare(`SELECT * FROM memories WHERE status = 'active' AND id IN (${placeholders})`)
       .all(...ids) as unknown as RawMemoryRow[];
     for (const row of rows) {
-      map.set(row.id, rowToMemory(row));
+      map.set(row.id, this.applyPendingUsageHit(rowToMemory(row)));
     }
     return map;
   }
@@ -1033,7 +1347,7 @@ export class MemoryStore {
     const appliesWhen = (params.applies_when ?? "").trim();
     const keywords = (params.keywords ?? "").trim();
     const origin = params.origin ? assertOrigin(params.origin) : "agent";
-    const pinned = Boolean(params.pinned);
+    const pinned = assertOptionalBoolean(params.pinned, "pinned") ?? false;
     const sourceSession = (params.source_session ?? "").trim();
     const reason = params.reason?.trim() || null;
     const force = Boolean(params.force);
@@ -1057,7 +1371,9 @@ export class MemoryStore {
         this.db
           .prepare("UPDATE memories SET last_confirmed_at = ? WHERE id = ?")
           .run(now, existingExact.id);
-        const refreshed = rowToMemory({ ...existingExact, last_confirmed_at: now });
+        const refreshed = this.applyPendingUsageHit(
+          rowToMemory({ ...existingExact, last_confirmed_at: now }),
+        );
         return {
           status: "duplicate",
           memory: refreshed,
@@ -1142,6 +1458,8 @@ export class MemoryStore {
         created_at: now,
         updated_at: now,
         last_confirmed_at: now,
+        recall_count: 0,
+        last_recalled_at: 0,
       };
 
       let createdRevisionId = 0;
@@ -1212,6 +1530,8 @@ export class MemoryStore {
    */
   async update(params: UpdateParams, options?: WriteFenceOptions): Promise<UpdateResponse> {
     const id = requireNonEmptyString(params.id, "id");
+    const explicitPinned = assertOptionalBoolean(params.pinned, "pinned");
+    const preservePinned = assertOptionalBoolean(params.preserve_pinned, "preserve_pinned") ?? false;
     if (
       params.expected_updated_at !== undefined &&
       (typeof params.expected_updated_at !== "number" ||
@@ -1275,7 +1595,7 @@ export class MemoryStore {
           : prev.content;
       const nextKeywords = params.keywords !== undefined ? params.keywords.trim() : prev.keywords;
       const nextOrigin = params.origin !== undefined ? assertOrigin(params.origin) : prev.origin;
-      const nextPinned = params.pinned !== undefined ? Boolean(params.pinned) : prev.pinned;
+      const nextPinned = explicitPinned !== undefined ? explicitPinned : prev.pinned;
       const nextSourceSession =
         params.source_session !== undefined ? params.source_session.trim() : prev.source_session;
       const reason = params.reason?.trim() || null;
@@ -1354,6 +1674,37 @@ export class MemoryStore {
             { current: freshPrev },
           );
         }
+        const finalNextPinned = explicitPinned !== undefined ? explicitPinned : freshPrev.pinned;
+        if (preservePinned) {
+          if (freshPrev.pinned && !finalNextPinned) {
+            throw new LiteMemError(
+              "PINNED_PROTECTED",
+              `Cannot unpin memory "${id}" when preserve_pinned is enabled`,
+              409,
+              { current: this.applyPendingUsageHit(freshPrev) },
+            );
+          }
+          for (const rid of replaceIds) {
+            const liveRepRow = this.db
+              .prepare("SELECT * FROM memories WHERE id = ?")
+              .get(rid) as RawMemoryRow | undefined;
+            if (!liveRepRow || liveRepRow.status !== "active") {
+              continue;
+            }
+            const liveRep = rowToMemory(liveRepRow);
+            if (liveRep.pinned && !finalNextPinned) {
+              throw new LiteMemError(
+                "PINNED_PROTECTED",
+                `Cannot supersede pinned memory "${rid}" into unpinned memory "${id}" when preserve_pinned is enabled`,
+                409,
+                {
+                  current: this.applyPendingUsageHit(freshPrev),
+                  pinned_replaced_memory: this.applyPendingUsageHit(liveRep),
+                },
+              );
+            }
+          }
+        }
         if (
           params.expected_updated_at !== undefined &&
           freshPrev.updated_at !== params.expected_updated_at
@@ -1378,7 +1729,7 @@ export class MemoryStore {
           content: nextContent,
           keywords: nextKeywords,
           origin: nextOrigin,
-          pinned: nextPinned,
+          pinned: finalNextPinned,
           content_hash: nextContentHash,
           source_session: nextSourceSession,
           updated_at: now,
@@ -1484,11 +1835,12 @@ export class MemoryStore {
 
       for (const sid of supersededIds) {
         this.vectorCache.delete(sid);
+        this.pendingUsageHits.delete(sid);
       }
 
       return {
         status: "updated",
-        memory: updated,
+        memory: this.applyPendingUsageHit(updated),
         revision_id: updatedRevisionId,
         superseded_ids: supersededIds,
         ...(Object.keys(supersededRevisionIds).length > 0
@@ -1506,6 +1858,7 @@ export class MemoryStore {
     const id = requireNonEmptyString(params.id, "id");
     const reason = params.reason?.trim() || null;
     const sourceSession = params.source_session?.trim() || null;
+    const preservePinned = assertOptionalBoolean(params.preserve_pinned, "preserve_pinned") ?? false;
     if (
       params.expected_updated_at !== undefined &&
       (typeof params.expected_updated_at !== "number" ||
@@ -1551,6 +1904,25 @@ export class MemoryStore {
           );
         }
 
+        if (preservePinned) {
+          if (prev.pinned) {
+            throw new LiteMemError(
+              "PINNED_PROTECTED",
+              `Cannot delete pinned memory "${id}" when preserve_pinned is enabled`,
+              409,
+              { current: this.applyPendingUsageHit(prev) },
+            );
+          }
+          if (prev.kind !== "fact") {
+            throw new LiteMemError(
+              "PINNED_PROTECTED",
+              `Cannot delete ${prev.kind} memory "${id}" when preserve_pinned is enabled (only unpinned facts are eligible)`,
+              409,
+              { current: this.applyPendingUsageHit(prev) },
+            );
+          }
+        }
+
         if (
           params.expected_updated_at !== undefined &&
           prev.updated_at !== params.expected_updated_at
@@ -1573,11 +1945,208 @@ export class MemoryStore {
       });
 
       this.vectorCache.delete(id);
+      this.pendingUsageHits.delete(id);
 
       return {
         status: "deleted",
         id,
         revision_id: deletedRevisionId,
+      };
+    });
+  }
+
+  /**
+   * Losslessly restore a `deleted` or `superseded` memory back to `status = 'active'`,
+   * clearing `superseded_by`, re-indexing FTS5 + embedding + VectorCache, and recording
+   * an `update` revision with `prev_snapshot` and `"restore: ..."` reason.
+   */
+  async restore(params: RestoreParams, options?: WriteFenceOptions): Promise<RestoreResponse> {
+    const id = requireNonEmptyString(params.id, "id");
+    const rawReason = params.reason?.trim() || "";
+    const sourceSession = params.source_session?.trim() || null;
+    if (
+      params.expected_updated_at !== undefined &&
+      (typeof params.expected_updated_at !== "number" ||
+        !Number.isFinite(params.expected_updated_at))
+    ) {
+      throw new LiteMemError(
+        "VALIDATION_ERROR",
+        "expected_updated_at must be a finite number",
+        400,
+      );
+    }
+
+    return this.writeQueue.enqueue(async () => {
+      options?.assertWriteAllowed?.();
+      this.syncVectorCacheIfExternallyModified();
+
+      const existingRow = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id) as
+        | RawMemoryRow
+        | undefined;
+      if (!existingRow) {
+        throw new LiteMemError("NOT_FOUND", `Memory "${id}" not found`, 404);
+      }
+      const prev = rowToMemory(existingRow);
+      if (existingRow.status === "active") {
+        throw new LiteMemError(
+          "ALREADY_ACTIVE",
+          `Memory "${id}" is already active`,
+          409,
+          { current: this.applyPendingUsageHit(prev) },
+        );
+      }
+      if (
+        params.expected_updated_at !== undefined &&
+        prev.updated_at !== params.expected_updated_at
+      ) {
+        throw new LiteMemError(
+          "CONFLICT",
+          `Memory "${id}" was modified concurrently (expected updated_at=${params.expected_updated_at}, actual=${prev.updated_at}). Inspect 'current' and retry.`,
+          409,
+          { current: prev },
+        );
+      }
+
+      // Fast pre-check for active content_hash collision in the same scope before calling embedSafe
+      const preCollision = this.db
+        .prepare(
+          `SELECT * FROM memories
+           WHERE status = 'active' AND content_hash = ? AND scope = ? AND id != ?
+           LIMIT 1`,
+        )
+        .get(prev.content_hash, prev.scope, id) as RawMemoryRow | undefined;
+      if (preCollision) {
+        const collisionMem = this.applyPendingUsageHit(rowToMemory(preCollision));
+        throw new LiteMemError(
+          "CONTENT_HASH_CONFLICT",
+          `Cannot restore memory "${id}": active memory "${collisionMem.id}" with identical content already exists in scope "${prev.scope}"`,
+          409,
+          { conflicting_memory: collisionMem },
+        );
+      }
+
+      // Compute embedding outside SQLite write lock
+      const embedInput = formatEmbeddingInput({
+        kind: prev.kind,
+        scope: prev.scope,
+        title: prev.title,
+        applies_when: prev.applies_when,
+        keywords: prev.keywords,
+        content: prev.content,
+      });
+      const embedResult = await this.embedSafe([embedInput]);
+      const vector = embedResult?.[0] ?? null;
+      options?.assertWriteAllowed?.();
+      this.syncVectorCacheIfExternallyModified();
+
+      let restored!: MemoryRecord;
+      let restoredRevisionId = 0;
+
+      withTransaction(this.db, () => {
+        options?.assertWriteAllowed?.();
+        const freshRow = this.db.prepare("SELECT * FROM memories WHERE id = ?").get(id) as
+          | RawMemoryRow
+          | undefined;
+        if (!freshRow) {
+          throw new LiteMemError("NOT_FOUND", `Memory "${id}" not found`, 404);
+        }
+        const freshPrev = rowToMemory(freshRow);
+        if (freshRow.status === "active") {
+          throw new LiteMemError(
+            "ALREADY_ACTIVE",
+            `Memory "${id}" is already active`,
+            409,
+            { current: this.applyPendingUsageHit(freshPrev) },
+          );
+        }
+        if (
+          params.expected_updated_at !== undefined &&
+          freshPrev.updated_at !== params.expected_updated_at
+        ) {
+          throw new LiteMemError(
+            "CONFLICT",
+            `Memory "${id}" was modified concurrently (expected updated_at=${params.expected_updated_at}, actual=${freshPrev.updated_at}). Inspect 'current' and retry.`,
+            409,
+            { current: freshPrev },
+          );
+        }
+
+        const collisionRow = this.db
+          .prepare(
+            `SELECT * FROM memories
+             WHERE status = 'active' AND content_hash = ? AND scope = ? AND id != ?
+             LIMIT 1`,
+          )
+          .get(freshPrev.content_hash, freshPrev.scope, id) as RawMemoryRow | undefined;
+        if (collisionRow) {
+          const collisionMem = this.applyPendingUsageHit(rowToMemory(collisionRow));
+          throw new LiteMemError(
+            "CONTENT_HASH_CONFLICT",
+            `Cannot restore memory "${id}": active memory "${collisionMem.id}" with identical content already exists in scope "${freshPrev.scope}"`,
+            409,
+            { conflicting_memory: collisionMem },
+          );
+        }
+
+        const now = Math.max(Date.now(), freshPrev.updated_at + 1);
+        const lastConfirmedAt = Math.max(now, freshPrev.last_confirmed_at);
+        restored = {
+          ...freshPrev,
+          status: "active",
+          superseded_by: null,
+          updated_at: now,
+          last_confirmed_at: lastConfirmedAt,
+        };
+
+        this.db
+          .prepare(
+            `UPDATE memories
+             SET status = 'active', superseded_by = NULL, updated_at = ?, last_confirmed_at = ?
+             WHERE id = ?`,
+          )
+          .run(restored.updated_at, restored.last_confirmed_at, restored.id);
+
+        this.deleteFtsRow(restored.id);
+        this.insertFtsRow(restored);
+        if (vector !== null) {
+          this.upsertEmbeddingRow(restored.id, vector, restored.content_hash, now);
+        } else {
+          this.deleteEmbeddingRow(restored.id);
+        }
+
+        const auditReason = rawReason
+          ? rawReason.startsWith("restore:")
+            ? rawReason
+            : `restore: ${rawReason}`
+          : `restore: restored from ${freshPrev.status}`;
+        restoredRevisionId = this.insertRevisionRow(
+          restored.id,
+          "update",
+          freshPrev,
+          auditReason,
+          sourceSession ?? (freshPrev.source_session || null),
+          now,
+        );
+      });
+
+      this.pendingUsageHits.delete(restored.id);
+      if (vector !== null) {
+        this.vectorCache.set({
+          memoryId: restored.id,
+          scope: restored.scope,
+          kind: restored.kind,
+          model: this.embeddingProvider.model,
+          dim: vector.length,
+          vector,
+        });
+      } else {
+        this.vectorCache.delete(restored.id);
+      }
+
+      return {
+        status: "restored",
+        memory: restored,
+        revision_id: restoredRevisionId,
       };
     });
   }
@@ -1705,13 +2274,6 @@ export class MemoryStore {
             .all(scope, titleMapLimit) as unknown as RawTitleMapRow[])
         : [];
 
-    const estimatePreferenceTokens = (mem: MemoryRecord): number => {
-      const rendered = mem.applies_when
-        ? `${mem.title}\nWhen: ${mem.applies_when}\n${mem.content}`
-        : `${mem.title}\n${mem.content}`;
-      return estimateTokens(rendered);
-    };
-
     const estimateTitleMapLineTokens = (item: {
       kind: string;
       title: string;
@@ -1755,7 +2317,7 @@ export class MemoryStore {
     }
 
     const prefItems = prefRows.map((row) => {
-      const mem = rowToMemory(row);
+      const mem = this.applyPendingUsageHit(rowToMemory(row));
       return { mem, tokens: estimatePreferenceTokens(mem) };
     });
     let totalPrefTokens = 0;
@@ -2125,9 +2687,28 @@ export class MemoryStore {
       }
     }
 
+    const hitTimestamp = Date.now();
+    if (passed.length > 0) {
+      this.recordUsageHits(
+        passed.map((item) => item.memory.id),
+        hitTimestamp,
+      );
+    }
+
+    const projectedResults = passed.map((item) =>
+      projectSearchResultItem({
+        ...item,
+        memory: {
+          ...item.memory,
+          recall_count: item.memory.recall_count + 1,
+          last_recalled_at: Math.max(item.memory.last_recalled_at, hitTimestamp),
+        },
+      }),
+    );
+
     return {
       mode: searchRes.mode,
-      results: passed.map(projectSearchResultItem),
+      results: projectedResults,
       filtered: passed.length === 0,
       latency_ms: Number((performance.now() - started).toFixed(2)),
     };
@@ -2284,6 +2865,378 @@ export class MemoryStore {
     });
   }
 
+  /**
+   * Zero-LLM deterministic memory health & consolidation report (<20ms on local SQLite + VectorCache).
+   * Flushes pending usage hits and syncs VectorCache before scanning active memories.
+   */
+  async doctor(params: DoctorParams = {}): Promise<DoctorReport> {
+    await this.flushUsageHits();
+    this.syncVectorCacheIfExternallyModified();
+
+    const now =
+      typeof params.now === "number" && Number.isFinite(params.now) && params.now > 0
+        ? Math.floor(params.now)
+        : Date.now();
+    const staleFactDays =
+      typeof params.stale_fact_days === "number" &&
+      Number.isFinite(params.stale_fact_days) &&
+      params.stale_fact_days > 0
+        ? params.stale_fact_days
+        : this.config.consolidation.staleFactDays;
+    const staleWindowMs = staleFactDays * MS_PER_DAY;
+    const nearDupThreshold = this.config.consolidation.nearDuplicateCosine;
+    const skillPromoteThreshold = this.config.consolidation.skillPromoteCosine;
+    const skillAbsorbThreshold = this.config.consolidation.skillAbsorbCosine;
+
+    const activeRows = this.db
+      .prepare("SELECT * FROM memories WHERE status = 'active' ORDER BY created_at ASC")
+      .all() as unknown as RawMemoryRow[];
+    const activeMemories = activeRows.map((row) => this.applyPendingUsageHit(rowToMemory(row)));
+
+    const byKind: Record<MemoryKind, number> = {
+      preference: 0,
+      experience: 0,
+      fact: 0,
+      skill: 0,
+    };
+    let pinnedCount = 0;
+    let pinnedPreferenceTokens = 0;
+    let totalRecallHits = 0;
+    let neverRecalledCount = 0;
+
+    const byKindList: Record<MemoryKind, MemoryRecord[]> = {
+      preference: [],
+      experience: [],
+      fact: [],
+      skill: [],
+    };
+
+    const deadPathCandidates: DoctorDeadPathCandidate[] = [];
+    const coldStaleFacts: DoctorColdStaleFact[] = [];
+
+    for (const mem of activeMemories) {
+      byKind[mem.kind]++;
+      byKindList[mem.kind].push(mem);
+      if (mem.pinned) {
+        pinnedCount++;
+        if (mem.kind === "preference") {
+          pinnedPreferenceTokens += estimatePreferenceTokens(mem);
+        }
+      }
+      totalRecallHits += mem.recall_count;
+      if (mem.recall_count === 0) {
+        neverRecalledCount++;
+      }
+
+      // Dead-path detection for fact / experience / skill ONLY
+      if (mem.kind === "fact" || mem.kind === "experience" || mem.kind === "skill") {
+        const textToScan = mem.applies_when ? `${mem.applies_when}\n${mem.content}` : mem.content;
+        const missingPaths = extractLocalDeadPaths(textToScan, this.config.skillAssetsDir);
+        if (missingPaths.length > 0) {
+          deadPathCandidates.push({
+            memory: toDoctorBrief(mem),
+            missing_paths: missingPaths,
+          });
+        }
+      }
+
+      // Cold stale facts: STRICTLY kind === "fact" && pinned === false
+      if (mem.kind === "fact" && !mem.pinned) {
+        const lastActivityAt = Math.max(mem.last_confirmed_at, mem.last_recalled_at);
+        const meetsActivityAge = now - lastActivityAt >= staleWindowMs;
+        const meetsRecallAge =
+          mem.recall_count === 0 || now - mem.last_recalled_at >= staleWindowMs;
+        if (meetsActivityAge && meetsRecallAge) {
+          coldStaleFacts.push({
+            memory: toDoctorBrief(mem),
+            age_days: Math.floor((now - lastActivityAt) / MS_PER_DAY),
+            last_activity_at: lastActivityAt,
+          });
+        }
+      }
+    }
+
+    // 1. Near-duplicate clusters: Union-Find over same-kind active memories in compatible scopes
+    const nearDuplicateClusters: DoctorNearDuplicateCluster[] = [];
+    const MAX_NEAR_DUP_MEMBERS = 6;
+
+    for (const kind of MEMORY_KINDS) {
+      const candidates = byKindList[kind]
+        .map((mem) => ({ mem, vec: this.vectorCache.get(mem.id) }))
+        .filter((item): item is { mem: MemoryRecord; vec: NonNullable<ReturnType<VectorCache["get"]>> } =>
+          item.vec !== undefined && item.vec.dim > 0,
+        );
+
+      const n = candidates.length;
+      if (n < 2) continue;
+
+      const uf = new UnionFind(n);
+      const maxEdgeSim = new Float64Array(n);
+      const pairSims = new Map<string, number>();
+
+      for (let i = 0; i < n; i++) {
+        const a = candidates[i]!;
+        for (let j = i + 1; j < n; j++) {
+          const b = candidates[j]!;
+          if (a.vec.model !== b.vec.model || a.vec.dim !== b.vec.dim) continue;
+          if (!areScopesCompatible(a.mem.scope, b.mem.scope)) continue;
+          const sim = dotProduct(a.vec.vector, b.vec.vector, a.vec.dim);
+          if (sim >= nearDupThreshold) {
+            uf.union(i, j);
+            pairSims.set(`${i}:${j}`, sim);
+            if (sim > maxEdgeSim[i]!) maxEdgeSim[i] = sim;
+            if (sim > maxEdgeSim[j]!) maxEdgeSim[j] = sim;
+          }
+        }
+      }
+
+      const groups = new Map<number, number[]>();
+      for (let i = 0; i < n; i++) {
+        const root = uf.find(i);
+        const list = groups.get(root);
+        if (list) list.push(i);
+        else groups.set(root, [i]);
+      }
+
+      for (const indices of groups.values()) {
+        if (indices.length < 2) continue;
+        let selected = indices;
+        if (selected.length > MAX_NEAR_DUP_MEMBERS) {
+          selected = [...indices]
+            .sort((ia, ib) => {
+              const simDiff = maxEdgeSim[ib]! - maxEdgeSim[ia]!;
+              if (Math.abs(simDiff) > 1e-9) return simDiff;
+              const ma = candidates[ia]!.mem;
+              const mb = candidates[ib]!.mem;
+              if (mb.updated_at !== ma.updated_at) return mb.updated_at - ma.updated_at;
+              return ma.id.localeCompare(mb.id);
+            })
+            .slice(0, MAX_NEAR_DUP_MEMBERS);
+        }
+
+        let clusterMaxSim = 0;
+        for (let p = 0; p < selected.length; p++) {
+          for (let q = p + 1; q < selected.length; q++) {
+            const lo = Math.min(selected[p]!, selected[q]!);
+            const hi = Math.max(selected[p]!, selected[q]!);
+            const s = pairSims.get(`${lo}:${hi}`);
+            if (s !== undefined && s > clusterMaxSim) {
+              clusterMaxSim = s;
+            }
+          }
+        }
+
+        const members = selected
+          .map((idx) => candidates[idx]!.mem)
+          .sort((a, b) => {
+            if (b.recall_count !== a.recall_count) return b.recall_count - a.recall_count;
+            if (b.updated_at !== a.updated_at) return b.updated_at - a.updated_at;
+            return a.id.localeCompare(b.id);
+          });
+        const scopes = Array.from(new Set(members.map((m) => m.scope))).sort();
+
+        nearDuplicateClusters.push({
+          kind,
+          scopes,
+          max_similarity: Number(clusterMaxSim.toFixed(4)),
+          members: members.map(toDoctorBrief),
+        });
+      }
+    }
+
+    nearDuplicateClusters.sort((a, b) => {
+      if (b.max_similarity !== a.max_similarity) return b.max_similarity - a.max_similarity;
+      if (b.members.length !== a.members.length) return b.members.length - a.members.length;
+      return (a.members[0]?.id ?? "").localeCompare(b.members[0]?.id ?? "");
+    });
+
+    // 2. Skill promotion clusters: (a) promote_new + (b) absorb_into_skill
+    const skillPromotionClusters: DoctorSkillPromotionCluster[] = [];
+
+    // 2a. promote_new: same scope, >= 3 active experience memories connected at cosine >= 0.68
+    //     with combined content >= 600 chars OR combined recall_count >= 3
+    const experiencesByScope = new Map<string, MemoryRecord[]>();
+    for (const exp of byKindList.experience) {
+      const list = experiencesByScope.get(exp.scope);
+      if (list) list.push(exp);
+      else experiencesByScope.set(exp.scope, [exp]);
+    }
+
+    for (const [scope, exps] of experiencesByScope.entries()) {
+      const withVec = exps
+        .map((mem) => ({ mem, vec: this.vectorCache.get(mem.id) }))
+        .filter((item): item is { mem: MemoryRecord; vec: NonNullable<ReturnType<VectorCache["get"]>> } =>
+          item.vec !== undefined && item.vec.dim > 0,
+        );
+      const n = withVec.length;
+      if (n < 3) continue;
+
+      const uf = new UnionFind(n);
+      const pairSims = new Map<string, number>();
+
+      for (let i = 0; i < n; i++) {
+        const a = withVec[i]!;
+        for (let j = i + 1; j < n; j++) {
+          const b = withVec[j]!;
+          if (a.vec.model !== b.vec.model || a.vec.dim !== b.vec.dim) continue;
+          const sim = dotProduct(a.vec.vector, b.vec.vector, a.vec.dim);
+          if (sim >= skillPromoteThreshold) {
+            uf.union(i, j);
+            pairSims.set(`${i}:${j}`, sim);
+          }
+        }
+      }
+
+      const groups = new Map<number, number[]>();
+      for (let i = 0; i < n; i++) {
+        const root = uf.find(i);
+        const list = groups.get(root);
+        if (list) list.push(i);
+        else groups.set(root, [i]);
+      }
+
+      for (const indices of groups.values()) {
+        if (indices.length < 3) continue;
+        const members = indices.map((idx) => withVec[idx]!.mem);
+        let totalContentChars = 0;
+        let totalRecallCount = 0;
+        for (const m of members) {
+          totalContentChars += m.content.length;
+          totalRecallCount += m.recall_count;
+        }
+        if (totalContentChars < 600 && totalRecallCount < 3) continue;
+
+        let maxSim = 0;
+        for (let p = 0; p < indices.length; p++) {
+          for (let q = p + 1; q < indices.length; q++) {
+            const lo = Math.min(indices[p]!, indices[q]!);
+            const hi = Math.max(indices[p]!, indices[q]!);
+            const s = pairSims.get(`${lo}:${hi}`);
+            if (s !== undefined && s > maxSim) maxSim = s;
+          }
+        }
+
+        members.sort((a, b) => {
+          if (b.recall_count !== a.recall_count) return b.recall_count - a.recall_count;
+          if (b.updated_at !== a.updated_at) return b.updated_at - a.updated_at;
+          return a.id.localeCompare(b.id);
+        });
+
+        skillPromotionClusters.push({
+          type: "promote_new",
+          scope,
+          max_similarity: Number(maxSim.toFixed(4)),
+          total_content_chars: totalContentChars,
+          total_recall_count: totalRecallCount,
+          members: members.map(toDoctorBrief),
+        });
+      }
+    }
+
+    // 2b. absorb_into_skill: active skill with >= 2 active experiences in compatible scope at cosine >= 0.70
+    const activeExpWithVec = byKindList.experience
+      .map((mem) => ({ mem, vec: this.vectorCache.get(mem.id) }))
+      .filter((item): item is { mem: MemoryRecord; vec: NonNullable<ReturnType<VectorCache["get"]>> } =>
+        item.vec !== undefined && item.vec.dim > 0,
+      );
+
+    for (const skill of byKindList.skill) {
+      const skillVec = this.vectorCache.get(skill.id);
+      if (!skillVec || skillVec.dim === 0) continue;
+
+      const matched: Array<{ mem: MemoryRecord; sim: number }> = [];
+      for (const exp of activeExpWithVec) {
+        if (exp.vec.model !== skillVec.model || exp.vec.dim !== skillVec.dim) continue;
+        if (!areScopesCompatible(skill.scope, exp.mem.scope)) continue;
+        const sim = dotProduct(skillVec.vector, exp.vec.vector, skillVec.dim);
+        if (sim >= skillAbsorbThreshold) {
+          matched.push({ mem: exp.mem, sim });
+        }
+      }
+
+      if (matched.length >= 2) {
+        matched.sort((a, b) => {
+          if (b.sim !== a.sim) return b.sim - a.sim;
+          if (b.mem.updated_at !== a.mem.updated_at) return b.mem.updated_at - a.mem.updated_at;
+          return a.mem.id.localeCompare(b.mem.id);
+        });
+        let totalContentChars = 0;
+        let totalRecallCount = 0;
+        for (const item of matched) {
+          totalContentChars += item.mem.content.length;
+          totalRecallCount += item.mem.recall_count;
+        }
+        skillPromotionClusters.push({
+          type: "absorb_into_skill",
+          scope: skill.scope,
+          target_skill: toDoctorBrief(skill),
+          max_similarity: Number(matched[0]!.sim.toFixed(4)),
+          total_content_chars: totalContentChars,
+          total_recall_count: totalRecallCount,
+          members: matched.map((item) => toDoctorBrief(item.mem)),
+        });
+      }
+    }
+
+    skillPromotionClusters.sort((a, b) => {
+      if (b.max_similarity !== a.max_similarity) return b.max_similarity - a.max_similarity;
+      return b.members.length - a.members.length;
+    });
+
+    coldStaleFacts.sort((a, b) => {
+      if (a.last_activity_at !== b.last_activity_at) return a.last_activity_at - b.last_activity_at;
+      return a.memory.id.localeCompare(b.memory.id);
+    });
+
+    const hotMemories = activeMemories
+      .filter((m) => m.recall_count > 0)
+      .sort((a, b) => {
+        if (b.recall_count !== a.recall_count) return b.recall_count - a.recall_count;
+        if (b.last_recalled_at !== a.last_recalled_at) return b.last_recalled_at - a.last_recalled_at;
+        if (b.updated_at !== a.updated_at) return b.updated_at - a.updated_at;
+        return a.id.localeCompare(b.id);
+      })
+      .slice(0, 10)
+      .map(toDoctorBrief);
+
+    const coldMemories = activeMemories
+      .filter((m) => m.recall_count === 0)
+      .sort((a, b) => {
+        if (a.created_at !== b.created_at) return a.created_at - b.created_at;
+        if (a.last_confirmed_at !== b.last_confirmed_at) return a.last_confirmed_at - b.last_confirmed_at;
+        return a.id.localeCompare(b.id);
+      })
+      .slice(0, 10)
+      .map(toDoctorBrief);
+
+    const needsConsolidation =
+      nearDuplicateClusters.length > 0 ||
+      skillPromotionClusters.length > 0 ||
+      deadPathCandidates.length > 0 ||
+      coldStaleFacts.length > 0;
+
+    return {
+      generated_at: now,
+      stale_fact_days: staleFactDays,
+      summary: {
+        total_active: activeMemories.length,
+        by_kind: byKind,
+        pinned_count: pinnedCount,
+        pinned_preference_tokens: pinnedPreferenceTokens,
+        bootstrap_max_tokens: this.config.bootstrap.defaultMaxTokens,
+        total_recall_hits: totalRecallHits,
+        never_recalled_count: neverRecalledCount,
+      },
+      near_duplicate_clusters: nearDuplicateClusters,
+      skill_promotion_clusters: skillPromotionClusters,
+      dead_path_candidates: deadPathCandidates,
+      cold_stale_facts: coldStaleFacts,
+      hot_memories: hotMemories,
+      cold_memories: coldMemories,
+      needs_consolidation: needsConsolidation,
+    };
+  }
+
   health(): HealthResponse {
     this.syncVectorCacheIfExternallyModified();
     const totalRow = this.db.prepare("SELECT COUNT(*) AS c FROM memories").get() as { c: number };
@@ -2425,7 +3378,7 @@ export class MemoryStore {
       total: Number(countRow.c),
       limit,
       offset,
-      items: rows.map(rowToMemory),
+      items: rows.map((row) => this.applyPendingUsageHit(rowToMemory(row))),
     };
   }
 }

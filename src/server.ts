@@ -7,8 +7,10 @@ import {
   type CreateParams,
   type DeleteParams,
   type RecallParams,
+  type RestoreParams,
   type SearchParams,
   type UpdateParams,
+  type UsageHitsParams,
   type WatchCandidatesParams,
   type WriterLeaseAcquireParams,
 } from "./types.ts";
@@ -184,6 +186,33 @@ export function createHttpServer(
         return;
       }
 
+      // 1a. GET /v1/doctor (zero-LLM health & consolidation report)
+      if (pathname === "/v1/doctor") {
+        if (method !== "GET") {
+          res.writeHead(405, { allow: "GET" });
+          res.end();
+          return;
+        }
+        const rawDays = url.searchParams.get("stale_fact_days");
+        let staleFactDays: number | undefined;
+        if (rawDays !== null && rawDays.trim().length > 0) {
+          const parsedDays = Number(rawDays.trim());
+          if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: "stale_fact_days must be a positive number",
+            });
+            return;
+          }
+          staleFactDays = parsedDays;
+        }
+        const report = await store.doctor(
+          staleFactDays !== undefined ? { stale_fact_days: staleFactDays } : {},
+        );
+        sendJson(res, 200, report);
+        return;
+      }
+
       // 1b. GET /v1/revisions?source_session=<id>&limit=<n> (read-only session revision audit)
       if (pathname === "/v1/revisions") {
         if (method !== "GET") {
@@ -280,6 +309,59 @@ export function createHttpServer(
         return;
       }
 
+      // 3c. POST /v1/usage-hits (write-behind recall/read usage hit tracking, max 50 IDs)
+      if (pathname === "/v1/usage-hits") {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
+          return;
+        }
+        const body = parsed.value as Partial<UsageHitsParams>;
+        if (!Array.isArray(body.ids)) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: 'Field "ids" must be an array of memory ID strings',
+          });
+          return;
+        }
+        if (body.ids.length > 50) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: 'Field "ids" supports at most 50 memory IDs per request',
+          });
+          return;
+        }
+        if (!body.ids.every((id) => typeof id === "string")) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: 'All items in "ids" must be strings',
+          });
+          return;
+        }
+        if (
+          body.timestamp !== undefined &&
+          (typeof body.timestamp !== "number" || !Number.isFinite(body.timestamp) || body.timestamp <= 0)
+        ) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: 'Field "timestamp" must be a positive finite number',
+          });
+          return;
+        }
+        const recorded = store.recordUsageHits(body.ids, body.timestamp);
+        sendJson(res, 200, { recorded });
+        return;
+      }
+
       // 4. POST /v1/search
       if (pathname === "/v1/search") {
         if (method !== "POST") {
@@ -320,7 +402,56 @@ export function createHttpServer(
           sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
           return;
         }
-        const result = await store.create(parsed.value as CreateParams, writeFence);
+        const createBody = parsed.value as Record<string, unknown>;
+        if (createBody["pinned"] !== undefined && typeof createBody["pinned"] !== "boolean") {
+          sendJson(res, 400, {
+            error: "INVALID_FIELD",
+            message: 'Field "pinned" must be a boolean',
+          });
+          return;
+        }
+        const result = await store.create(createBody as unknown as CreateParams, writeFence);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      // 5b. POST /v1/memories/:id/restore (lossless restore of deleted/superseded memory)
+      const memoryRestoreMatch = /^\/v1\/memories\/([^/]+)\/restore$/u.exec(pathname);
+      if (memoryRestoreMatch) {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        let memoryId: string;
+        try {
+          memoryId = decodeURIComponent(memoryRestoreMatch[1]!).trim();
+        } catch {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Malformed memory id in URL path" });
+          return;
+        }
+        if (memoryId.length === 0) {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "id is required" });
+          return;
+        }
+        const writeFence = validateAndRenewLeaseFromHeader(req);
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
+          return;
+        }
+        const body = parsed.value as Record<string, unknown>;
+        const result = await store.restore(
+          {
+            ...(body as unknown as RestoreParams),
+            id: memoryId,
+          },
+          writeFence,
+        );
         sendJson(res, 200, result);
         return;
       }
@@ -353,6 +484,14 @@ export function createHttpServer(
             });
             return;
           }
+          const trackHitParam = url.searchParams.get("track_hit");
+          const shouldTrackHit = trackHitParam === "1" || trackHitParam === "true";
+          if (shouldTrackHit && memory.status === "active") {
+            store.recordUsageHits([memory.id]);
+            const updated = store.getById(memoryId) ?? memory;
+            sendJson(res, 200, { memory: updated });
+            return;
+          }
           sendJson(res, 200, { memory });
           return;
         }
@@ -367,11 +506,33 @@ export function createHttpServer(
           return;
         }
         const body = parsed.value as Record<string, unknown>;
+        const rawConsolidatorHeader = req.headers["x-litemem-consolidator"];
+        const isConsolidatorHeader =
+          typeof rawConsolidatorHeader === "string" &&
+          (rawConsolidatorHeader.trim() === "1" || rawConsolidatorHeader.trim().toLowerCase() === "true");
+        if (body["preserve_pinned"] !== undefined && typeof body["preserve_pinned"] !== "boolean") {
+          sendJson(res, 400, {
+            error: "INVALID_FIELD",
+            message: 'Field "preserve_pinned" must be a boolean',
+          });
+          return;
+        }
+        const effectivePreservePinned =
+          isConsolidatorHeader || body["preserve_pinned"] === true ? true : undefined;
+
         if (method === "PATCH") {
+          if (body["pinned"] !== undefined && typeof body["pinned"] !== "boolean") {
+            sendJson(res, 400, {
+              error: "INVALID_FIELD",
+              message: 'Field "pinned" must be a boolean',
+            });
+            return;
+          }
           const result = await store.update(
             {
               ...(body as unknown as UpdateParams),
               id: memoryId,
+              ...(effectivePreservePinned ? { preserve_pinned: true } : {}),
             },
             writeFence,
           );
@@ -382,6 +543,7 @@ export function createHttpServer(
           {
             ...(body as unknown as DeleteParams),
             id: memoryId,
+            ...(effectivePreservePinned ? { preserve_pinned: true } : {}),
           },
           writeFence,
         );

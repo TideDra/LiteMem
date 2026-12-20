@@ -4,14 +4,18 @@ import type {
   CreateResponse,
   DeleteParams,
   DeleteResponse,
+  DoctorParams,
+  DoctorReport,
   GetMemoryResponse,
   HealthResponse,
   ListSessionRevisionsResponse,
   RecallResponse,
+  RestoreResponse,
   SearchParams,
   SearchResponse,
   UpdateParams,
   UpdateResponse,
+  UsageHitsResponse,
   WatchCandidatesParams,
   WatchCandidatesResponse,
   WriterLeaseAcquireParams,
@@ -29,6 +33,8 @@ export interface LiteMemClientOptions {
 export interface LiteMemRequestOptions {
   signal?: AbortSignal;
   leaseToken?: string;
+  trackHit?: boolean;
+  consolidator?: boolean;
 }
 
 function normalizeRequestOptions(
@@ -112,6 +118,7 @@ export class LiteMemClient {
     options?: {
       signal?: AbortSignal;
       leaseToken?: string;
+      consolidator?: boolean;
       timeoutMs?: number;
     },
   ): Promise<T> {
@@ -133,6 +140,7 @@ export class LiteMemClient {
         Accept: "application/json",
         ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
         ...(leaseToken ? { "X-LiteMem-Writer-Lease": leaseToken } : {}),
+        ...(options?.consolidator === true ? { "X-LiteMem-Consolidator": "1" } : {}),
       };
       const init: RequestInit = {
         method,
@@ -278,10 +286,97 @@ export class LiteMemClient {
       throw new LiteMemClientError("id is required", "VALIDATION_ERROR", 400);
     }
     const opts = normalizeRequestOptions(signalOrOptions);
+    const suffix = opts.trackHit === true ? "?track_hit=1" : "";
     return this.requestJson<GetMemoryResponse>(
       "GET",
-      `/v1/memories/${encodeURIComponent(trimmed)}`,
+      `/v1/memories/${encodeURIComponent(trimmed)}${suffix}`,
       undefined,
+      opts,
+    );
+  }
+
+  async reportUsageHits(
+    ids: readonly string[],
+    options?: AbortSignal | { signal?: AbortSignal; timestamp?: number },
+  ): Promise<UsageHitsResponse> {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return { recorded: 0 };
+    }
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of ids) {
+      if (typeof raw !== "string") continue;
+      const trimmed = raw.trim();
+      if (trimmed.length > 0 && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        unique.push(trimmed);
+      }
+    }
+    if (unique.length === 0) {
+      return { recorded: 0 };
+    }
+    const isSignal = options && typeof (options as AbortSignal).aborted === "boolean";
+    const signal = isSignal ? (options as AbortSignal) : (options as { signal?: AbortSignal } | undefined)?.signal;
+    const timestamp = !isSignal
+      ? (options as { timestamp?: number } | undefined)?.timestamp
+      : undefined;
+
+    let totalRecorded = 0;
+    for (let i = 0; i < unique.length; i += 50) {
+      const chunk = unique.slice(i, i + 50);
+      const res = await this.requestJson<UsageHitsResponse>(
+        "POST",
+        "/v1/usage-hits",
+        {
+          ids: chunk,
+          ...(typeof timestamp === "number" && Number.isFinite(timestamp) && timestamp > 0
+            ? { timestamp }
+            : {}),
+        },
+        { signal },
+      );
+      totalRecorded += Number(res?.recorded ?? 0);
+    }
+    return { recorded: totalRecorded };
+  }
+
+  async getDoctor(
+    params: DoctorParams = {},
+    signal?: AbortSignal,
+  ): Promise<DoctorReport> {
+    const qs = new URLSearchParams();
+    if (
+      typeof params.stale_fact_days === "number" &&
+      Number.isFinite(params.stale_fact_days) &&
+      params.stale_fact_days > 0
+    ) {
+      qs.set("stale_fact_days", String(params.stale_fact_days));
+    }
+    const query = qs.toString();
+    return this.requestJson<DoctorReport>(
+      "GET",
+      query.length > 0 ? `/v1/doctor?${query}` : "/v1/doctor",
+      undefined,
+      { signal },
+    );
+  }
+
+  async restoreMemory(
+    id: string,
+    reason?: string,
+    signalOrOptions?: AbortSignal | LiteMemRequestOptions,
+  ): Promise<RestoreResponse> {
+    const trimmed = typeof id === "string" ? id.trim() : "";
+    if (trimmed.length === 0) {
+      throw new LiteMemClientError("id is required", "VALIDATION_ERROR", 400);
+    }
+    const opts = normalizeRequestOptions(signalOrOptions);
+    const body =
+      typeof reason === "string" && reason.trim().length > 0 ? { reason: reason.trim() } : {};
+    return this.requestJson<RestoreResponse>(
+      "POST",
+      `/v1/memories/${encodeURIComponent(trimmed)}/restore`,
+      body,
       opts,
     );
   }

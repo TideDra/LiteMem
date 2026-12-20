@@ -359,15 +359,23 @@ export class McpHandler {
               memory: null,
             };
           } else {
-            result = { found: true, memory };
+            this.store.recordUsageHits([memory.id]);
+            const updated = this.store.getById(rawId) ?? memory;
+            result = { found: true, memory: updated };
           }
           writeOptions?.assertWriteAllowed?.();
           break;
         }
         case "memory_create":
+          if (args.pinned !== undefined && typeof args.pinned !== "boolean") {
+            throw new LiteMemError("INVALID_FIELD", 'Field "pinned" must be a boolean', 400);
+          }
           result = await this.store.create(args as unknown as CreateParams, writeOptions);
           break;
         case "memory_update":
+          if (args.pinned !== undefined && typeof args.pinned !== "boolean") {
+            throw new LiteMemError("INVALID_FIELD", 'Field "pinned" must be a boolean', 400);
+          }
           result = await this.store.update(args as unknown as UpdateParams, writeOptions);
           break;
         case "memory_delete":

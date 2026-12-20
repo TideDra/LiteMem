@@ -435,7 +435,7 @@ export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinit
         throw new Error('Field "id" must be a non-empty string');
       }
       try {
-        const res = await handlers.client.getMemory(id, exec.signal);
+        const res = await handlers.client.getMemory(id, { signal: exec.signal, trackHit: true });
         if (res?.memory) {
           if (res.memory.status !== "active") {
             return {

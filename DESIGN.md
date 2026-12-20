@@ -17,7 +17,7 @@
 
 ## 2. SQLite 单文件表结构（4 张表）
 
-PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`、`foreign_keys = ON`、`user_version = 2`（自动原子无损幂等 `v1 → v2` 迁表升级，完整保留全部 4 张表、`superseded_by`、`memory_embeddings`、`memory_revisions` 与 `memories_fts`）。
+PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`、`foreign_keys = ON`、`user_version = 3`（自动原子无损幂等 `v1 → v2 → v3` 与 `v2 → v3` 迁表/加列升级，完整保留全部 4 张表、`superseded_by`、`memory_embeddings`、`memory_revisions` 与 `memories_fts`）。
 
 ### 2.1 `memories`（唯一真相主表）
 - `id TEXT PRIMARY KEY` — 10–12 位短 ID（ULID/nanoid）
@@ -34,6 +34,7 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
 - `content_hash TEXT NOT NULL` — `sha256(title + '\n' + applies_when + '\n' + content)`
 - `source_session TEXT NOT NULL DEFAULT ''`
 - `created_at INTEGER NOT NULL`、`updated_at INTEGER NOT NULL`、`last_confirmed_at INTEGER NOT NULL`
+- `recall_count INTEGER NOT NULL DEFAULT 0`、`last_recalled_at INTEGER NOT NULL DEFAULT 0` — 表内零额外表的按需命中计数与最近召回时间戳；通过内存写后缓冲 Map + `.unref()` 节流事务批量落盘（`recall_count = recall_count + ?, last_recalled_at = MAX(last_recalled_at, ?) WHERE status = 'active'`），**严格绝不修改 `updated_at`**（不破坏乐观锁 CAS 与 Bootstrap 排序）、绝不写 `memory_revisions`、绝不触碰 FTS5 与 `VectorCache`；所有读接口叠加未落盘缓冲计数保持单调一致，并在 `doctor()` 与 `close()` 自动落盘。仅对真实按需读取计次（`/v1/recall` 放行结果、DSH Read Watcher 实际注入经 `POST /v1/usage-hits`、主 Agent `memory_get` 经 `?track_hit=1` 及 MCP `memory_get`），绝不在 `bootstrap`/`search`/默认 `GET /v1/memories/:id` 虚增。
 
 索引：
 - `idx_memories_active_lookup ON memories (status, scope, kind, pinned DESC, updated_at DESC)`
@@ -64,9 +65,11 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
 1. **原生 REST CRUD（供 DSH 等内置 Adapter 直调，零 MCP 握手开销）**：
    - `POST /v1/search`（对应 `memory_search`）：支持 `query` 或批量 `queries[]`、`scope`、`kinds?`、`exclude_ids?`、`limit?`、`include_other_scopes?`；FTS5 BM25 Top-30 + 内存精确点积 Top-30 → RRF (`k=60`)，按作用域分级加权（当前 repo `×1.1` > `global ×1.0` > 跨 repo `×0.8`，可通过 `LITEMEM_SCOPE_BOOST` / `LITEMEM_OTHER_REPO_BOOST` 配置）。当 `scope` 为 `repo:*` 且未传 `include_other_scopes` 时，**`preference` 严格隔离在 `global + current_repo`**，而 `experience`/`fact`/`skill` 允许跨 repo 软降权参与检索（显式传 `include_other_scopes: false` 可严格收紧至 `global + current_repo`；`scope="global"` 保持无工作区跨项目语义）；Embedding 不可用时自动降级 `bm25_only`。每条结果显式携带 `content_mode: "full" | "summary"` 与 `truncated: boolean`（`skill` 正文 `> 320` 字时返回紧凑摘要 + `sections[]` + `total_chars` 而不修改库，完整正文经 `GET /v1/memories/:id` / `memory_get` 按需读取）。
    - `POST /v1/memories`（对应 `memory_create`）：先按 `content_hash` 精确幂等去重；内置近重复软拦截（Conflict Guard）——若同 `scope`/`global` 存在高相似活跃记忆且未传 `force: true`，返回 `{ status: "similar_exists", similar: [...] }` 引导改调 `memory_update`。
-   - `GET /v1/memories/:id`（对应 `memory_get`）：按 `id` 精确读取单条最新记忆记录（始终返回 100% 完整未截断 `{ memory }`，含 `active`/`superseded`/`deleted` 状态与 `updated_at` 供 `skill` 全文加载及编辑前 CAS 获取；不存在返回 `404 NOT_FOUND`）。
+   - `GET /v1/memories/:id`（对应 `memory_get`）：按 `id` 精确读取单条最新记忆记录（始终返回 100% 完整未截断 `{ memory }`，含 `active`/`superseded`/`deleted` 状态与 `updated_at` 供 `skill` 全文加载及编辑前 CAS 获取；支持可选 `?track_hit=1` 默认 `false`，仅主 Agent `memory_get` 携带以记录真实按需命中，避免 Web UI 编辑/删除检查虚增计数；不存在返回 `404 NOT_FOUND`）。
    - `PATCH /v1/memories/:id`（对应 `memory_update`）：原地更新任意字段；支持可选 `replaces: string[]` 在**同一事务**内将多条重复旧记忆原子标为 `superseded` 并清出索引；支持可选乐观锁 `expected_updated_at`（单调递增时间戳 CAS），发生并发修改时返回 `409 CONFLICT` 及最新 `current` 记录（REST 与 MCP 一致）。
    - `DELETE /v1/memories/:id`（对应 `memory_delete`）：单事务软删除并清出索引，同样支持 `expected_updated_at` 乐观锁 CAS（冲突返回 `409 CONFLICT` + `current`）。
+   - `POST /v1/memories/:id/restore`：无损恢复 `deleted`/`superseded` 记忆回 `status = 'active'` 并清空 `superseded_by`，重建 FTS5 + 嵌入向量 + `VectorCache`，写入带 `prev_snapshot` 与 `"restore: ..."` 原因的 `update` 修订（保持既有 `memory_revisions` CHECK 约束不变），遇同作用域活跃 `content_hash` 冲突返回 `409 CONTENT_HASH_CONFLICT`。
+   - `POST /v1/usage-hits`：批量上报真实按需命中 `{ ids: string[] }`（单次上限 50 条），走 O(1) 写后缓冲供 DSH Read Watcher 注入回传。
 2. **多写者并发控制（Writer Lease + 乐观锁 CAS + 跨进程缓存同步）**：
    - **服务端独占 Writer Lease**：`POST /v1/writer-lease/acquire`（FIFO 排队 + 可选 `ttl_ms`/`wait_ms` + 客户端断连自动取消清理）、`POST /v1/writer-lease/:token/renew`、`DELETE /v1/writer-lease/:token`；请求携带 `X-LiteMem-Writer-Lease` 头时严格做入口与异步嵌入后提交前 Fencing 校验并自动续租（失效即拒 `409 LEASE_EXPIRED`，不携带头的外部客户端仍走 CAS 无锁写入），串行化多会话的完整 `memory_search → 推理 → create/update/delete` 写事务，同时保持所有读路径（`bootstrap`/`recall`/`search`/Read Watcher）100% 非阻塞。
    - **乐观锁 CAS**：外部无锁客户端（如直接调用 MCP/CLI 的写者）与 Lease 写者并发修改同一记忆时，通过 `expected_updated_at` 返回 `409 CONFLICT` 与最新 `current` 快照供合并重试，彻底避免覆盖丢更新。
@@ -79,13 +82,16 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
    - 每条用户新消息提交时的快速混合 RAG；不靠硬编码闲聊词表，而是靠**检索质量门槛**（双路共识命中：默认本地/全局向量阈值 `0.44`、单路强向量 `0.64`，对多词查询中仅命中单个通用词/片段或无标题/关键词重叠的弱词法命中进一步收紧双路向量下限至 `0.54` 以防单仓库样板词饱和；以及高权重标题关键词 BM25 命中）自然过滤无信息短消息与无关同仓库噪声，同时排除 `exclude_ids`。当 `scope` 为 `repo:*` 时，`preference` 严格隔离在 `global + current_repo`，`experience`/`fact`/`skill` 允许跨 repo 软降权召回（`×0.8`）并额外施加**更严格的跨 repo 噪声门槛**（更高向量阈值 `0.50`/`0.72` 与更高标题关键词覆盖率 `>=2` 词 & `0.65`，始终保持 `crossRepo >= local` 单调不变量）；对 `kind='skill'` 同样返回显式 `content_mode: "summary" | "full"` 投影（质量门槛仍基于全文评估）。
 6. **`POST /v1/watch-candidates`**：
    - 纯 SQLite `< 1ms` 零 Embedding、零 LLM 预检端点，按与默认 `search()` 完全一致的作用域可见性规则（`status = 'active'`，`repo:*` 仅含 `global + current_repo` 全部类型及跨 repo `experience`/`fact`/`skill`、严格隔离跨 repo `preference`；`global` 含全作用域）扣除 `exclude_ids` 返回 `{ unsurfaced_count, total_active }`，供 Read Watcher 在 `unsurfaced_count === 0` 时零成本短路跳过。
-7. **`GET /v1/health`**：返回健康状态、记忆数、活跃向量数、当前 embedding 模型。
+7. **`GET /v1/doctor`**：纯本地 `< 20ms` 零 LLM 记忆健康诊断端点（先落盘写后命中缓冲并同步 `VectorCache`），输出 `summary`（含 `pinned_preference_tokens`/`bootstrap_max_tokens` 与命中统计）、`near_duplicate_clusters`（同 `kind` 兼容作用域 Union-Find 余弦 `>= 0.76`，单簇上限 6 条）、`skill_promotion_clusters`（`promote_new` 同作用域 `>=3` 条 `experience` 连通 `>=0.68` 且总长 `>=600` 或总命中 `>=3`；`absorb_into_skill` 活跃 `skill` + `>=2` 条兼容作用域 `experience` `>=0.70`）、`dead_path_candidates`（仅检查 `fact`/`experience`/`skill` 引用本地家目录/`skillAssetsDir` 路径，严格排除 URL、`/tmp/`、`<slug>`/`<project>` 占位符、通配符 `*` 与未挂载远程 `/mnt/*`）、`cold_stale_facts`（严格仅非置顶 `fact` 满足 `>=90` 天未确认且未命中，可通过 `LITEMEM_CONSOLIDATE_STALE_FACT_DAYS` 配置）、`hot_memories`/`cold_memories` Top-10 与 `needs_consolidation` 布尔信号。
+8. **`GET /v1/health`**：返回健康状态、记忆数、活跃向量数、当前 embedding 模型。
 
 ### 3.2 CLI 命令（运维全部走 CLI，不暴露管理 HTTP）
 - `litemem serve` — 启动本地 HTTP + MCP 服务
 - `litemem mcp-stdio` — stdio MCP 模式（供仅支持 stdio 的客户端使用）
 - `litemem reindex` — 重建 FTS5 与向量索引
 - `litemem stats` / `litemem list` — 查看统计与分页检索调试
+- `litemem doctor [--json]` — 输出零 LLM 记忆健康与整理候选诊断报告
+- `litemem restore <id> [--reason <text>] [--json]` — 无损恢复被误删或被覆盖的记忆并重建检索索引
 
 ---
 
@@ -164,3 +170,15 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
   - 无需 `mode` 参数，自动推断：**Discovery**（提供 `query`，FTS5 BM25 按会话去重、默认排除当前活会话、支持 `workspace`/`role`/`since`/`until`/`limit`/`detail`/`max_tokens`，默认 `auto` 为 Top-1 `full` + 其余 `compact`）、**Scroll**（`session_id` + `around_seq`/`around_message_id`，返回 `±window` 与 `messages_before`/`messages_after`）、**Read**（仅 `session_id`，预算内全文或头尾视图，适合跟进 LiteMem `source_session`）、**Browse**（无 `query`/`session_id`，按时间倒序列出近期会话与单行预览）。
   - 复用 `estimateShadowTextTokens`（`ASCII/4 + non-ASCII*1.5`）执行居中裁剪（长锚点消息围绕命中词对称裁剪并附 `crop_offset`）、严格优先级装包（元数据 + `snippet` → 锚点 → 由近及远 `±1, ±2, ...` 邻域 → 首尾 `bookend_start`/`bookend_end` → 其余 `compact` 会话），始终返回 `estimated_tokens`、`max_tokens`、`truncated` 且严格保证 `estimated_tokens <= max_tokens`。
 - **角色门禁与 KV-Cache 零破坏**：主会话（含子代理与只读临时工作区会话）一律放行；`fork_read_watcher`、`fork_write_extractor` 硬拒绝且 `SHADOW_FOUR_TOOL_SCHEMAS` 严格排除 `session_search`，完整保持 Fork 与 Parallel Shadow 双方 KV-Cache 前缀不变性。
+
+### 4.7 后台自治全局记忆整理器（Global Consolidator + 4 道代码级安全护栏）
+- **低成本条件触发与状态持久化（`adapters/dsh/consolidator.ts`）**：
+  - 持久化轻量状态文件 `consolidator-state.json`（默认 `~/.local/share/litemem/consolidator-state.json`，记录 `lastRunAt`/`lastDoctorAt`/`writesSinceLastRun`/`lastSummary`）；Write Extractor 每次完成成功写入后递增 `writesSinceLastRun`。
+  - 在非子代理、非只读会话的空闲/`turn/end`/`session_end` 静默后台评估：当 `(now - lastRunAt >= 24h && writesSinceLastRun >= 20) || (now - lastDoctorAt >= 7d)`（可经 `LITEMEM_AUTO_CONSOLIDATION` 与 `LITEMEM_CONSOLIDATE_*` 环境变量配置）且无在途单飞任务时，先调用零 LLM 的 `GET /v1/doctor`——若 `needs_consolidation === false` 则直接更新 `lastDoctorAt` 返回 `noop_clean`（0 LLM 调用、0 Token）。
+- **紧凑簇级 Prompt + 独占 Writer Lease + 统一可回滚归因**：
+  - 仅从 `doctor` 报告挑选优先级最高的至多 `consolidateMaxClustersPerRun`（默认 `5`）个簇/候选并水合对应成员（绝不倾倒全库），复用活跃 DSH LLM 路由与 `reasoningEffort` 能力守卫，获取服务端独占 Writer Lease（带心跳续租与 Fencing），仅暴露 5 个记忆工具（零宿主/文件系统/Shell 工具），所有写入强制加盖 `source_session: "litemem-consolidator-YYYY-MM-DD"` 与乐观锁 `expected_updated_at`，任意误合并/误删均可由 `litemem restore <id>` / `POST /v1/memories/:id/restore` 无损回滚。
+- **4 道代码级硬安全护栏（在执行器代码中强制拦截，绝不仅靠 Prompt）**：
+  1. **删除白名单与受保护类型**：每次 `memory_delete` 前实时 `getMemory(id)` 核验，硬拒绝删除任何 `pinned === true`、`preference`、`skill`、孤立 `experience`（仅允许 `replaces` 合并），以及不在本次 `doctor` 报告 `cold_stale_facts` 或 `dead_path_candidates` 白名单内的任何 `fact`。
+  2. **置顶保护（Pinned Preservation）**：每次 `memory_update` 前实时 `getMemory(id)`，硬拒绝将 `pinned: true` 改为 `pinned: false`，并硬拒绝经 `replaces: [...]` 覆盖任何 `pinned === true` 记忆除非保留/更新目标具有 `pinned: true`。
+  3. **代码级技能防缩水**：在单次整理运行内追踪通过 `memory_get(id)` 读取过的技能 ID；任何针对既有 `kind === "skill"` 的 `memory_update` 若未在本轮先调用 `memory_get(id)` 一律代码级硬拒绝。
+  4. **爆炸半径硬上限**：强制计数 `deletesUsed <= consolidateMaxDeletesPerRun`（默认 `3`）与 `writesUsed <= consolidateMaxWritesPerRun`（默认 `10`），达上限即返回结构化工具错误阻断后续写入，引导整理器安全收尾。

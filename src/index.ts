@@ -55,7 +55,13 @@ export {
   tokenizeForFts,
 } from "./tokenizer.ts";
 export type * from "./types.ts";
-export { VectorCache, type VectorEntry, type VectorHit, type VectorSearchOptions } from "./vector-cache.ts";
+export {
+  dotProduct,
+  VectorCache,
+  type VectorEntry,
+  type VectorHit,
+  type VectorSearchOptions,
+} from "./vector-cache.ts";
 export { WriteQueue } from "./write-queue.ts";
 export {
   DEFAULT_WRITER_LEASE_TTL_MS,

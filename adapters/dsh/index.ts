@@ -23,6 +23,26 @@ export {
   type LiteMemRequestOptions,
 } from "./client.ts";
 export {
+  buildConsolidatorClusterPrompt,
+  buildConsolidatorSystemPrompt,
+  CONSOLIDATOR_PURPOSE,
+  DEFAULT_CONSOLIDATE_MAX_CLUSTERS_PER_RUN,
+  DEFAULT_CONSOLIDATE_MAX_DELETES_PER_RUN,
+  DEFAULT_CONSOLIDATE_MAX_ROUNDS,
+  DEFAULT_CONSOLIDATE_MAX_WRITES_PER_RUN,
+  DEFAULT_CONSOLIDATE_MIN_INTERVAL_MS,
+  DEFAULT_CONSOLIDATE_TIMEOUT_MS,
+  DEFAULT_CONSOLIDATE_WEEKLY_INTERVAL_MS,
+  DEFAULT_CONSOLIDATE_WRITE_THRESHOLD,
+  formatConsolidatorSessionId,
+  GlobalConsolidator,
+  resolveDefaultConsolidatorStatePath,
+  selectConsolidationWorkItems,
+  type ConsolidationWorkItem,
+  type GlobalConsolidatorOptions,
+  type RunConsolidationOptions,
+} from "./consolidator.ts";
+export {
   consumeStreamTurn,
   extractAssistantToolCallIds,
   extractCompletePairedPrefix,

@@ -21,8 +21,11 @@ import { MemoryStore } from "../src/store.ts";
 import { WriterLeaseManager } from "../src/writer-lease.ts";
 import type {
   BootstrapResponse,
+  DoctorReport,
   HealthResponse,
+  MemoryRecord,
   RecallResponse,
+  RestoreResponse,
 } from "../src/types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1682,6 +1685,382 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
       await started.close();
       store.close();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks recall hits over HTTP (/v1/recall, /v1/usage-hits, ?track_hit=1) and MCP (memory_get) without inflating on bootstrap/search/default GET or breaking CAS", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:" },
+      embeddingProvider: new TopicEmbeddingProvider(),
+    });
+    const started = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+
+    try {
+      const created = await store.create({
+        kind: "experience",
+        scope: "repo:litemem",
+        title: "SQLite WAL usage tracking note",
+        applies_when: "working with SQLite WAL",
+        content: "Keep WAL mode enabled and use write-behind recall counters.",
+        keywords: "sqlite wal litemem",
+        force: true,
+      });
+      const id = created.memory!.id;
+      const initialUpdatedAt = created.memory!.updated_at;
+
+      // Default GET /v1/memories/:id, POST /v1/search, POST /v1/bootstrap MUST NOT inflate recall_count
+      const plainGet = await fetch(`${started.url}/v1/memories/${encodeURIComponent(id)}`);
+      assert.equal(plainGet.status, 200);
+      assert.equal(((await plainGet.json()) as { memory: MemoryRecord }).memory.recall_count, 0);
+
+      await postJson(`${started.url}/v1/bootstrap`, { scope: "repo:litemem" });
+      await postJson(`${started.url}/v1/search`, { query: "SQLite WAL", scope: "repo:litemem" });
+      assert.equal(store.getById(id)!.recall_count, 0);
+
+      // GET /v1/memories/:id?track_hit=1 increments by 1
+      const trackedGet = await fetch(`${started.url}/v1/memories/${encodeURIComponent(id)}?track_hit=1`);
+      assert.equal(trackedGet.status, 200);
+      const trackedMem = ((await trackedGet.json()) as { memory: MemoryRecord }).memory;
+      assert.equal(trackedMem.recall_count, 1);
+      assert.equal(trackedMem.updated_at, initialUpdatedAt);
+
+      // POST /v1/recall increments by 1 -> 2
+      const recallRes = await postJson<RecallResponse>(`${started.url}/v1/recall`, {
+        query: "SQLite WAL litemem",
+        scope: "repo:litemem",
+      });
+      assert.equal(recallRes.status, 200);
+      assert.equal(recallRes.data!.results[0]!.memory.id, id);
+      assert.equal(recallRes.data!.results[0]!.memory.recall_count, 2);
+
+      // POST /v1/usage-hits increments by 1 -> 3 and validates max 50 IDs
+      const hitRes = await postJson<{ recorded: number }>(`${started.url}/v1/usage-hits`, {
+        ids: [id],
+      });
+      assert.equal(hitRes.status, 200);
+      assert.equal(hitRes.data!.recorded, 1);
+      assert.equal(store.getById(id)!.recall_count, 3);
+
+      const tooManyRes = await postJson<{ error: string }>(`${started.url}/v1/usage-hits`, {
+        ids: Array.from({ length: 51 }, (_, i) => `id_${i}`),
+      });
+      assert.equal(tooManyRes.status, 400);
+      assert.equal(tooManyRes.data!.error, "VALIDATION_ERROR");
+
+      // MCP memory_get increments by 1 -> 4 without changing updated_at
+      const mcpGet = await postJson<{
+        result: { isError: boolean; structuredContent: { found: boolean; memory: MemoryRecord } };
+      }>(`${started.url}/mcp`, {
+        jsonrpc: "2.0",
+        id: 77,
+        method: "tools/call",
+        params: { name: "memory_get", arguments: { id } },
+      });
+      assert.equal(mcpGet.status, 200);
+      assert.equal(mcpGet.data!.result.isError, false);
+      assert.equal(mcpGet.data!.result.structuredContent.found, true);
+      assert.equal(mcpGet.data!.result.structuredContent.memory.recall_count, 4);
+      assert.equal(mcpGet.data!.result.structuredContent.memory.updated_at, initialUpdatedAt);
+
+      // Flush and prove CAS PATCH with initialUpdatedAt still succeeds!
+      await store.flushUsageHits();
+      const patchRes = await fetch(`${started.url}/v1/memories/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          expected_updated_at: initialUpdatedAt,
+          content: "Updated WAL content after 4 tracked hits.",
+        }),
+      });
+      assert.equal(patchRes.status, 200);
+      const patched = (await patchRes.json()) as { status: string; memory: MemoryRecord };
+      assert.equal(patched.status, "updated");
+      assert.equal(patched.memory.recall_count, 4);
+    } finally {
+      await started.close();
+      store.close();
+    }
+  });
+
+  it("exposes GET /v1/doctor, POST /v1/memories/:id/restore, and CLI doctor + restore commands", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-doctor-restore-cli-"));
+    const dbPath = path.join(dir, "litemem.db");
+    const store = new MemoryStore({
+      config: { dbPath },
+      embeddingProvider: new TopicEmbeddingProvider(),
+    });
+    const started = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+
+    try {
+      const mDel = await store.create({
+        kind: "fact",
+        scope: "repo:litemem",
+        title: "SQLite deleted fact",
+        content: "SQLite WAL deleted fact body.",
+        keywords: "sqlite wal deletedfact",
+        force: true,
+      });
+      const mSup = await store.create({
+        kind: "experience",
+        scope: "repo:litemem",
+        title: "Logging superseded exp",
+        content: "Logging superseded experience body.",
+        keywords: "logging supersededexp",
+        force: true,
+      });
+      const mKeep = await store.create({
+        kind: "experience",
+        scope: "repo:litemem",
+        title: "Gripper replacement winner",
+        content: "MuJoCo gripper replacement winner body.",
+        keywords: "gripper winner",
+        force: true,
+      });
+      const mStale = await store.create({
+        kind: "fact",
+        scope: "global",
+        title: "Very old stale fact",
+        content: "Legacy port 9090 fact.",
+        force: true,
+      });
+
+      // Backdate mStale to 120 days ago so doctor flags it as cold_stale_facts
+      const oldTs = Date.now() - 120 * 86_400_000;
+      store.db
+        .prepare("UPDATE memories SET created_at = ?, updated_at = ?, last_confirmed_at = ? WHERE id = ?")
+        .run(oldTs, oldTs, oldTs, mStale.memory!.id);
+
+      // Delete mDel and supersede mSup via mKeep
+      await store.delete({ id: mDel.memory!.id, reason: "temp delete" });
+      await store.update({
+        id: mKeep.memory!.id,
+        content: "MuJoCo gripper replacement winner updated.",
+        replaces: [mSup.memory!.id],
+        reason: "merged",
+      });
+
+      // 1. GET /v1/doctor
+      const badDoctor = await fetch(`${started.url}/v1/doctor?stale_fact_days=abc`);
+      assert.equal(badDoctor.status, 400);
+      const wrongMethodDoctor = await fetch(`${started.url}/v1/doctor`, { method: "POST" });
+      assert.equal(wrongMethodDoctor.status, 405);
+
+      const doctorRes = await fetch(`${started.url}/v1/doctor`);
+      assert.equal(doctorRes.status, 200);
+      const report = (await doctorRes.json()) as DoctorReport;
+      assert.equal(report.summary.total_active, 2);
+      assert.equal(report.needs_consolidation, true);
+      assert.deepEqual(
+        report.cold_stale_facts.map((f) => f.memory.id),
+        [mStale.memory!.id],
+      );
+
+      // 2. POST /v1/memories/:id/restore restores deleted memory over HTTP
+      const restoreRes = await postJson<RestoreResponse>(
+        `${started.url}/v1/memories/${encodeURIComponent(mDel.memory!.id)}/restore`,
+        { reason: "restored via http" },
+      );
+      assert.equal(restoreRes.status, 200);
+      assert.equal(restoreRes.data!.status, "restored");
+      assert.equal(restoreRes.data!.memory.status, "active");
+      assert.equal(restoreRes.data!.memory.superseded_by, null);
+
+      const revs = store.getRevisions(mDel.memory!.id);
+      assert.equal(revs[revs.length - 1]!.action, "update");
+      assert.equal(revs[revs.length - 1]!.reason, "restore: restored via http");
+
+      // Restoring an already active memory over HTTP returns 409 ALREADY_ACTIVE
+      const alreadyActiveRes = await postJson<{ error: string }>(
+        `${started.url}/v1/memories/${encodeURIComponent(mDel.memory!.id)}/restore`,
+        {},
+      );
+      assert.equal(alreadyActiveRes.status, 409);
+      assert.equal(alreadyActiveRes.data!.error, "ALREADY_ACTIVE");
+
+      // 3. CLI `litemem doctor --json` and human-readable `litemem doctor`
+      const cliDoctorJsonRaw = execFileSync(
+        process.execPath,
+        [CLI_PATH, "doctor", "--db", dbPath, "--no-embedding", "--json"],
+        { encoding: "utf8" },
+      );
+      const cliDoctorReport = JSON.parse(cliDoctorJsonRaw) as DoctorReport;
+      assert.equal(cliDoctorReport.summary.total_active, 3);
+      assert.equal(cliDoctorReport.needs_consolidation, true);
+
+      const cliDoctorText = execFileSync(
+        process.execPath,
+        [CLI_PATH, "doctor", "--db", dbPath, "--no-embedding"],
+        { encoding: "utf8" },
+      );
+      assert.match(cliDoctorText, /LiteMem Doctor:/);
+      assert.match(cliDoctorText, /Needs consolidation:\s+yes/);
+
+      // 4. CLI `litemem restore <id>` restores the superseded memory
+      const cliRestoreJsonRaw = execFileSync(
+        process.execPath,
+        [
+          CLI_PATH,
+          "restore",
+          mSup.memory!.id,
+          "--db",
+          dbPath,
+          "--no-embedding",
+          "--reason",
+          "cli undo supersede",
+          "--json",
+        ],
+        { encoding: "utf8" },
+      );
+      const cliRestore = JSON.parse(cliRestoreJsonRaw) as RestoreResponse;
+      assert.equal(cliRestore.status, "restored");
+      assert.equal(cliRestore.memory.id, mSup.memory!.id);
+      assert.equal(cliRestore.memory.status, "active");
+      assert.equal(cliRestore.memory.superseded_by, null);
+
+      // Verify restored memory is immediately searchable via CLI list --query
+      const cliListRaw = execFileSync(
+        process.execPath,
+        [CLI_PATH, "list", "--db", dbPath, "--no-embedding", "--query", "supersededexp", "--json"],
+        { encoding: "utf8" },
+      );
+      const cliList = JSON.parse(cliListRaw) as { items: MemoryRecord[] };
+      assert.ok(cliList.items.some((m) => m.id === mSup.memory!.id));
+    } finally {
+      await started.close();
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects non-boolean pinned on REST & MCP and enforces X-LiteMem-Consolidator preserve_pinned atomic 409", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:" },
+      embeddingProvider: new TopicEmbeddingProvider(),
+    });
+    const started = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+
+    try {
+      const pinnedRec = await store.create({
+        kind: "fact",
+        scope: "global",
+        pinned: true,
+        title: "Pinned HTTP/MCP guard target",
+        content: "Must never be unpinned by non-boolean coercion.",
+        force: true,
+      });
+      const unpinnedRec = await store.create({
+        kind: "fact",
+        scope: "global",
+        pinned: false,
+        title: "Unpinned merge target",
+        content: "Unpinned record.",
+        force: true,
+      });
+
+      // 1. REST POST /v1/memories and PATCH /v1/memories/:id reject null/0/""/"false"
+      for (const badPinned of [null, 0, "", "false"]) {
+        const createBad = await postJson<{ error: string }>(`${started.url}/v1/memories`, {
+          kind: "fact",
+          scope: "global",
+          title: "Bad pinned",
+          content: "Body",
+          pinned: badPinned,
+          force: true,
+        });
+        assert.equal(createBad.status, 400);
+        assert.equal(createBad.data!.error, "INVALID_FIELD");
+
+        const patchBadRes = await fetch(
+          `${started.url}/v1/memories/${encodeURIComponent(pinnedRec.memory!.id)}`,
+          {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ pinned: badPinned }),
+          },
+        );
+        assert.equal(patchBadRes.status, 400);
+        assert.equal(((await patchBadRes.json()) as { error: string }).error, "INVALID_FIELD");
+      }
+      assert.equal(store.getById(pinnedRec.memory!.id)!.pinned, true);
+
+      // 2. MCP memory_create and memory_update reject null/0/""
+      for (const badPinned of [null, 0, ""]) {
+        const mcpCreateBad = await postJson<{
+          result: { isError: boolean; structuredContent: { error: string } };
+        }>(`${started.url}/mcp`, {
+          jsonrpc: "2.0",
+          id: 901,
+          method: "tools/call",
+          params: {
+            name: "memory_create",
+            arguments: {
+              kind: "fact",
+              scope: "global",
+              title: "MCP bad pinned",
+              content: "Body",
+              pinned: badPinned,
+              force: true,
+            },
+          },
+        });
+        assert.equal(mcpCreateBad.status, 200);
+        assert.equal(mcpCreateBad.data!.result.isError, true);
+        assert.equal(mcpCreateBad.data!.result.structuredContent.error, "INVALID_FIELD");
+
+        const mcpUpdateBad = await postJson<{
+          result: { isError: boolean; structuredContent: { error: string } };
+        }>(`${started.url}/mcp`, {
+          jsonrpc: "2.0",
+          id: 902,
+          method: "tools/call",
+          params: {
+            name: "memory_update",
+            arguments: { id: pinnedRec.memory!.id, pinned: badPinned },
+          },
+        });
+        assert.equal(mcpUpdateBad.status, 200);
+        assert.equal(mcpUpdateBad.data!.result.isError, true);
+        assert.equal(mcpUpdateBad.data!.result.structuredContent.error, "INVALID_FIELD");
+      }
+      assert.equal(store.getById(pinnedRec.memory!.id)!.pinned, true);
+
+      // 3. HTTP X-LiteMem-Consolidator: 1 header enforces atomic 409 PINNED_PROTECTED
+      const supRes = await fetch(
+        `${started.url}/v1/memories/${encodeURIComponent(unpinnedRec.memory!.id)}`,
+        {
+          method: "PATCH",
+          headers: {
+            "content-type": "application/json",
+            "x-litemem-consolidator": "1",
+          },
+          body: JSON.stringify({
+            content: "Attempt supersede pinned via consolidator header",
+            replaces: [pinnedRec.memory!.id],
+          }),
+        },
+      );
+      assert.equal(supRes.status, 409);
+      assert.equal(((await supRes.json()) as { error: string }).error, "PINNED_PROTECTED");
+      assert.equal(store.getById(pinnedRec.memory!.id)!.status, "active");
+      assert.equal(store.getById(pinnedRec.memory!.id)!.pinned, true);
+
+      const delPinnedRes = await fetch(
+        `${started.url}/v1/memories/${encodeURIComponent(pinnedRec.memory!.id)}`,
+        {
+          method: "DELETE",
+          headers: {
+            "content-type": "application/json",
+            "x-litemem-consolidator": "1",
+          },
+          body: JSON.stringify({ reason: "attempt delete pinned" }),
+        },
+      );
+      assert.equal(delPinnedRes.status, 409);
+      assert.equal(((await delPinnedRes.json()) as { error: string }).error, "PINNED_PROTECTED");
+      assert.equal(store.getById(pinnedRec.memory!.id)!.status, "active");
+    } finally {
+      await started.close();
+      store.close();
     }
   });
 });

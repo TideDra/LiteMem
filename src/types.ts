@@ -31,6 +31,8 @@ export interface MemoryRecord {
   created_at: number;
   updated_at: number;
   last_confirmed_at: number;
+  recall_count: number;
+  last_recalled_at: number;
 }
 
 export interface RevisionRecord {
@@ -131,6 +133,7 @@ export interface UpdateParams {
   reason?: string;
   replaces?: string[];
   expected_updated_at?: number;
+  preserve_pinned?: boolean;
 }
 
 export interface UpdateResponse {
@@ -146,12 +149,104 @@ export interface DeleteParams {
   reason?: string;
   source_session?: string;
   expected_updated_at?: number;
+  preserve_pinned?: boolean;
 }
 
 export interface DeleteResponse {
   status: "deleted";
   id: string;
   revision_id?: number;
+}
+
+export interface RestoreParams {
+  id: string;
+  reason?: string;
+  source_session?: string;
+  expected_updated_at?: number;
+}
+
+export interface RestoreResponse {
+  status: "restored";
+  memory: MemoryRecord;
+  revision_id: number;
+}
+
+export interface UsageHitsParams {
+  ids: string[];
+  timestamp?: number;
+}
+
+export interface UsageHitsResponse {
+  recorded: number;
+}
+
+export interface DoctorParams {
+  stale_fact_days?: number;
+  now?: number;
+}
+
+export interface DoctorMemoryBrief {
+  id: string;
+  kind: MemoryKind;
+  scope: string;
+  title: string;
+  pinned: boolean;
+  recall_count: number;
+  last_recalled_at: number;
+  last_confirmed_at: number;
+  updated_at: number;
+  created_at: number;
+}
+
+export interface DoctorNearDuplicateCluster {
+  kind: MemoryKind;
+  scopes: string[];
+  max_similarity: number;
+  members: DoctorMemoryBrief[];
+}
+
+export interface DoctorSkillPromotionCluster {
+  type: "promote_new" | "absorb_into_skill";
+  scope: string;
+  target_skill?: DoctorMemoryBrief;
+  max_similarity: number;
+  total_content_chars: number;
+  total_recall_count: number;
+  members: DoctorMemoryBrief[];
+}
+
+export interface DoctorDeadPathCandidate {
+  memory: DoctorMemoryBrief;
+  missing_paths: string[];
+}
+
+export interface DoctorColdStaleFact {
+  memory: DoctorMemoryBrief;
+  age_days: number;
+  last_activity_at: number;
+}
+
+export interface DoctorSummary {
+  total_active: number;
+  by_kind: Record<MemoryKind, number>;
+  pinned_count: number;
+  pinned_preference_tokens: number;
+  bootstrap_max_tokens: number;
+  total_recall_hits: number;
+  never_recalled_count: number;
+}
+
+export interface DoctorReport {
+  generated_at: number;
+  stale_fact_days: number;
+  summary: DoctorSummary;
+  near_duplicate_clusters: DoctorNearDuplicateCluster[];
+  skill_promotion_clusters: DoctorSkillPromotionCluster[];
+  dead_path_candidates: DoctorDeadPathCandidate[];
+  cold_stale_facts: DoctorColdStaleFact[];
+  hot_memories: DoctorMemoryBrief[];
+  cold_memories: DoctorMemoryBrief[];
+  needs_consolidation: boolean;
 }
 
 export interface GetMemoryResponse {
@@ -333,6 +428,14 @@ export interface BootstrapConfig {
   titleMapReservedTokens: number;
 }
 
+export interface ConsolidationConfig {
+  staleFactDays: number;
+  nearDuplicateCosine: number;
+  skillPromoteCosine: number;
+  skillAbsorbCosine: number;
+  usageFlushIntervalMs: number;
+}
+
 export interface LiteMemConfig {
   dbPath: string;
   skillAssetsDir: string;
@@ -344,6 +447,7 @@ export interface LiteMemConfig {
   conflictGuard: ConflictGuardConfig;
   recall: RecallConfig;
   bootstrap: BootstrapConfig;
+  consolidation: ConsolidationConfig;
 }
 
 export interface PartialLiteMemConfig {
@@ -357,4 +461,5 @@ export interface PartialLiteMemConfig {
   conflictGuard?: Partial<ConflictGuardConfig>;
   recall?: Partial<RecallConfig>;
   bootstrap?: Partial<BootstrapConfig>;
+  consolidation?: Partial<ConsolidationConfig>;
 }
