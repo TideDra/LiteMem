@@ -11,6 +11,7 @@ import { MemoryStore } from "../../../src/store.ts";
 import * as managerPlugin from "../index.ts";
 import {
   MANAGER_CONSOLIDATOR_PATH,
+  MANAGER_CONSOLIDATOR_RUN_PATH,
   MANAGER_DOCTOR_COOLDOWNS_PATH,
   MANAGER_DOCTOR_PATH,
   MANAGER_MEMORIES_PATH,
@@ -387,6 +388,15 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
         "Unauthenticated DELETE /doctor/cooldowns must return 401",
       );
 
+      const unauthConsRun = await fetch(`${origin}${MANAGER_CONSOLIDATOR_RUN_PATH}`, {
+        method: "POST",
+      });
+      assert.equal(
+        unauthConsRun.status,
+        401,
+        "Unauthenticated POST /consolidator/run must return 401",
+      );
+
       // N2: Non-owner (guest) principal -> 403
       const guestRev = await fetch(`${origin}${MANAGER_REVISIONS_RECENT_PATH}`, {
         headers: { authorization: `Bearer ${GUEST_TOKEN}` },
@@ -417,6 +427,12 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
         body: JSON.stringify({ fingerprint: "fp-guest" }),
       });
       assert.equal(guestDelCooldown.status, 403, "Guest DELETE /doctor/cooldowns must return 403");
+
+      const guestConsRun = await fetch(`${origin}${MANAGER_CONSOLIDATOR_RUN_PATH}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${GUEST_TOKEN}` },
+      });
+      assert.equal(guestConsRun.status, 403, "Guest POST /consolidator/run must return 403");
 
       // N3: Cross-site request (even with owner token) -> 403
       const crossSiteRev = await fetch(`${origin}${MANAGER_REVISIONS_RECENT_PATH}`, {
@@ -467,6 +483,20 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
         crossSiteDelCooldown.status,
         403,
         "Cross-site DELETE /doctor/cooldowns must return 403",
+      );
+
+      const crossSiteConsRun = await fetch(`${origin}${MANAGER_CONSOLIDATOR_RUN_PATH}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          origin: "https://evil.example",
+          "sec-fetch-site": "cross-site",
+        },
+      });
+      assert.equal(
+        crossSiteConsRun.status,
+        403,
+        "Cross-site POST /consolidator/run must return 403",
       );
 
       // -----------------------------------------------------------------------
@@ -562,6 +592,127 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       assert.equal(consJson.history[1].status, "error");
       assert.equal(consJson.history[1].cooledCount, 0);
       assert.equal(consJson.history[1].error, "E2E simulated 60s timeout");
+      // Before providing "litememConsolidator" on the real Cordis Context:
+      assert.equal(consJson.can_trigger, false);
+      assert.equal(consJson.running, false);
+      assert.equal(consJson.active_started_at, null);
+
+      const consRunUnavailableRes = await fetch(`${origin}${MANAGER_CONSOLIDATOR_RUN_PATH}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          origin,
+          "sec-fetch-site": "same-origin",
+        },
+      });
+      assert.equal(consRunUnavailableRes.status, 503);
+      const consRunUnavailableJson: any = await consRunUnavailableRes.json();
+      assert.equal(consRunUnavailableJson.ok, false);
+      assert.equal(consRunUnavailableJson.error, "CONSOLIDATOR_UNAVAILABLE");
+      assert.equal(consRunUnavailableJson.running, false);
+
+      // P3b: Provide "litememConsolidator" on the REAL Cordis Context -> 200 can_trigger=true, 202 accepted, 409 ALREADY_RUNNING, finish -> running=false
+      let e2eConsRunning = false;
+      let e2eConsStartedAt: number | null = null;
+      ctx.provide("litememConsolidator", {
+        isRunning: () => e2eConsRunning,
+        getActiveStartedAt: () => e2eConsStartedAt,
+        triggerManualRun: () => {
+          if (e2eConsRunning) {
+            return {
+              accepted: false,
+              alreadyRunning: true,
+              running: true,
+              startedAt: e2eConsStartedAt,
+            };
+          }
+          e2eConsRunning = true;
+          e2eConsStartedAt = Date.now();
+          return {
+            accepted: true,
+            alreadyRunning: false,
+            running: true,
+            startedAt: e2eConsStartedAt,
+          };
+        },
+      });
+
+      const consReadyRes = await fetch(`${origin}${MANAGER_CONSOLIDATOR_PATH}`, {
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          origin,
+          "sec-fetch-site": "same-origin",
+        },
+      });
+      assert.equal(consReadyRes.status, 200);
+      const consReadyJson: any = await consReadyRes.json();
+      assert.equal(consReadyJson.can_trigger, true);
+      assert.equal(consReadyJson.running, false);
+      assert.equal(consReadyJson.active_started_at, null);
+
+      const consRun202Res = await fetch(`${origin}${MANAGER_CONSOLIDATOR_RUN_PATH}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          origin,
+          "sec-fetch-site": "same-origin",
+        },
+      });
+      assert.equal(consRun202Res.status, 202);
+      const consRun202Json: any = await consRun202Res.json();
+      assert.equal(consRun202Json.ok, true);
+      assert.equal(consRun202Json.accepted, true);
+      assert.equal(consRun202Json.already_running, false);
+      assert.equal(consRun202Json.running, true);
+      assert.equal(typeof consRun202Json.started_at, "number");
+      assert.ok(consRun202Json.started_at > 0);
+
+      // Concurrent POST /consolidator/run -> 409 ALREADY_RUNNING
+      const consRun409Res = await fetch(`${origin}${MANAGER_CONSOLIDATOR_RUN_PATH}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          origin,
+          "sec-fetch-site": "same-origin",
+        },
+      });
+      assert.equal(consRun409Res.status, 409);
+      const consRun409Json: any = await consRun409Res.json();
+      assert.equal(consRun409Json.ok, false);
+      assert.equal(consRun409Json.error, "ALREADY_RUNNING");
+      assert.equal(consRun409Json.already_running, true);
+      assert.equal(consRun409Json.running, true);
+      assert.equal(consRun409Json.started_at, consRun202Json.started_at);
+
+      // GET /consolidator while running -> running=true, active_started_at matches
+      const consActiveRes = await fetch(`${origin}${MANAGER_CONSOLIDATOR_PATH}`, {
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          origin,
+          "sec-fetch-site": "same-origin",
+        },
+      });
+      assert.equal(consActiveRes.status, 200);
+      const consActiveJson: any = await consActiveRes.json();
+      assert.equal(consActiveJson.can_trigger, true);
+      assert.equal(consActiveJson.running, true);
+      assert.equal(consActiveJson.active_started_at, consRun202Json.started_at);
+
+      // Finish run -> GET /consolidator returns running=false
+      e2eConsRunning = false;
+      e2eConsStartedAt = null;
+      const consFinishedRes = await fetch(`${origin}${MANAGER_CONSOLIDATOR_PATH}`, {
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          origin,
+          "sec-fetch-site": "same-origin",
+        },
+      });
+      assert.equal(consFinishedRes.status, 200);
+      const consFinishedJson: any = await consFinishedRes.json();
+      assert.equal(consFinishedJson.can_trigger, true);
+      assert.equal(consFinishedJson.running, false);
+      assert.equal(consFinishedJson.active_started_at, null);
 
       // P4: Owner Doctor review cooldown full lifecycle through REAL DSH WebServer:
       // GET /doctor -> POST /doctor/cooldowns (200) -> GET /doctor (suppressed) -> DELETE /doctor/cooldowns (200) -> GET /doctor (restored)
@@ -670,6 +821,8 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
         AbortController: globalThis.AbortController,
         setTimeout: globalThis.setTimeout,
         clearTimeout: globalThis.clearTimeout,
+        setInterval: globalThis.setInterval,
+        clearInterval: globalThis.clearInterval,
         Date: globalThis.Date,
         console: globalThis.console,
         URLSearchParams: globalThis.URLSearchParams,
@@ -770,11 +923,43 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
         assert.equal(findNodeByTestId(tree, "lmm-doctor-cooled-pill"), null);
         assert.ok(findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0"));
 
-        // Switch to Activity Logs tab -> verify live SQLite writes + real consolidator history + cooledCount badge
+        // Live client.js Run Consolidation trigger smoke against REAL DSH WebServer!
+        const liveRunBtn = findNodeByTestId(tree, "lmm-doctor-run-consolidation-btn");
+        assert.ok(liveRunBtn, "Live Doctor tab must render Run Consolidation button");
+        assert.equal(liveRunBtn.props.disabled, false);
+        assert.equal(collectText(liveRunBtn), "立即整理");
+
+        liveRunBtn.props.onClick();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        await waitTicks();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        assert.equal(e2eConsRunning, true, "Live UI click must trigger real Cordis litememConsolidator");
+        assert.equal(findNodeByTestId(tree, "lmm-doctor-run-consolidation-btn").props.disabled, true);
+        assert.ok(
+          collectText(findNodeByTestId(tree, "lmm-doctor-run-consolidation-btn")).includes("整理运行中…"),
+        );
+        assert.ok(collectText(findNodeByTestId(tree, "lmm-notice")).includes("已启动后台整理，正在运行…"));
+
+        // Finish live run and refresh -> running true -> false transitions cleanly with completion notice
+        e2eConsRunning = false;
+        e2eConsStartedAt = null;
+        findNodeByTestId(tree, "lmm-refresh-btn").props.onClick();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        await waitTicks();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        await waitTicks();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        assert.equal(findNodeByTestId(tree, "lmm-doctor-run-consolidation-btn").props.disabled, false);
+        assert.ok(collectText(findNodeByTestId(tree, "lmm-notice")).includes("整理完成"));
+
+        // Switch to Activity Logs tab -> verify live SQLite writes + real consolidator history + cooledCount badge + Run Consolidation button
         findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
         tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
         await waitTicks();
         tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        const liveLogsRunBtn = findNodeByTestId(tree, "lmm-logs-run-consolidation-btn");
+        assert.ok(liveLogsRunBtn, "Live Logs tab must render Run Consolidation button");
+        assert.equal(liveLogsRunBtn.props.disabled, false);
         const liveLogsText = collectText(findNodeByTestId(tree, "lmm-logs-view"));
         assert.ok(liveLogsText.includes("Real E2E consolidation completed cleanly."));
         assert.ok(liveLogsText.includes("冷却 2 组"));

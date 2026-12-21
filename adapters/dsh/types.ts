@@ -140,6 +140,7 @@ export const LITEMEM_SESSION_ACTIVITY_PATH = "/api/local/litemem-memory/session-
 export const LITEMEM_SESSION_ACTIVITY_STREAM_PATH =
   "/api/local/litemem-memory/session-activity/stream" as const;
 export const LITEMEM_MEMORY_ITEM_PATH = "/api/local/litemem-memory/memory" as const;
+export const LITEMEM_CONSOLIDATOR_SERVICE_NAME = "litememConsolidator" as const;
 
 export interface DshTextBlock {
   readonly type: "text";
@@ -418,6 +419,7 @@ export interface DshContextLike {
   readonly logger?: DshLoggerLike;
   readonly connection?: DshConnectionLike;
   get?(name: string): unknown;
+  provide?(name: string, value?: unknown): (() => void | Promise<void>) | void;
   inject?(
     services: readonly string[],
     callback: (scope: DshContextLike) => (() => unknown) | void,
@@ -742,4 +744,20 @@ export interface ConsolidatorState {
   writesSinceLastRun: number;
   lastSummary: ConsolidatorRunSummary | null;
   history?: ConsolidatorRunSummary[];
+}
+
+export interface ManualConsolidationTriggerResult {
+  readonly accepted: boolean;
+  readonly alreadyRunning: boolean;
+  readonly running: boolean;
+  readonly startedAt: number | null;
+  readonly error?: string;
+  readonly message?: string;
+}
+
+export interface LiteMemConsolidatorService {
+  isRunning(): boolean;
+  getActiveStartedAt(): number | null;
+  getState(): ConsolidatorState;
+  triggerManualRun(): ManualConsolidationTriggerResult;
 }

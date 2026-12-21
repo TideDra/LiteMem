@@ -11,6 +11,7 @@ import {
   apply,
   DEFAULT_MANAGER_SOURCE_SESSION,
   MANAGER_CONSOLIDATOR_PATH,
+  MANAGER_CONSOLIDATOR_RUN_PATH,
   MANAGER_DOCTOR_COOLDOWNS_PATH,
   MANAGER_DOCTOR_PATH,
   MANAGER_HEALTH_PATH,
@@ -26,6 +27,7 @@ import {
   readBoundedTextFile,
   readConsolidatorStateResponse,
   resolveManagerConsolidatorStatePath,
+  type DshConsolidatorServiceLike,
   type DshManagerContextLike,
   type DshManagerFetchRouteDefinition,
 } from "../index.ts";
@@ -39,12 +41,15 @@ const MANAGER_DIR = path.resolve(import.meta.dirname, "..");
 function createMockManagerContext(options: {
   hostShape?: "dsh-cordis-proxy" | "fetch-only";
   useCordisInject?: boolean;
+  consolidatorService?: DshConsolidatorServiceLike | null;
 } = {}) {
   const routes = new Map<string, DshManagerFetchRouteDefinition>();
   let disposedRouteCount = 0;
   let admitCallCount = 0;
   let effectCleanup: (() => void | Promise<void>) | undefined;
   const hostShape = options.hostShape ?? "dsh-cordis-proxy";
+  let consolidatorService: DshConsolidatorServiceLike | null | undefined =
+    options.consolidatorService;
 
   const connection: any = {
     fetch: {
@@ -76,6 +81,7 @@ function createMockManagerContext(options: {
     connection,
     get(name: string) {
       if (name === "connection") return connection;
+      if (name === "litememConsolidator") return consolidatorService ?? undefined;
       forbiddenTouches.push(`get:${name}`);
       return undefined;
     },
@@ -143,6 +149,9 @@ function createMockManagerContext(options: {
     getAdmitCallCount: () => admitCallCount,
     getDisposedRouteCount: () => disposedRouteCount,
     runEffectCleanup: () => effectCleanup?.(),
+    setConsolidatorService(svc: DshConsolidatorServiceLike | null | undefined) {
+      consolidatorService = svc;
+    },
   };
 }
 
@@ -290,7 +299,12 @@ function findNodeByTestId(node: any, testId: string): any | null {
 
 function loadManagerClientModule(
   reactStub: any,
-  options: { fetchImpl?: typeof globalThis.fetch; language?: string } = {},
+  options: {
+    fetchImpl?: typeof globalThis.fetch;
+    language?: string;
+    setIntervalImpl?: typeof globalThis.setInterval;
+    clearIntervalImpl?: typeof globalThis.clearInterval;
+  } = {},
 ) {
   const clientSource = fs.readFileSync(path.join(MANAGER_DIR, "client.js"), "utf8");
   let loadedEntry: { id: string; factory: (req: (id: string) => any) => any } | null = null;
@@ -332,6 +346,8 @@ function loadManagerClientModule(
     AbortController: globalThis.AbortController,
     setTimeout: globalThis.setTimeout,
     clearTimeout: globalThis.clearTimeout,
+    setInterval: options.setIntervalImpl ?? globalThis.setInterval,
+    clearInterval: options.clearIntervalImpl ?? globalThis.clearInterval,
     Date: globalThis.Date,
     console: globalThis.console,
     URLSearchParams: globalThis.URLSearchParams,
@@ -412,13 +428,13 @@ describe("@local/dsh-litemem-manager: strict decoupling & bundle manifest", () =
       baseUrl: "http://127.0.0.1:1940",
       consolidatorStatePath: null,
     });
-    assert.equal(harness.routes.size, 10);
+    assert.equal(harness.routes.size, 11);
     assert.deepEqual(harness.forbiddenTouches, []);
 
-    // Teardown cleanly unregisters all 10 routes
+    // Teardown cleanly unregisters all 11 routes
     harness.runEffectCleanup();
     assert.equal(harness.routes.size, 0);
-    assert.equal(harness.getDisposedRouteCount(), 10);
+    assert.equal(harness.getDisposedRouteCount(), 11);
     host.dispose();
   });
 
@@ -505,6 +521,7 @@ describe("@local/dsh-litemem-manager: Host HTTP proxy routes end-to-end", () => 
         { path: MANAGER_REVISIONS_PATH, validMethod: "GET", wrongMethod: "POST", allow: "GET" },
         { path: MANAGER_REVISIONS_RECENT_PATH, validMethod: "GET", wrongMethod: "POST", allow: "GET" },
         { path: MANAGER_CONSOLIDATOR_PATH, validMethod: "GET", wrongMethod: "POST", allow: "GET" },
+        { path: MANAGER_CONSOLIDATOR_RUN_PATH, validMethod: "POST", wrongMethod: "GET", allow: "POST" },
       ];
 
       // 1. Verify route registration contract matches DSH `/api` exact-route gateway
@@ -2997,6 +3014,666 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       host.dispose();
       await srv.close();
       store.close();
+    }
+  });
+
+  it("enriches GET /consolidator with can_trigger/running/active_started_at and handles POST /consolidator/run (405, 503 unavailable, 202 accepted, 409 already running, 503 NO_LLM_ROUTE)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-mgr-cons-run-"));
+    const statePath = path.join(tmpDir, "consolidator-state.json");
+    const harness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
+    const host = apply(harness.ctx, {
+      baseUrl: "http://127.0.0.1:1940",
+      consolidatorStatePath: statePath,
+    });
+
+    try {
+      // 1. 405 Method Not Allowed on GET / DELETE
+      const getMethod = await harness.dispatch(MANAGER_CONSOLIDATOR_RUN_PATH, { method: "GET" });
+      assert.equal(getMethod.status, 405);
+      assert.equal(getMethod.headers.get("allow"), "POST");
+      const delMethod = await harness.dispatch(MANAGER_CONSOLIDATOR_RUN_PATH, { method: "DELETE" });
+      assert.equal(delMethod.status, 405);
+      assert.equal(delMethod.headers.get("allow"), "POST");
+
+      // 2. Without litememConsolidator service -> GET /consolidator reports can_trigger=false, POST -> 503 CONSOLIDATOR_UNAVAILABLE
+      const consNoSvc = await harness.dispatch(MANAGER_CONSOLIDATOR_PATH);
+      assert.equal(consNoSvc.status, 200);
+      assert.equal(consNoSvc.data.ok, true);
+      assert.equal(consNoSvc.data.can_trigger, false);
+      assert.equal(consNoSvc.data.running, false);
+      assert.equal(consNoSvc.data.active_started_at, null);
+
+      const runNoSvc = await harness.dispatch(MANAGER_CONSOLIDATOR_RUN_PATH, { method: "POST" });
+      assert.equal(runNoSvc.status, 503);
+      assert.equal(runNoSvc.data.ok, false);
+      assert.equal(runNoSvc.data.error, "CONSOLIDATOR_UNAVAILABLE");
+      assert.equal(runNoSvc.data.running, false);
+      assert.ok(String(runNoSvc.data.message).includes("@local/dsh-litemem-memory"));
+
+      // 3. With litememConsolidator service -> idle -> 202 accepted -> running -> 409 ALREADY_RUNNING -> finish -> idle -> 503 NO_LLM_ROUTE
+      let isRunning = false;
+      let activeStartedAt: number | null = null;
+      let nextMode: "accept" | "no-llm-route" = "accept";
+
+      harness.setConsolidatorService({
+        isRunning: () => isRunning,
+        getActiveStartedAt: () => activeStartedAt,
+        triggerManualRun: () => {
+          if (isRunning) {
+            return {
+              accepted: false,
+              alreadyRunning: true,
+              running: true,
+              startedAt: activeStartedAt,
+            };
+          }
+          if (nextMode === "no-llm-route") {
+            return {
+              accepted: false,
+              alreadyRunning: false,
+              running: false,
+              startedAt: null,
+              error: "NO_LLM_ROUTE",
+              message: "No default LLM model configured yet",
+            };
+          }
+          isRunning = true;
+          activeStartedAt = 1_750_000_123_456;
+          return {
+            accepted: true,
+            alreadyRunning: false,
+            running: true,
+            startedAt: activeStartedAt,
+          };
+        },
+      });
+
+      const consIdle = await harness.dispatch(MANAGER_CONSOLIDATOR_PATH);
+      assert.equal(consIdle.status, 200);
+      assert.equal(consIdle.data.can_trigger, true);
+      assert.equal(consIdle.data.running, false);
+      assert.equal(consIdle.data.active_started_at, null);
+
+      // Accepted -> 202
+      const runAccepted = await harness.dispatch(MANAGER_CONSOLIDATOR_RUN_PATH, { method: "POST" });
+      assert.equal(runAccepted.status, 202);
+      assert.equal(runAccepted.data.ok, true);
+      assert.equal(runAccepted.data.accepted, true);
+      assert.equal(runAccepted.data.already_running, false);
+      assert.equal(runAccepted.data.running, true);
+      assert.equal(runAccepted.data.started_at, 1_750_000_123_456);
+
+      // While running -> GET /consolidator reflects running=true and active_started_at
+      const consRunning = await harness.dispatch(MANAGER_CONSOLIDATOR_PATH);
+      assert.equal(consRunning.status, 200);
+      assert.equal(consRunning.data.can_trigger, true);
+      assert.equal(consRunning.data.running, true);
+      assert.equal(consRunning.data.active_started_at, 1_750_000_123_456);
+
+      // Concurrent trigger -> 409 ALREADY_RUNNING
+      const runConflict = await harness.dispatch(MANAGER_CONSOLIDATOR_RUN_PATH, { method: "POST" });
+      assert.equal(runConflict.status, 409);
+      assert.equal(runConflict.data.ok, false);
+      assert.equal(runConflict.data.error, "ALREADY_RUNNING");
+      assert.equal(runConflict.data.accepted, false);
+      assert.equal(runConflict.data.already_running, true);
+      assert.equal(runConflict.data.running, true);
+      assert.equal(runConflict.data.started_at, 1_750_000_123_456);
+
+      // Finish run -> NO_LLM_ROUTE -> 503
+      isRunning = false;
+      activeStartedAt = null;
+      nextMode = "no-llm-route";
+      const runNoRoute = await harness.dispatch(MANAGER_CONSOLIDATOR_RUN_PATH, { method: "POST" });
+      assert.equal(runNoRoute.status, 503);
+      assert.equal(runNoRoute.data.ok, false);
+      assert.equal(runNoRoute.data.error, "NO_LLM_ROUTE");
+      assert.equal(runNoRoute.data.accepted, false);
+      assert.equal(runNoRoute.data.already_running, false);
+      assert.equal(runNoRoute.data.running, false);
+      assert.equal(runNoRoute.data.message, "No default LLM model configured yet");
+      assert.equal(harness.getAdmitCallCount(), 0);
+    } finally {
+      host.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders Run Consolidation UI on Doctor & Logs (ZH & EN), enforces disabled tooltip when !can_trigger, polls every 2500ms with overlap guard, and auto-reloads on completion without cross-tab leakage", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-ui-cons-run-"));
+    const statePath = path.join(tmpDir, "consolidator-state.json");
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const hostHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
+    const host = apply(hostHarness.ctx, { baseUrl: srv.url, consolidatorStatePath: statePath });
+
+    // Seed one memory so Doctor & Logs have real data
+    await store.create({
+      kind: "experience",
+      scope: "global",
+      title: "Manual Consolidate UI Seed",
+      content: "Initial seed record for manual consolidation UI test.",
+      source_session: "sess-seed-1",
+      force: true,
+    });
+
+    const writeStateFile = (summary: Record<string, unknown> | null) => {
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify({
+          version: 1,
+          lastRunAt: summary ? (summary["finishedAt"] as number) : 0,
+          lastDoctorAt: summary ? (summary["finishedAt"] as number) : 0,
+          writesSinceLastRun: 0,
+          lastSummary: summary,
+          history: summary ? [summary] : [],
+        }),
+        "utf8",
+      );
+    };
+
+    // Fake interval registry for deterministic 2500ms polling & overlap assertions
+    const createFakeTimers = () => {
+      let nextId = 1;
+      const active = new Map<number, { fn: () => void; ms: number }>();
+      let clearedCount = 0;
+      const setIntervalImpl = ((fn: () => void, ms: number) => {
+        const id = nextId++;
+        active.set(id, { fn, ms });
+        return id as unknown as ReturnType<typeof setInterval>;
+      }) as typeof globalThis.setInterval;
+      const clearIntervalImpl = ((id: any) => {
+        if (active.delete(Number(id))) clearedCount++;
+      }) as typeof globalThis.clearInterval;
+      return {
+        active,
+        getClearedCount: () => clearedCount,
+        setIntervalImpl,
+        clearIntervalImpl,
+        tickAll() {
+          for (const entry of [...active.values()]) {
+            entry.fn();
+          }
+        },
+      };
+    };
+
+    let doctorFetchCount = 0;
+    let recentWritesFetchCount = 0;
+    let consolidatorFetchCount = 0;
+    let holdConsolidatorOnce = false;
+    let releaseConsolidatorFetch: (() => void) | null = null;
+    let holdRunOnce = false;
+    let releaseRunFetch: (() => void) | null = null;
+
+    const controlledFetch = async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof Request ? input.url : input.toString();
+      const parsed = new URL(urlStr, "http://127.0.0.1:3000");
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (parsed.pathname === MANAGER_DOCTOR_PATH && method === "GET") doctorFetchCount++;
+      if (parsed.pathname === MANAGER_REVISIONS_RECENT_PATH && method === "GET") recentWritesFetchCount++;
+      if (parsed.pathname === MANAGER_CONSOLIDATOR_PATH && method === "GET") {
+        consolidatorFetchCount++;
+        if (holdConsolidatorOnce) {
+          holdConsolidatorOnce = false;
+          await new Promise<void>((resolve) => {
+            releaseConsolidatorFetch = resolve;
+          });
+        }
+      }
+      if (parsed.pathname === MANAGER_CONSOLIDATOR_RUN_PATH && method === "POST" && holdRunOnce) {
+        holdRunOnce = false;
+        await new Promise<void>((resolve) => {
+          releaseRunFetch = resolve;
+        });
+      }
+
+      const route = hostHarness.routes.get(parsed.pathname);
+      assert.ok(route, `Unexpected fetch to unregistered route: ${parsed.pathname}`);
+      return route.fetch(new Request(parsed.toString(), init));
+    };
+
+    const zhHarness = createReactTestHarness();
+    const zhTimers = createFakeTimers();
+
+    try {
+      // -----------------------------------------------------------------------
+      // A. Without litememConsolidator (!can_trigger): disabled with ZH tooltip
+      // -----------------------------------------------------------------------
+      const { mod: zhMod } = loadManagerClientModule(zhHarness.ReactStub, {
+        fetchImpl: controlledFetch as typeof globalThis.fetch,
+        language: "zh-CN",
+        setIntervalImpl: zhTimers.setIntervalImpl,
+        clearIntervalImpl: zhTimers.clearIntervalImpl,
+      });
+      const ZhPage = zhMod.MemoryManagerPage;
+
+      let tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      const docDisabledBtn = findNodeByTestId(tree, "lmm-doctor-run-consolidation-btn");
+      assert.ok(docDisabledBtn, "Doctor tab must render Run Consolidation button");
+      assert.equal(docDisabledBtn.props.disabled, true);
+      assert.equal(collectText(docDisabledBtn), "立即整理");
+      assert.equal(
+        docDisabledBtn.props.title,
+        "需启用 @local/dsh-litemem-memory 插件以支持手动整理",
+      );
+
+      findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      const logsDisabledBtn = findNodeByTestId(tree, "lmm-logs-run-consolidation-btn");
+      assert.ok(logsDisabledBtn, "Logs tab must render Run Consolidation button");
+      assert.equal(logsDisabledBtn.props.disabled, true);
+      assert.equal(
+        logsDisabledBtn.props.title,
+        "需启用 @local/dsh-litemem-memory 插件以支持手动整理",
+      );
+
+      // -----------------------------------------------------------------------
+      // B. Enable litememConsolidator -> Doctor trigger -> 202 -> 2500ms poll + overlap guard -> completion auto-reload
+      // -----------------------------------------------------------------------
+      let svcRunning = false;
+      let svcStartedAt: number | null = null;
+      let svcTriggerMode: "accept" | "no-llm-route" = "accept";
+
+      hostHarness.setConsolidatorService({
+        isRunning: () => svcRunning,
+        getActiveStartedAt: () => svcStartedAt,
+        triggerManualRun: () => {
+          if (svcRunning) {
+            return {
+              accepted: false,
+              alreadyRunning: true,
+              running: true,
+              startedAt: svcStartedAt,
+            };
+          }
+          if (svcTriggerMode === "no-llm-route") {
+            return {
+              accepted: false,
+              alreadyRunning: false,
+              running: false,
+              startedAt: null,
+              error: "NO_LLM_ROUTE",
+              message: "No LLM route available for manual consolidation",
+            };
+          }
+          svcRunning = true;
+          svcStartedAt = Date.now() - 3_000;
+          return {
+            accepted: true,
+            alreadyRunning: false,
+            running: true,
+            startedAt: svcStartedAt,
+          };
+        },
+      });
+
+      // Return to Doctor tab -> button becomes enabled
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      const docRunBtn = findNodeByTestId(tree, "lmm-doctor-run-consolidation-btn");
+      assert.equal(docRunBtn.props.disabled, false);
+      assert.equal(docRunBtn.props.title, undefined);
+      assert.equal(zhTimers.active.size, 0, "Polling must not run while idle");
+
+      // Click "立即整理" -> POST /consolidator/run -> 202 -> notice + running state + 2500ms interval
+      docRunBtn.props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      assert.ok(collectText(findNodeByTestId(tree, "lmm-notice")).includes("已启动后台整理，正在运行…"));
+      const docBusyBtn = findNodeByTestId(tree, "lmm-doctor-run-consolidation-btn");
+      assert.equal(docBusyBtn.props.disabled, true);
+      assert.match(collectText(docBusyBtn), /整理运行中… \(\d+s\)/u);
+      assert.equal(zhTimers.active.size, 1, "Polling interval must start while running=true");
+      assert.equal([...zhTimers.active.values()][0]!.ms, 2500);
+
+      // Verify overlap guard: hold poll #1 in-flight and tick again -> MUST NOT fire duplicate GET /consolidator
+      holdConsolidatorOnce = true;
+      const consBeforePoll = consolidatorFetchCount;
+      zhTimers.tickAll();
+      await flushMicrotasks(2);
+      assert.equal(consolidatorFetchCount, consBeforePoll + 1);
+      assert.ok(releaseConsolidatorFetch, "Poll #1 must be in-flight");
+
+      zhTimers.tickAll();
+      await flushMicrotasks(2);
+      assert.equal(
+        consolidatorFetchCount,
+        consBeforePoll + 1,
+        "Overlapping poll tick must be skipped while previous poll is in-flight",
+      );
+
+      // Complete run before releasing poll #1 -> running transitions true -> false -> auto-reloads Doctor + shows completion notice!
+      const finishTs1 = Date.now();
+      svcRunning = false;
+      svcStartedAt = null;
+      writeStateFile({
+        status: "completed",
+        trigger: "manual",
+        sourceSession: "litemem-consolidator-manual-1",
+        startedAt: finishTs1 - 4_000,
+        finishedAt: finishTs1,
+        clustersPresented: 2,
+        createdIds: [],
+        updatedIds: [],
+        supersededIds: [],
+        deletedIds: [],
+        writesUsed: 2,
+        deletesUsed: 0,
+        guardrailRejections: 0,
+        toolCallsExecuted: 3,
+        cooledCount: 1,
+        summary: "Manual run merged 2 entries and cooled 1 cluster.",
+      });
+
+      const docFetchesBeforeFinish = doctorFetchCount;
+      (releaseConsolidatorFetch as (() => void) | null)?.();
+      releaseConsolidatorFetch = null;
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      assert.equal(zhTimers.active.size, 0, "Polling interval must clear when running becomes false");
+      assert.ok(zhTimers.getClearedCount() >= 1);
+      assert.ok(
+        doctorFetchCount > docFetchesBeforeFinish,
+        "Transition running true -> false on Doctor tab must immediately reload Doctor",
+      );
+      assert.ok(
+        collectText(findNodeByTestId(tree, "lmm-notice")).includes("整理完成：写入 2 项，冷却 1 组。"),
+      );
+      assert.equal(findNodeByTestId(tree, "lmm-doctor-run-consolidation-btn").props.disabled, false);
+
+      // -----------------------------------------------------------------------
+      // C. Trigger from Logs tab -> noop_clean completion auto-reloads Logs + marks Doctor dirty
+      // -----------------------------------------------------------------------
+      findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      const logsRunBtn = findNodeByTestId(tree, "lmm-logs-run-consolidation-btn");
+      assert.equal(logsRunBtn.props.disabled, false);
+      logsRunBtn.props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      assert.equal(zhTimers.active.size, 1);
+
+      const finishTs2 = Date.now();
+      svcRunning = false;
+      svcStartedAt = null;
+      writeStateFile({
+        status: "noop_clean",
+        trigger: "manual",
+        sourceSession: "litemem-consolidator-manual-2",
+        startedAt: finishTs2 - 1_000,
+        finishedAt: finishTs2,
+        clustersPresented: 0,
+        createdIds: [],
+        updatedIds: [],
+        supersededIds: [],
+        deletedIds: [],
+        writesUsed: 0,
+        deletesUsed: 0,
+        guardrailRejections: 0,
+        toolCallsExecuted: 0,
+        cooledCount: 0,
+        summary: "Store clean.",
+      });
+
+      const writesBeforeFinish = recentWritesFetchCount;
+      zhTimers.tickAll();
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      assert.ok(
+        recentWritesFetchCount > writesBeforeFinish,
+        "Transition running true -> false on Logs tab must immediately reload recent writes",
+      );
+      assert.ok(
+        collectText(findNodeByTestId(tree, "lmm-notice")).includes(
+          "整理完成：记忆库状态良好，无需变更。",
+        ),
+      );
+
+      // Returning to Doctor tab triggers fresh GET /doctor
+      const docCountBeforeReturn = doctorFetchCount;
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      assert.ok(doctorFetchCount > docCountBeforeReturn);
+
+      // -----------------------------------------------------------------------
+      // D. Cross-tab isolation: running completes while on Active tab -> NO notice/error leak!
+      // -----------------------------------------------------------------------
+      findNodeByTestId(tree, "lmm-doctor-run-consolidation-btn").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      assert.equal(zhTimers.active.size, 1);
+
+      // Navigate away to Active tab while running
+      findNodeByTestId(tree, "lmm-tab-active").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      assert.equal(findNodeByTestId(tree, "lmm-notice"), null);
+
+      // Complete run with error while user is on Active tab -> MUST NOT leak onto Active tab!
+      const finishTs3 = Date.now();
+      svcRunning = false;
+      svcStartedAt = null;
+      writeStateFile({
+        status: "error",
+        trigger: "manual",
+        sourceSession: "litemem-consolidator-manual-3",
+        startedAt: finishTs3 - 2_000,
+        finishedAt: finishTs3,
+        clustersPresented: 1,
+        createdIds: [],
+        updatedIds: [],
+        supersededIds: [],
+        deletedIds: [],
+        writesUsed: 0,
+        deletesUsed: 0,
+        guardrailRejections: 0,
+        toolCallsExecuted: 0,
+        cooledCount: 0,
+        summary: "Failed.",
+        error: "Simulated background error",
+      });
+      zhTimers.tickAll();
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      assert.equal(
+        findNodeByTestId(tree, "lmm-notice"),
+        null,
+        "Completion notice must never leak onto Active tab",
+      );
+      assert.equal(
+        findNodeByTestId(tree, "lmm-error"),
+        null,
+        "Completion error must never leak onto Active tab",
+      );
+      assert.equal(zhTimers.active.size, 0);
+
+      // -----------------------------------------------------------------------
+      // E. 503 NO_LLM_ROUTE shows error on active Doctor tab, and does NOT leak if user navigated away!
+      // -----------------------------------------------------------------------
+      svcTriggerMode = "no-llm-route";
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      findNodeByTestId(tree, "lmm-doctor-run-consolidation-btn").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      assert.ok(
+        collectText(findNodeByTestId(tree, "lmm-error")).includes(
+          "No LLM route available for manual consolidation",
+        ),
+      );
+
+      // Navigate away while 503 is in-flight -> NO leak onto Active tab
+      holdRunOnce = true;
+      findNodeByTestId(tree, "lmm-doctor-run-consolidation-btn").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks(2);
+      assert.ok(releaseRunFetch, "Held 503 POST /consolidator/run must be in-flight");
+
+      findNodeByTestId(tree, "lmm-tab-active").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      (releaseRunFetch as (() => void) | null)?.();
+      releaseRunFetch = null;
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      assert.equal(
+        findNodeByTestId(tree, "lmm-error"),
+        null,
+        "In-flight 503 error must never leak onto another tab after navigation",
+      );
+
+      // -----------------------------------------------------------------------
+      // F. English i18n: disabled tooltip, enabled button, running label, completion notice
+      // -----------------------------------------------------------------------
+      const enHarness = createReactTestHarness();
+      const enTimers = createFakeTimers();
+      try {
+        hostHarness.setConsolidatorService(null);
+        const { mod: enMod } = loadManagerClientModule(enHarness.ReactStub, {
+          fetchImpl: controlledFetch as typeof globalThis.fetch,
+          language: "en-US",
+          setIntervalImpl: enTimers.setIntervalImpl,
+          clearIntervalImpl: enTimers.clearIntervalImpl,
+        });
+        let enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        await flushMicrotasks();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+
+        findNodeByTestId(enTree, "lmm-tab-doctor").props.onClick();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        await flushMicrotasks();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+
+        const enDisabledBtn = findNodeByTestId(enTree, "lmm-doctor-run-consolidation-btn");
+        assert.equal(enDisabledBtn.props.disabled, true);
+        assert.equal(collectText(enDisabledBtn), "Run Consolidation");
+        assert.equal(
+          enDisabledBtn.props.title,
+          "Enable @local/dsh-litemem-memory plugin to run consolidation",
+        );
+
+        // Enable service -> click -> 202 -> running label -> error completion notice
+        svcTriggerMode = "accept";
+        hostHarness.setConsolidatorService({
+          isRunning: () => svcRunning,
+          getActiveStartedAt: () => svcStartedAt,
+          triggerManualRun: () => {
+            svcRunning = true;
+            svcStartedAt = Date.now() - 2_000;
+            return {
+              accepted: true,
+              alreadyRunning: false,
+              running: true,
+              startedAt: svcStartedAt,
+            };
+          },
+        });
+        findNodeByTestId(enTree, "lmm-refresh-btn").props.onClick();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        await flushMicrotasks();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+
+        const enEnabledBtn = findNodeByTestId(enTree, "lmm-doctor-run-consolidation-btn");
+        assert.equal(enEnabledBtn.props.disabled, false);
+        enEnabledBtn.props.onClick();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        await flushMicrotasks();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+
+        assert.ok(
+          collectText(findNodeByTestId(enTree, "lmm-notice")).includes(
+            "Background consolidation started…",
+          ),
+        );
+        assert.match(
+          collectText(findNodeByTestId(enTree, "lmm-doctor-run-consolidation-btn")),
+          /Consolidating… \(\d+s\)/u,
+        );
+
+        const finishTsEn = Date.now();
+        svcRunning = false;
+        svcStartedAt = null;
+        writeStateFile({
+          status: "completed",
+          trigger: "manual",
+          sourceSession: "litemem-consolidator-en",
+          startedAt: finishTsEn - 2_000,
+          finishedAt: finishTsEn,
+          clustersPresented: 1,
+          createdIds: [],
+          updatedIds: [],
+          supersededIds: [],
+          deletedIds: [],
+          writesUsed: 3,
+          deletesUsed: 0,
+          guardrailRejections: 0,
+          toolCallsExecuted: 4,
+          cooledCount: 2,
+          summary: "EN run done.",
+        });
+        enTimers.tickAll();
+        await flushMicrotasks();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        await flushMicrotasks();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        assert.ok(
+          collectText(findNodeByTestId(enTree, "lmm-notice")).includes(
+            "Consolidation completed: 3 writes, 2 cooled.",
+          ),
+        );
+      } finally {
+        enHarness.unmount();
+      }
+    } finally {
+      zhHarness.unmount();
+      host.dispose();
+      await srv.close();
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

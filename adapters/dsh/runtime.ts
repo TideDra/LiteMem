@@ -58,6 +58,7 @@ import {
 } from "./shadow-session.ts";
 import { buildUnifiedDshTools, evaluateToolAccess } from "./tools.ts";
 import {
+  LITEMEM_CONSOLIDATOR_SERVICE_NAME,
   LITEMEM_MEMORY_ITEM_PATH,
   LITEMEM_MESSAGE_SOURCE_KIND,
   LITEMEM_SESSION_ACTIVITY_PATH,
@@ -84,7 +85,9 @@ import {
   type DshToolRunContext,
   type DshToolSchema,
   type ForkRequestSnapshot,
+  type LiteMemConsolidatorService,
   type LiteMemDshConfig,
+  type ManualConsolidationTriggerResult,
   type MemoryKind,
   type PartialLiteMemDshConfig,
   type ReadWatcherResult,
@@ -705,7 +708,7 @@ export class LiteMemDshAdapter {
     Set<(event: SessionActivitySseEvent) => void>
   >();
   private readonly activeSseCleanups = new Set<() => void>();
-  private readonly disposers: Array<() => void> = [];
+  private readonly disposers: Array<() => void | Promise<void>> = [];
   private readonly consolidator: GlobalConsolidator;
   private lastCapturedRoute: ConsolidatorLlmRoute | null = null;
   private lastCapturedLlm: DshLlmLike | null = null;
@@ -800,18 +803,11 @@ export class LiteMemDshAdapter {
     return this.consolidator.getState();
   }
 
-  /**
-   * Explicitly run the autonomous global consolidator (used by tests or manual triggers).
-   * Resolves active LLM + model route from explicit options, target session, active non-readonly
-   * sessions, or last captured Main AgentLoop route.
-   */
-  async runConsolidationNow(options: {
+  private resolveConsolidationLlmAndRoute(options: {
     sessionId?: string;
     llm?: DshLlmLike;
     route?: ConsolidatorLlmRoute;
-    trigger?: ConsolidatorTrigger;
-    signal?: AbortSignal;
-  } = {}): Promise<ConsolidatorRunSummary> {
+  } = {}): { llm?: DshLlmLike; route?: ConsolidatorLlmRoute } {
     let llm = options.llm;
     let route = options.route;
 
@@ -844,8 +840,72 @@ export class LiteMemDshAdapter {
       }
     }
 
-    llm = llm ?? this.lastCapturedLlm ?? this.ctx.llm;
+    if (!llm) {
+      llm = this.lastCapturedLlm ?? undefined;
+    }
+    if (!llm) {
+      try {
+        llm = this.ctx.llm;
+      } catch {
+        // Cordis strict service proxy may throw if `llm` is not declared on this fiber; fall back to ctx.get("llm").
+      }
+    }
+    if (!llm) {
+      try {
+        const ctxLlm = this.ctx.get?.("llm") as DshLlmLike | undefined;
+        if (ctxLlm && typeof ctxLlm.stream === "function") {
+          llm = ctxLlm;
+        }
+      } catch {
+        // Ignore unavailable Cordis llm service lookup.
+      }
+    }
+
     route = route ?? this.lastCapturedRoute ?? undefined;
+    if (!route) {
+      try {
+        const defaultModelSvc = this.ctx.get?.("agentDefaultModel") as
+          | {
+              currentSelection?():
+                | { provider?: unknown; model?: unknown; reasoningEffort?: unknown }
+                | undefined;
+            }
+          | undefined;
+        const selection = defaultModelSvc?.currentSelection?.();
+        const provider = typeof selection?.provider === "string" ? selection.provider.trim() : "";
+        const model = typeof selection?.model === "string" ? selection.model.trim() : "";
+        const reasoningEffort =
+          typeof selection?.reasoningEffort === "string" && selection.reasoningEffort.trim()
+            ? selection.reasoningEffort.trim()
+            : undefined;
+        if (provider && model) {
+          route = {
+            provider,
+            model,
+            ...(reasoningEffort ? { reasoningEffort } : {}),
+          };
+        }
+      } catch {
+        // Ignore unavailable or throwing agentDefaultModel service.
+      }
+    }
+
+    return { llm, route };
+  }
+
+  /**
+   * Explicitly run the autonomous global consolidator (used by tests or manual triggers).
+   * Resolves active LLM + model route from explicit options, target session, active non-readonly
+   * sessions, last captured Main AgentLoop route, or cold-start `agentDefaultModel` fallback.
+   */
+  async runConsolidationNow(options: {
+    sessionId?: string;
+    llm?: DshLlmLike;
+    route?: ConsolidatorLlmRoute;
+    trigger?: ConsolidatorTrigger;
+    signal?: AbortSignal;
+  } = {}): Promise<ConsolidatorRunSummary> {
+    const { llm, route } = this.resolveConsolidationLlmAndRoute(options);
 
     return this.consolidator.run({
       llm,
@@ -853,6 +913,60 @@ export class LiteMemDshAdapter {
       trigger: options.trigger ?? "manual",
       signal: options.signal,
     });
+  }
+
+  /**
+   * Fire-and-forget manual consolidation trigger exposed via the decoupled Cordis
+   * `litememConsolidator` service. Detached from any HTTP request AbortSignal so browser
+   * navigation/refresh never cancels an active run, while still aborting cleanly on `dispose()`.
+   */
+  triggerManualConsolidation(): ManualConsolidationTriggerResult {
+    if (this.disposing || !this.mounted) {
+      return {
+        accepted: false,
+        alreadyRunning: false,
+        running: false,
+        startedAt: null,
+        error: "ADAPTER_DISPOSED",
+        message: "LiteMem adapter is not active",
+      };
+    }
+
+    if (this.consolidator.isRunning()) {
+      return {
+        accepted: false,
+        alreadyRunning: true,
+        running: true,
+        startedAt: this.consolidator.getActiveStartedAt(),
+      };
+    }
+
+    const { llm, route } = this.resolveConsolidationLlmAndRoute({});
+    if (!llm || !route?.provider || !route?.model) {
+      return {
+        accepted: false,
+        alreadyRunning: false,
+        running: false,
+        startedAt: null,
+        error: "NO_LLM_ROUTE",
+        message: "No active LLM service or model route available for consolidation",
+      };
+    }
+
+    void this.consolidator
+      .run({ llm, route, trigger: "manual" })
+      .catch((err) => {
+        this.log(
+          `manual consolidation error: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+
+    return {
+      accepted: true,
+      alreadyRunning: false,
+      running: true,
+      startedAt: this.consolidator.getActiveStartedAt(),
+    };
   }
 
   private maybeTriggerAutoConsolidation(st: SessionRuntimeState): void {
@@ -1800,6 +1914,7 @@ export class LiteMemDshAdapter {
   mount(): () => void {
     if (this.mounted) return () => this.dispose();
     this.mounted = true;
+    this.disposing = false;
 
     // 1. Initialize isolated SessionSearchIndex (if enabled) & register unified tools globally
     if (this.config.enableSessionSearch) {
@@ -2301,7 +2416,27 @@ export class LiteMemDshAdapter {
     // 9. Optional read-only Host HTTP route for DSH Web UI turn-tail memory activity
     this.registerHostActivityRoute();
 
-    // 10. Lightweight non-blocking background warm-up for session_search FTS5 cache.
+    // 10. Expose decoupled Cordis 4 consolidator service for sibling plugins (e.g. @local/dsh-litemem-manager)
+    if (typeof this.ctx.provide === "function") {
+      try {
+        const consolidatorService: LiteMemConsolidatorService = {
+          isRunning: () => this.consolidator.isRunning(),
+          getActiveStartedAt: () => this.consolidator.getActiveStartedAt(),
+          getState: () => this.consolidator.getState(),
+          triggerManualRun: () => this.triggerManualConsolidation(),
+        };
+        const unprovide = this.ctx.provide(LITEMEM_CONSOLIDATOR_SERVICE_NAME, consolidatorService);
+        if (typeof unprovide === "function") {
+          this.disposers.push(unprovide);
+        }
+      } catch (err) {
+        this.log(
+          `failed to provide ${LITEMEM_CONSOLIDATOR_SERVICE_NAME} service: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    // 11. Lightweight non-blocking background warm-up for session_search FTS5 cache.
     // Skip automatic warm-up against default host ~/.cache/litemem when running inside Node's test runner.
     if (this.sessionSearchIndex) {
       const inTestRunner =
@@ -2381,7 +2516,7 @@ export class LiteMemDshAdapter {
     while (this.disposers.length > 0) {
       const fn = this.disposers.pop();
       try {
-        fn?.();
+        await fn?.();
       } catch {
         // Ignore cleanup errors during teardown.
       }

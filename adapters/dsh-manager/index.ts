@@ -33,6 +33,7 @@ export const MANAGER_MEMORY_RESTORE_PATH = "/api/local/litemem-manager/memory/re
 export const MANAGER_REVISIONS_PATH = "/api/local/litemem-manager/revisions";
 export const MANAGER_REVISIONS_RECENT_PATH = "/api/local/litemem-manager/revisions/recent";
 export const MANAGER_CONSOLIDATOR_PATH = "/api/local/litemem-manager/consolidator";
+export const MANAGER_CONSOLIDATOR_RUN_PATH = "/api/local/litemem-manager/consolidator/run";
 
 const ALLOWED_KINDS = new Set(["preference", "experience", "fact", "skill"]);
 const ALLOWED_STATUSES = new Set(["active", "superseded", "deleted", "all"]);
@@ -175,6 +176,26 @@ export interface DshManagerContextLike {
   };
 }
 
+export interface DshConsolidatorTriggerOutcomeLike {
+  readonly accepted?: boolean;
+  readonly alreadyRunning?: boolean;
+  readonly running?: boolean;
+  readonly startedAt?: number | null;
+  readonly error?: string;
+  readonly message?: string;
+}
+
+/**
+ * Local structural view of the optional Cordis `"litememConsolidator"` service
+ * provided at runtime by `@local/dsh-litemem-memory`. Declared locally to keep
+ * `@local/dsh-litemem-manager` 100% decoupled (zero imports from `adapters/dsh/`).
+ */
+export interface DshConsolidatorServiceLike {
+  isRunning?(): boolean;
+  getActiveStartedAt?(): number | null;
+  triggerManualRun?(): DshConsolidatorTriggerOutcomeLike;
+}
+
 export interface ManagerConsolidatorRunSummary {
   readonly status: "completed" | "noop_clean" | "skipped" | "error";
   readonly trigger: "auto_threshold" | "auto_weekly" | "manual";
@@ -209,6 +230,9 @@ export interface ManagerConsolidatorResponse {
   readonly write_threshold: number;
   readonly min_interval_ms: number;
   readonly weekly_interval_ms: number;
+  readonly can_trigger: boolean;
+  readonly running: boolean;
+  readonly active_started_at: number | null;
   readonly now: number;
 }
 
@@ -454,6 +478,9 @@ export async function readConsolidatorStateResponse(
     write_threshold,
     min_interval_ms,
     weekly_interval_ms,
+    can_trigger: false,
+    running: false,
+    active_started_at: null as number | null,
     now: nowMs,
   };
 
@@ -883,6 +910,12 @@ export class LiteMemManagerHost {
           methods: ["GET"],
           requestBody: "buffered",
           fetch: (req) => this.handleConsolidator(req),
+        },
+        {
+          path: MANAGER_CONSOLIDATOR_RUN_PATH,
+          methods: ["POST"],
+          requestBody: "buffered",
+          fetch: (req) => this.handleConsolidatorRun(req),
         },
       ];
 
@@ -1837,6 +1870,16 @@ export class LiteMemManagerHost {
     });
   }
 
+  private getConsolidatorService(): DshConsolidatorServiceLike | null {
+    try {
+      const raw = this.ctx.get?.("litememConsolidator");
+      if (!raw || typeof raw !== "object") return null;
+      return raw as DshConsolidatorServiceLike;
+    } catch {
+      return null;
+    }
+  }
+
   private async handleConsolidator(request: Request): Promise<Response> {
     const method = (request.method || "GET").toUpperCase();
     if (method !== "GET") {
@@ -1844,7 +1887,103 @@ export class LiteMemManagerHost {
     }
 
     const payload = await readConsolidatorStateResponse(this.config.consolidatorStatePath);
-    return jsonResponse(200, payload);
+    const svc = this.getConsolidatorService();
+    const can_trigger = Boolean(svc && typeof svc.triggerManualRun === "function");
+    let running = false;
+    let active_started_at: number | null = null;
+    if (svc) {
+      try {
+        running = Boolean(svc.isRunning?.());
+      } catch {
+        running = false;
+      }
+      try {
+        const rawStartedAt = svc.getActiveStartedAt?.();
+        active_started_at =
+          typeof rawStartedAt === "number" && Number.isFinite(rawStartedAt) && rawStartedAt > 0
+            ? rawStartedAt
+            : null;
+      } catch {
+        active_started_at = null;
+      }
+    }
+    return jsonResponse(200, {
+      ...payload,
+      can_trigger,
+      running,
+      active_started_at,
+    });
+  }
+
+  private async handleConsolidatorRun(request: Request): Promise<Response> {
+    const method = (request.method || "GET").toUpperCase();
+    if (method !== "POST") {
+      return methodNotAllowedResponse("POST");
+    }
+
+    const svc = this.getConsolidatorService();
+    if (!svc || typeof svc.triggerManualRun !== "function") {
+      return jsonResponse(503, {
+        ok: false,
+        error: "CONSOLIDATOR_UNAVAILABLE",
+        running: false,
+        message:
+          "LiteMem consolidator service is not available (ensure @local/dsh-litemem-memory is enabled).",
+      });
+    }
+
+    let outcome: DshConsolidatorTriggerOutcomeLike | null | undefined;
+    try {
+      outcome = svc.triggerManualRun();
+    } catch (err) {
+      return jsonResponse(503, {
+        ok: false,
+        error: "TRIGGER_FAILED",
+        accepted: false,
+        already_running: false,
+        running: false,
+        message: err instanceof Error ? err.message : "Failed to start consolidation",
+      });
+    }
+
+    const startedAt =
+      outcome &&
+      typeof outcome.startedAt === "number" &&
+      Number.isFinite(outcome.startedAt) &&
+      outcome.startedAt > 0
+        ? outcome.startedAt
+        : null;
+
+    if (outcome?.accepted) {
+      return jsonResponse(202, {
+        ok: true,
+        accepted: true,
+        already_running: false,
+        running: true,
+        started_at: startedAt,
+      });
+    }
+
+    if (outcome?.alreadyRunning) {
+      return jsonResponse(409, {
+        ok: false,
+        error: "ALREADY_RUNNING",
+        accepted: false,
+        already_running: true,
+        running: true,
+        started_at: startedAt,
+        message: "Consolidation is already running",
+      });
+    }
+
+    return jsonResponse(503, {
+      ok: false,
+      error: outcome?.error || "TRIGGER_FAILED",
+      accepted: false,
+      already_running: false,
+      running: Boolean(outcome?.running),
+      message: outcome?.message || "Failed to start consolidation",
+    });
   }
 }
 

@@ -1,19 +1,23 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
 import { normalizeVector, type EmbeddingProvider } from "../../../src/embedding.ts";
 import { startHttpServer, type StartedServer } from "../../../src/server.ts";
 import { MemoryStore } from "../../../src/store.ts";
 import { WriterLeaseManager } from "../../../src/writer-lease.ts";
 import {
+  apply as applyLiteMemPlugin,
   DEFAULT_CONSOLIDATE_REVIEW_COOLDOWN_MS,
   DEFAULT_CONSOLIDATE_TIMEOUT_MS,
   DEFAULT_CONSOLIDATOR_HISTORY_LIMIT,
   DEFAULT_LITEMEM_DSH_CONFIG,
   formatConsolidatorSessionId,
   GlobalConsolidator,
+  LITEMEM_CONSOLIDATOR_SERVICE_NAME,
   LiteMemClient,
   LiteMemDshAdapter,
   MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS,
@@ -33,6 +37,8 @@ import {
   type DshSessionLike,
   type DshStreamChunk,
   type DshToolDefinition,
+  type LiteMemConsolidatorService,
+  type ManualConsolidationTriggerResult,
 } from "../index.ts";
 
 class DeterministicTagEmbedding implements EmbeddingProvider {
@@ -2359,6 +2365,459 @@ describe("Autonomous Background Global Consolidator, Guardrails, and Usage-Hit W
       assert.deepEqual(docAfter.suppressed_candidates[0]!.member_ids, [staleUntouched.memory!.id]);
     } finally {
       await h.cleanup();
+    }
+  });
+
+  it("17. Cold-start triggerManualConsolidation() resolves agentDefaultModel with ZERO sessions, enforces single-flight concurrency, and persists state/history", async () => {
+    const fixedNow = Date.UTC(2026, 3, 21, 9, 30, 0);
+    let nowMs = fixedNow;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-consolidator-coldstart-"));
+    const dbPath = path.join(dir, "litemem.db");
+    const skillAssetsDir = path.join(dir, "skill-assets");
+    const statePath = path.join(dir, "consolidator-state.json");
+
+    const store = new MemoryStore({
+      config: { dbPath, skillAssetsDir, consolidation: { usageFlushIntervalMs: 60_000 } },
+      embeddingProvider: new DeterministicTagEmbedding(),
+    });
+    const server = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const host = new MockHost();
+
+    const providedServices = new Map<string, unknown>();
+    const coldCtx: DshContextLike = {
+      tools: host.ctx.tools,
+      // Omit ctx.llm intentionally to also exercise cold-start ctx.get("llm") fallback
+      get: (name: string) => {
+        if (name === "llm") return host.llm;
+        if (name === "agentDefaultModel") {
+          return {
+            currentSelection: () => ({
+              provider: "deepseek-account",
+              model: "deepseek-reasoner",
+              reasoningEffort: "high",
+            }),
+          };
+        }
+        return providedServices.get(name);
+      },
+      provide: (name: string, value: unknown) => {
+        providedServices.set(name, value);
+        return () => {
+          if (providedServices.get(name) === value) {
+            providedServices.delete(name);
+          }
+        };
+      },
+      on: host.ctx.on,
+    };
+
+    const adapter = new LiteMemDshAdapter(coldCtx, {
+      baseUrl: server.url,
+      skillAssetsDir,
+      enableSessionSearch: false,
+      activityStorePath: null,
+      consolidatorStatePath: statePath,
+      now: () => nowMs,
+    });
+    adapter.mount();
+
+    try {
+      // Seed near-duplicate pair so GET /v1/doctor requires LLM consolidation
+      await store.create({
+        kind: "fact",
+        scope: "global",
+        title: "Cold-start dup A [DUP_1]",
+        content: "Cold-start duplicate fact A [DUP_1].",
+        force: true,
+      });
+      await store.create({
+        kind: "fact",
+        scope: "global",
+        title: "Cold-start dup B [DUP_2]",
+        content: "Cold-start duplicate fact B [DUP_2].",
+        force: true,
+      });
+
+      const svc = providedServices.get(LITEMEM_CONSOLIDATOR_SERVICE_NAME) as
+        | LiteMemConsolidatorService
+        | undefined;
+      assert.ok(svc, "mount() must provide litememConsolidator service");
+      assert.equal(svc.isRunning(), false);
+      assert.equal(svc.getActiveStartedAt(), null);
+
+      let markLlmStarted!: () => void;
+      const llmStarted = new Promise<void>((resolve) => {
+        markLlmStarted = resolve;
+      });
+      let releaseLlm!: () => void;
+      const llmGate = new Promise<void>((resolve) => {
+        releaseLlm = resolve;
+      });
+
+      host.llmHandler = () => {
+        markLlmStarted();
+        return (async function* () {
+          await llmGate;
+          yield { type: "text-delta", index: 0, text: "Cold-start manual consolidation reviewed." };
+          yield { type: "finish", reason: { kind: "stop" } };
+        })();
+      };
+
+      const first: ManualConsolidationTriggerResult = svc.triggerManualRun();
+      assert.deepEqual(first, {
+        accepted: true,
+        alreadyRunning: false,
+        running: true,
+        startedAt: fixedNow,
+      });
+      assert.equal(svc.isRunning(), true);
+      assert.equal(svc.getActiveStartedAt(), fixedNow);
+
+      await llmStarted;
+      assert.equal(host.llmCalls.length, 1);
+      assert.equal(host.llmCalls[0]!.provider, "deepseek-account");
+      assert.equal(host.llmCalls[0]!.model, "deepseek-reasoner");
+      assert.equal(host.llmCalls[0]!.reasoningEffort, "high");
+
+      // Concurrent second manual trigger must be rejected with alreadyRunning: true
+      nowMs = fixedNow + 1500;
+      const second: ManualConsolidationTriggerResult = adapter.triggerManualConsolidation();
+      assert.deepEqual(second, {
+        accepted: false,
+        alreadyRunning: true,
+        running: true,
+        startedAt: fixedNow,
+      });
+      assert.equal(host.llmCalls.length, 1, "Concurrent trigger must not launch a second LLM call");
+
+      // Complete the run and wait for isRunning() to flip back to false
+      nowMs = fixedNow + 5000;
+      releaseLlm();
+      const deadline = Date.now() + 5000;
+      while (svc.isRunning() && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+
+      assert.equal(svc.isRunning(), false);
+      assert.equal(svc.getActiveStartedAt(), null);
+
+      const state = svc.getState();
+      assert.ok(state.lastSummary, "State must record lastSummary after manual run completes");
+      assert.equal(state.lastSummary.status, "completed");
+      assert.equal(state.lastSummary.trigger, "manual");
+      assert.equal(state.lastSummary.startedAt, fixedNow);
+      assert.equal(state.lastSummary.finishedAt, fixedNow + 5000);
+      assert.ok(Array.isArray(state.history) && state.history.length === 1);
+      assert.equal(state.history[0]!.trigger, "manual");
+
+      // Verify state file persisted to disk
+      const persisted = JSON.parse(fs.readFileSync(statePath, "utf8")) as ConsolidatorState;
+      assert.equal(persisted.lastSummary?.status, "completed");
+      assert.equal(persisted.history?.length, 1);
+
+      // After dispose(), stale service reference returns ADAPTER_DISPOSED
+      await adapter.dispose();
+      assert.equal(providedServices.has(LITEMEM_CONSOLIDATOR_SERVICE_NAME), false);
+      const afterDispose = svc.triggerManualRun();
+      assert.equal(afterDispose.accepted, false);
+      assert.equal(afterDispose.alreadyRunning, false);
+      assert.equal(afterDispose.running, false);
+      assert.equal(afterDispose.startedAt, null);
+      assert.equal(afterDispose.error, "ADAPTER_DISPOSED");
+    } finally {
+      await adapter.dispose();
+      await server.close();
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("18. triggerManualConsolidation() returns NO_LLM_ROUTE when llm or route is unavailable", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-consolidator-noroute-"));
+    const dbPath = path.join(dir, "litemem.db");
+    const skillAssetsDir = path.join(dir, "skill-assets");
+    const store = new MemoryStore({
+      config: { dbPath, skillAssetsDir, consolidation: { usageFlushIntervalMs: 60_000 } },
+      embeddingProvider: new DeterministicTagEmbedding(),
+    });
+    const server = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+
+    const host = new MockHost();
+
+    // Case A: LLM present, no sessions, and agentDefaultModel throws / returns empty selection
+    let throwOnSelection = false;
+    const noRouteCtx: DshContextLike = {
+      tools: host.ctx.tools,
+      llm: host.llm,
+      get: (name: string) => {
+        if (name === "agentDefaultModel") {
+          return {
+            currentSelection: () => {
+              if (throwOnSelection) throw new Error("boom");
+              return { provider: "  ", model: "" };
+            },
+          };
+        }
+        return undefined;
+      },
+      on: host.ctx.on,
+    };
+    const adapterNoRoute = new LiteMemDshAdapter(noRouteCtx, {
+      baseUrl: server.url,
+      skillAssetsDir,
+      enableSessionSearch: false,
+      activityStorePath: null,
+      consolidatorStatePath: null,
+    });
+    adapterNoRoute.mount();
+
+    // Case B: agentDefaultModel returns valid route, but no LLM service exists anywhere
+    const noLlmCtx: DshContextLike = {
+      tools: host.ctx.tools,
+      get: (name: string) => {
+        if (name === "agentDefaultModel") {
+          return {
+            currentSelection: () => ({ provider: "openai", model: "gpt-6.3-astra" }),
+          };
+        }
+        return undefined;
+      },
+      on: host.ctx.on,
+    };
+    const adapterNoLlm = new LiteMemDshAdapter(noLlmCtx, {
+      baseUrl: server.url,
+      skillAssetsDir,
+      enableSessionSearch: false,
+      activityStorePath: null,
+      consolidatorStatePath: null,
+    });
+    adapterNoLlm.mount();
+
+    try {
+      const resEmpty = adapterNoRoute.triggerManualConsolidation();
+      assert.equal(resEmpty.accepted, false);
+      assert.equal(resEmpty.alreadyRunning, false);
+      assert.equal(resEmpty.running, false);
+      assert.equal(resEmpty.startedAt, null);
+      assert.equal(resEmpty.error, "NO_LLM_ROUTE");
+
+      throwOnSelection = true;
+      const resThrown = adapterNoRoute.triggerManualConsolidation();
+      assert.equal(resThrown.accepted, false);
+      assert.equal(resThrown.error, "NO_LLM_ROUTE");
+
+      const resNoLlm = adapterNoLlm.triggerManualConsolidation();
+      assert.equal(resNoLlm.accepted, false);
+      assert.equal(resNoLlm.alreadyRunning, false);
+      assert.equal(resNoLlm.running, false);
+      assert.equal(resNoLlm.startedAt, null);
+      assert.equal(resNoLlm.error, "NO_LLM_ROUTE");
+      assert.equal(host.llmCalls.length, 0);
+    } finally {
+      await adapterNoRoute.dispose();
+      await adapterNoLlm.dispose();
+      await server.close();
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("19. Real @deepseek-ai/cordis Context provides litememConsolidator to sibling scope, unregisters cleanly on dispose(), and supports HMR re-mount", async () => {
+    function findCordisEntry(): string | null {
+      const candidates: string[] = [];
+      if (process.env["DSH_CORDIS_PATH"]) {
+        candidates.push(process.env["DSH_CORDIS_PATH"]);
+      }
+      try {
+        candidates.push(createRequire(import.meta.url).resolve("@deepseek-ai/cordis"));
+      } catch {
+        // Not installed in local node_modules; probe host DSH installation.
+      }
+      const pathDirs = (process.env["PATH"] ?? "").split(path.delimiter).filter(Boolean);
+      for (const binDir of pathDirs) {
+        const dshBin = path.join(binDir, "dsh");
+        if (!fs.existsSync(dshBin)) continue;
+        try {
+          const realBin = fs.realpathSync(dshBin);
+          const pkgRoot = path.resolve(path.dirname(realBin), "..");
+          candidates.push(path.join(pkgRoot, "node_modules", "@deepseek-ai", "cordis", "lib", "index.js"));
+        } catch {
+          // Ignore unreadable symlink.
+        }
+      }
+      const home = os.homedir();
+      for (const base of [
+        process.env["DSH_NODE_MODULES"],
+        path.join(home, ".local", "lib", "node_modules"),
+        path.join(home, ".dsh", "profiles", "web", "node_modules"),
+        path.join(home, ".dsh", "profiles", "node_modules"),
+      ]) {
+        if (!base) continue;
+        candidates.push(path.join(base, "@deepseek-ai", "cordis", "lib", "index.js"));
+        candidates.push(
+          path.join(base, "@deepseek-ai", "dsh", "node_modules", "@deepseek-ai", "cordis", "lib", "index.js"),
+        );
+      }
+      for (const candidate of candidates) {
+        if (candidate && fs.existsSync(candidate)) return candidate;
+      }
+      return null;
+    }
+
+    const cordisEntry = findCordisEntry();
+    assert.ok(cordisEntry, "Expected @deepseek-ai/cordis to be resolvable from host DSH installation");
+    const cordisMod = (await import(pathToFileURL(cordisEntry).href)) as {
+      Context: new () => {
+        readonly fiber: { dispose(): Promise<void> | void };
+        provide(name: string, value: unknown): () => void | Promise<void>;
+        get(name: string): unknown;
+        plugin(
+          plugin: { name?: string; inject?: readonly string[]; apply: (ctx: any, config?: any) => any },
+          config?: unknown,
+        ): PromiseLike<unknown> & { dispose(): Promise<void> | void };
+      };
+    };
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-consolidator-cordis-"));
+    const dbPath = path.join(dir, "litemem.db");
+    const skillAssetsDir = path.join(dir, "skill-assets");
+    const statePath = path.join(dir, "consolidator-state.json");
+
+    const store = new MemoryStore({
+      config: { dbPath, skillAssetsDir, consolidation: { usageFlushIntervalMs: 60_000 } },
+      embeddingProvider: new DeterministicTagEmbedding(),
+    });
+    const server = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const host = new MockHost();
+
+    const root = new cordisMod.Context();
+
+    let siblingCtx: { get(name: string): unknown } | null = null;
+    let firstAdapter: LiteMemDshAdapter | null = null;
+    let secondAdapter: LiteMemDshAdapter | null = null;
+
+    try {
+      // Provide base DSH services on Cordis root
+      root.provide("agents", {});
+      root.provide("sessions", {});
+      root.provide("tools", host.ctx.tools);
+      root.provide("llm", host.llm);
+      root.provide("agentDefaultModel", {
+        currentSelection: () => ({
+          provider: "deepseek-account",
+          model: "deepseek-chat",
+          reasoningEffort: "medium",
+        }),
+      });
+
+      // Sibling scope (simulates @local/dsh-litemem-manager)
+      const siblingFork = root.plugin({
+        name: "litemem-manager-sibling",
+        apply: (ctx: { get(name: string): unknown }) => {
+          siblingCtx = ctx;
+        },
+      });
+      await siblingFork;
+      assert.ok(siblingCtx, "Sibling plugin scope must mount");
+      assert.equal(
+        (siblingCtx as { get(name: string): unknown }).get(LITEMEM_CONSOLIDATOR_SERVICE_NAME),
+        undefined,
+        "Service must be undefined before LiteMem adapter mounts",
+      );
+
+      // Mount LiteMem plugin via real Cordis plugin fiber
+      const pluginConfig = {
+        baseUrl: server.url,
+        skillAssetsDir,
+        enableSessionSearch: false,
+        activityStorePath: null,
+        consolidatorStatePath: statePath,
+      };
+      const firstFork = root.plugin(
+        {
+          name: "litemem-memory",
+          inject: ["agents", "sessions", "tools", "llm"],
+          apply: (ctx: DshContextLike) => {
+            firstAdapter = applyLiteMemPlugin(ctx, pluginConfig);
+          },
+        },
+        pluginConfig,
+      );
+      await firstFork;
+
+      assert.ok(firstAdapter, "First LiteMemDshAdapter must mount");
+      const firstSvc = (siblingCtx as { get(name: string): unknown }).get(
+        LITEMEM_CONSOLIDATOR_SERVICE_NAME,
+      ) as LiteMemConsolidatorService | undefined;
+      assert.ok(firstSvc, "Sibling scope must read litememConsolidator via ctx.get()");
+      assert.equal(firstSvc.isRunning(), false);
+      assert.equal(firstSvc.getActiveStartedAt(), null);
+
+      // Trigger a real manual run through the Cordis service (clean DB -> noop_clean with 0 LLM calls)
+      const firstTrigger = firstSvc.triggerManualRun();
+      assert.equal(firstTrigger.accepted, true);
+      assert.equal(firstTrigger.running, true);
+      assert.equal(typeof firstTrigger.startedAt, "number");
+
+      const deadline1 = Date.now() + 5000;
+      while (firstSvc.isRunning() && Date.now() < deadline1) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(firstSvc.isRunning(), false);
+      assert.equal(firstSvc.getState().lastSummary?.status, "noop_clean");
+      assert.equal(firstSvc.getState().lastSummary?.trigger, "manual");
+
+      // Explicitly calling adapter.dispose() must unregister litememConsolidator cleanly
+      await (firstAdapter as LiteMemDshAdapter).dispose();
+      assert.equal(
+        (siblingCtx as { get(name: string): unknown }).get(LITEMEM_CONSOLIDATOR_SERVICE_NAME),
+        undefined,
+        "adapter.dispose() must unregister litememConsolidator from Cordis",
+      );
+      assert.equal(firstSvc.triggerManualRun().error, "ADAPTER_DISPOSED");
+      await firstFork.dispose();
+
+      // Simulate HMR reload: mounting a fresh LiteMem plugin fiber must succeed cleanly with zero duplicate-service error
+      const secondFork = root.plugin(
+        {
+          name: "litemem-memory",
+          inject: ["agents", "sessions", "tools", "llm"],
+          apply: (ctx: DshContextLike) => {
+            secondAdapter = applyLiteMemPlugin(ctx, pluginConfig);
+          },
+        },
+        pluginConfig,
+      );
+      await secondFork;
+
+      assert.ok(secondAdapter, "Second LiteMemDshAdapter must mount cleanly after HMR reload");
+      const secondSvc = (siblingCtx as { get(name: string): unknown }).get(
+        LITEMEM_CONSOLIDATOR_SERVICE_NAME,
+      ) as LiteMemConsolidatorService | undefined;
+      assert.ok(secondSvc, "Sibling scope must see re-mounted litememConsolidator service");
+      assert.notEqual(secondSvc, firstSvc);
+
+      const secondTrigger = secondSvc.triggerManualRun();
+      assert.equal(secondTrigger.accepted, true);
+      const deadline2 = Date.now() + 5000;
+      while (secondSvc.isRunning() && Date.now() < deadline2) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(secondSvc.isRunning(), false);
+      assert.equal(secondSvc.getState().history?.length, 2);
+
+      // Disposing the Cordis plugin fork itself must also cleanly unregister via Cordis teardown effect
+      await secondFork.dispose();
+      assert.equal(
+        (siblingCtx as { get(name: string): unknown }).get(LITEMEM_CONSOLIDATOR_SERVICE_NAME),
+        undefined,
+        "Disposing the Cordis plugin fork must cleanly unregister litememConsolidator",
+      );
+    } finally {
+      await root.fiber.dispose();
+      await server.close();
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

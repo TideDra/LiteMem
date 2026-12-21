@@ -25,6 +25,7 @@
       const PANEL_ID = "litemem-manager";
       const STYLE_ELEMENT_ID = "dsh-litemem-manager-styles";
       const PAGE_SIZE = 30;
+      const CONSOLIDATOR_POLL_INTERVAL_MS = 2500;
 
       const ENDPOINTS = {
         health: "/api/local/litemem-manager/health",
@@ -37,6 +38,7 @@
         revisions: "/api/local/litemem-manager/revisions",
         recentRevisions: "/api/local/litemem-manager/revisions/recent",
         consolidator: "/api/local/litemem-manager/consolidator",
+        consolidatorRun: "/api/local/litemem-manager/consolidator/run",
       };
 
       const KINDS = ["preference", "experience", "fact", "skill"];
@@ -212,6 +214,21 @@
           runStatusError: "异常/超时",
           runStatusSkipped: "跳过",
           runStatusNone: "尚未运行",
+          runStatusRunning: "运行中…",
+          runConsolidationBtn: "立即整理",
+          consolidatingBtn: "整理运行中…",
+          consolidatingBtnElapsed: (sec) => `整理运行中… (${sec}s)`,
+          consolidatorUnavailableTooltip: "需启用 @local/dsh-litemem-memory 插件以支持手动整理",
+          noticeConsolidationStarted: "已启动后台整理，正在运行…",
+          noticeConsolidationAlreadyRunning: "后台整理已在运行中，正在跟踪进度…",
+          noticeConsolidationCompleted: (writes, cooled) =>
+            cooled > 0
+              ? `整理完成：写入 ${writes} 项，冷却 ${cooled} 组。`
+              : `整理完成：写入 ${writes} 项。`,
+          noticeConsolidationNoopClean: "整理完成：记忆库状态良好，无需变更。",
+          noticeConsolidationError: (err) =>
+            err ? `整理异常结束：${err}` : "整理运行异常结束，请查看运行日志。",
+          noticeConsolidationFinished: "后台整理已结束。",
           triggerThreshold: "写入阈值",
           triggerWeekly: "每周体检",
           triggerManual: "手动",
@@ -410,6 +427,21 @@
           runStatusError: "Error / Timeout",
           runStatusSkipped: "Skipped",
           runStatusNone: "Not yet run",
+          runStatusRunning: "Running…",
+          runConsolidationBtn: "Run Consolidation",
+          consolidatingBtn: "Consolidating…",
+          consolidatingBtnElapsed: (sec) => `Consolidating… (${sec}s)`,
+          consolidatorUnavailableTooltip: "Enable @local/dsh-litemem-memory plugin to run consolidation",
+          noticeConsolidationStarted: "Background consolidation started…",
+          noticeConsolidationAlreadyRunning: "Consolidation is already running; tracking progress…",
+          noticeConsolidationCompleted: (writes, cooled) =>
+            cooled > 0
+              ? `Consolidation completed: ${writes} writes, ${cooled} cooled.`
+              : `Consolidation completed: ${writes} writes.`,
+          noticeConsolidationNoopClean: "Consolidation finished: memory store is clean (no changes needed).",
+          noticeConsolidationError: (err) =>
+            err ? `Consolidation failed: ${err}` : "Consolidation ended with an error. Check Activity Logs.",
+          noticeConsolidationFinished: "Background consolidation finished.",
           triggerThreshold: "Write threshold",
           triggerWeekly: "Weekly check",
           triggerManual: "Manual",
@@ -1468,6 +1500,24 @@
 .lmm-cooled-member-link {
   font-size: 12px;
 }
+@keyframes lmm-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.lmm-dot-running {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  display: inline-block;
+  animation: lmm-pulse 1.2s ease-in-out infinite;
+}
+.lmm-doctor-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
 `;
 
       function installStyles() {
@@ -1581,6 +1631,7 @@
         const [cooledExpanded, setCooledExpanded] = React.useState(false);
         const [consolidator, setConsolidator] = React.useState(null);
         const [consolidatorLoading, setConsolidatorLoading] = React.useState(false);
+        const [triggeringConsolidation, setTriggeringConsolidation] = React.useState(false);
 
         // Activity Logs (Recent Memory Writes) state
         const [logActionFilter, setLogActionFilter] = React.useState("");
@@ -1649,9 +1700,14 @@
         const consolidatorReqSeqRef = React.useRef(0);
         const recentWritesReqSeqRef = React.useRef(0);
         const cooldownOpSeqRef = React.useRef(0);
+        const tabNavSeqRef = React.useRef(0);
+        const triggerConsolidationOpSeqRef = React.useRef(0);
+        const pollInFlightRef = React.useRef(false);
+        const wasRunningRef = React.useRef(false);
         const doctorNeedsRefreshRef = React.useRef(false);
 
         const invalidateTabRequests = React.useCallback(() => {
+          tabNavSeqRef.current++;
           listReqSeqRef.current++;
           healthDoctorReqSeqRef.current++;
           consolidatorReqSeqRef.current++;
@@ -1936,6 +1992,69 @@
             void loadHealthAndDoctor();
           }
         }, [view, loadHealthAndDoctor]);
+
+        const consolidatorRunning = Boolean(consolidator && consolidator.running);
+
+        React.useEffect(() => {
+          if (!consolidatorRunning) return undefined;
+          if (typeof setInterval !== "function") return undefined;
+          let cancelled = false;
+          const timer = setInterval(() => {
+            if (cancelled || pollInFlightRef.current) return;
+            pollInFlightRef.current = true;
+            Promise.resolve(loadConsolidator()).finally(() => {
+              pollInFlightRef.current = false;
+            });
+          }, CONSOLIDATOR_POLL_INTERVAL_MS);
+          return () => {
+            cancelled = true;
+            if (typeof clearInterval === "function") clearInterval(timer);
+          };
+        }, [consolidatorRunning, loadConsolidator]);
+
+        React.useEffect(() => {
+          const isNowRunning = Boolean(consolidator && consolidator.running);
+          if (isNowRunning) {
+            wasRunningRef.current = true;
+            return;
+          }
+          if (!wasRunningRef.current) return;
+          wasRunningRef.current = false;
+
+          const activeView = currentViewRef.current;
+          const latest = consolidator ? consolidator.last_summary : null;
+          const applyCompletionFeedback = () => {
+            if (latest && latest.status === "error") {
+              setNotice(null);
+              setErrorMsg(msg.noticeConsolidationError(latest.error));
+            } else if (latest && latest.status === "completed") {
+              setErrorMsg(null);
+              setNotice(
+                msg.noticeConsolidationCompleted(
+                  Number(latest.writesUsed || 0),
+                  Number(latest.cooledCount || 0),
+                ),
+              );
+            } else if (latest && latest.status === "noop_clean") {
+              setErrorMsg(null);
+              setNotice(msg.noticeConsolidationNoopClean);
+            } else {
+              setErrorMsg(null);
+              setNotice(msg.noticeConsolidationFinished);
+            }
+          };
+
+          if (activeView === "doctor") {
+            void loadHealthAndDoctor();
+            applyCompletionFeedback();
+          } else if (activeView === "logs") {
+            doctorNeedsRefreshRef.current = true;
+            void loadRecentWrites();
+            applyCompletionFeedback();
+          } else {
+            doctorNeedsRefreshRef.current = true;
+          }
+        }, [consolidator, loadHealthAndDoctor, loadRecentWrites, msg]);
 
         const handleRefreshAll = React.useCallback(() => {
           setNotice(null);
@@ -2384,6 +2503,74 @@
           (fingerprint) => handleDoctorCooldownAction("restore", fingerprint),
           [handleDoctorCooldownAction],
         );
+
+        const handleTriggerConsolidation = React.useCallback(async () => {
+          if (
+            !consolidator ||
+            !consolidator.can_trigger ||
+            consolidator.running ||
+            triggeringConsolidation
+          ) {
+            return;
+          }
+          const originView = currentViewRef.current;
+          const navSeq = tabNavSeqRef.current;
+          const opId = ++triggerConsolidationOpSeqRef.current;
+          setTriggeringConsolidation(true);
+          setErrorMsg(null);
+          setNotice(null);
+          try {
+            const res = await apiFetch(ENDPOINTS.consolidatorRun, {
+              method: "POST",
+            });
+            const isSameTab =
+              currentViewRef.current === originView &&
+              navSeq === tabNavSeqRef.current &&
+              opId === triggerConsolidationOpSeqRef.current;
+            if (res.status === 202 || res.status === 409) {
+              const startedAt =
+                res.data &&
+                typeof res.data.started_at === "number" &&
+                Number.isFinite(res.data.started_at) &&
+                res.data.started_at > 0
+                  ? res.data.started_at
+                  : Date.now();
+              wasRunningRef.current = true;
+              setConsolidator((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      can_trigger: true,
+                      running: true,
+                      active_started_at: startedAt,
+                    }
+                  : prev,
+              );
+              if (isSameTab) {
+                setNotice(
+                  res.status === 409
+                    ? msg.noticeConsolidationAlreadyRunning
+                    : msg.noticeConsolidationStarted,
+                );
+              }
+              await loadConsolidator();
+            } else if (isSameTab) {
+              setErrorMsg((res.data && res.data.message) || msg.serviceOffline);
+            }
+          } catch {
+            if (
+              currentViewRef.current === originView &&
+              navSeq === tabNavSeqRef.current &&
+              opId === triggerConsolidationOpSeqRef.current
+            ) {
+              setErrorMsg(msg.serviceOffline);
+            }
+          } finally {
+            if (opId === triggerConsolidationOpSeqRef.current) {
+              setTriggeringConsolidation(false);
+            }
+          }
+        }, [consolidator, triggeringConsolidation, loadConsolidator, msg]);
 
         const handleReloadConflict = React.useCallback(() => {
           if (!conflictRecord) return;
@@ -3478,11 +3665,49 @@
           [openMemoryById],
         );
 
+        const renderRunConsolidationButton = (testId) => {
+          const canTrigger = Boolean(consolidator && consolidator.can_trigger);
+          const isRunning = Boolean(consolidator && consolidator.running);
+          const isBusy = isRunning || triggeringConsolidation;
+          const activeStartedAt =
+            consolidator &&
+            typeof consolidator.active_started_at === "number" &&
+            Number.isFinite(consolidator.active_started_at) &&
+            consolidator.active_started_at > 0
+              ? consolidator.active_started_at
+              : null;
+          const elapsedSec =
+            isBusy && activeStartedAt !== null
+              ? Math.max(0, Math.floor((Date.now() - activeStartedAt) / 1000))
+              : null;
+          const label = isBusy
+            ? elapsedSec !== null
+              ? msg.consolidatingBtnElapsed(elapsedSec)
+              : msg.consolidatingBtn
+            : msg.runConsolidationBtn;
+          return h(
+            "button",
+            {
+              type: "button",
+              className: `lmm-btn ${canTrigger && !isBusy ? "lmm-btn-primary" : ""}`,
+              "data-testid": testId,
+              disabled: !canTrigger || isBusy,
+              title: !canTrigger ? msg.consolidatorUnavailableTooltip : undefined,
+              onClick: () => void handleTriggerConsolidation(),
+            },
+            isBusy ? h("span", { className: "lmm-dot-running", "aria-hidden": "true" }) : null,
+            label,
+          );
+        };
+
         const renderDoctorConsolidatorBanner = () => {
           const c = consolidator;
           const nowMs = c && typeof c.now === "number" ? c.now : Date.now();
           const latest = c ? c.last_summary : null;
-          const statusMeta = getRunStatusMeta(latest ? latest.status : null, msg);
+          const statusMeta =
+            c && c.running
+              ? { label: msg.runStatusRunning, cls: "lmm-pill-warn" }
+              : getRunStatusMeta(latest ? latest.status : null, msg);
           const writesCur = c ? Number(c.writes_since_last_run || 0) : 0;
           const writesMax = c ? Math.max(1, Number(c.write_threshold || 20)) : 20;
           const progressPct = Math.min(100, Math.round((writesCur / writesMax) * 100));
@@ -3632,12 +3857,17 @@
                   : null,
               ),
               h(
-                "span",
-                { className: "lmm-subtitle" },
-                msg.bootstrapBudget(
-                  Number(summary.pinned_preference_tokens || 0),
-                  Number(summary.bootstrap_max_tokens || 5000),
+                "div",
+                { className: "lmm-doctor-header-right" },
+                h(
+                  "span",
+                  { className: "lmm-subtitle" },
+                  msg.bootstrapBudget(
+                    Number(summary.pinned_preference_tokens || 0),
+                    Number(summary.bootstrap_max_tokens || 5000),
+                  ),
                 ),
+                renderRunConsolidationButton("lmm-doctor-run-consolidation-btn"),
               ),
             ),
             h(
@@ -3938,7 +4168,10 @@
             : 604_800_000;
           const progressPct = Math.min(100, Math.round((writesCur / writesMax) * 100));
           const latest = c ? c.last_summary : null;
-          const latestStatusMeta = getRunStatusMeta(latest ? latest.status : null, msg);
+          const latestStatusMeta =
+            c && c.running
+              ? { label: msg.runStatusRunning, cls: "lmm-pill-warn" }
+              : getRunStatusMeta(latest ? latest.status : null, msg);
           const history = c && Array.isArray(c.history) ? c.history : [];
 
           const cooldownRemainingMs = lastRunAt > 0 ? Math.max(0, lastRunAt + minIntervalMs - nowMs) : 0;
@@ -3989,13 +4222,18 @@
                 "div",
                 { className: "lmm-doctor-row" },
                 h("h2", { className: "lmm-section-title" }, msg.logsSectionConsolidator),
-                c
-                  ? h(
-                      "span",
-                      { className: `lmm-pill ${c.auto_enabled ? "lmm-pill-ok" : "lmm-pill-warn"}` },
-                      c.auto_enabled ? msg.autoActiveBadge : msg.autoDisabledBadge,
-                    )
-                  : null,
+                h(
+                  "div",
+                  { className: "lmm-doctor-header-right" },
+                  c
+                    ? h(
+                        "span",
+                        { className: `lmm-pill ${c.auto_enabled ? "lmm-pill-ok" : "lmm-pill-warn"}` },
+                        c.auto_enabled ? msg.autoActiveBadge : msg.autoDisabledBadge,
+                      )
+                    : null,
+                  renderRunConsolidationButton("lmm-logs-run-consolidation-btn"),
+                ),
               ),
               c && c.malformed
                 ? h(

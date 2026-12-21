@@ -535,6 +535,7 @@ export class GlobalConsolidator {
   private state: ConsolidatorState;
   private inFlight: Promise<ConsolidatorRunSummary> | null = null;
   private activeController: AbortController | null = null;
+  private activeStartedAt: number | null = null;
 
   constructor(opts: GlobalConsolidatorOptions) {
     this.opts = opts;
@@ -577,6 +578,10 @@ export class GlobalConsolidator {
 
   isRunning(): boolean {
     return this.inFlight !== null;
+  }
+
+  getActiveStartedAt(): number | null {
+    return this.activeStartedAt;
   }
 
   /** Record successful write mutations from Write Extractor and persist state. */
@@ -650,6 +655,7 @@ export class GlobalConsolidator {
 
     const controller = new AbortController();
     this.activeController = controller;
+    this.activeStartedAt = startedAt;
     const onExternalAbort = (): void => {
       if (!controller.signal.aborted) {
         controller.abort(options.signal?.reason ?? new Error("Consolidation aborted"));
@@ -668,6 +674,7 @@ export class GlobalConsolidator {
         options.signal?.removeEventListener("abort", onExternalAbort);
         if (this.inFlight === task) {
           this.inFlight = null;
+          this.activeStartedAt = null;
         }
         if (this.activeController === controller) {
           this.activeController = null;
