@@ -93,25 +93,26 @@ export interface DshManagerFetchRouteDefinition {
   readonly fetch: (request: Request) => Promise<Response>;
 }
 
-export interface DshManagerPeerAdmission {
-  readonly peer?: { readonly principal?: { readonly kind?: string } } | null;
-  readonly rejection?: number | null;
-  readonly ok?: boolean;
-  readonly admitted?: boolean;
-}
-
+/**
+ * Minimal DSH 0.2.3-alpha.4 `ctx.connection` surface consumed by exact Fetch routes.
+ *
+ * Verified DSH gateway auth contract (`@deepseek-ai/dsh-client-connection` +
+ * `@deepseek-ai/dsh-host-webserver`):
+ * - `dsh-client-connection/src/index.ts` mounts `/api` on `webServer` with `auth: 'required'`.
+ * - `dsh-host-webserver/src/index.ts` (`authorize`) invokes `'webserver/authorize'` before
+ *   dispatch; `HostConnectionService` enforces the Host/Origin/`Sec-Fetch-Site` trust fence
+ *   (403) and registered credential verifiers such as `dsh-host-authentication-token` (401/503).
+ * - `HostConnectionService.createSharedFetchHandler` (`rpc-host.ts`) enforces
+ *   `peer.principal.kind === 'owner'` (403 otherwise) before invoking `route.fetch(request)`.
+ * - Route handlers must NOT call `conn.admit(request)`: on DSH's Cordis `HostConnectionService`
+ *   proxy, `admit()` reads sub-service `connection.authentication` and throws
+ *   `cannot get property "connection.authentication" without inject` when the plugin injects only
+ *   `["connection"]`, and re-checking HTTP headers breaks non-HTTP carriers.
+ */
 export interface DshManagerConnectionLike {
   readonly fetch?: {
     register(route: DshManagerFetchRouteDefinition): (() => void | Promise<void>) | void;
   };
-  admit?: (
-    request: Request,
-  ) =>
-    | DshManagerPeerAdmission
-    | boolean
-    | null
-    | undefined
-    | Promise<DshManagerPeerAdmission | boolean | null | undefined>;
 }
 
 export interface DshManagerContextLike {
@@ -371,70 +372,6 @@ function resolveMemoryIdFromQueryAndBody(
   return { ok: true, id };
 }
 
-async function enforceAdmit(
-  conn: DshManagerConnectionLike,
-  request: Request,
-): Promise<Response | null> {
-  if (typeof conn.admit !== "function") {
-    return jsonResponse(401, {
-      ok: false,
-      error: "UNAUTHORIZED",
-      message: "Authentication required",
-    });
-  }
-  let admission: unknown;
-  try {
-    admission = await conn.admit(request);
-  } catch {
-    return jsonResponse(401, {
-      ok: false,
-      error: "UNAUTHORIZED",
-      message: "Unauthorized",
-    });
-  }
-  if (!admission) {
-    return jsonResponse(401, {
-      ok: false,
-      error: "UNAUTHORIZED",
-      message: "Unauthorized",
-    });
-  }
-  if (typeof admission === "object") {
-    const rec = admission as DshManagerPeerAdmission;
-    if (rec.rejection !== undefined && rec.rejection !== null) {
-      return jsonResponse(401, {
-        ok: false,
-        error: "UNAUTHORIZED",
-        message: "Unauthorized",
-      });
-    }
-    if (rec.ok === false || rec.admitted === false) {
-      return jsonResponse(401, {
-        ok: false,
-        error: "UNAUTHORIZED",
-        message: "Unauthorized",
-      });
-    }
-    if ("peer" in rec) {
-      if (!rec.peer) {
-        return jsonResponse(401, {
-          ok: false,
-          error: "UNAUTHORIZED",
-          message: "Unauthorized",
-        });
-      }
-      if (rec.peer.principal?.kind !== undefined && rec.peer.principal.kind !== "owner") {
-        return jsonResponse(403, {
-          ok: false,
-          error: "FORBIDDEN",
-          message: "Owner access required",
-        });
-      }
-    }
-  }
-  return null;
-}
-
 export class LiteMemManagerHost {
   readonly config: LiteMemManagerConfig;
   private readonly ctx: DshManagerContextLike;
@@ -468,48 +405,51 @@ export class LiteMemManagerHost {
       if (!conn?.fetch || typeof conn.fetch.register !== "function") return undefined;
       cleanupRoutes();
 
+      // DSH's `/api` carrier (`dsh-client-connection` + `dsh-host-webserver`) pre-enforces
+      // Host/Origin/`Sec-Fetch-Site` trust (403), browser-session authentication (401/503),
+      // and owner-only principal checks (403) before dispatching any `conn.fetch.register` route.
       const routes: DshManagerFetchRouteDefinition[] = [
         {
           path: MANAGER_HEALTH_PATH,
           methods: ["GET"],
           requestBody: "buffered",
-          fetch: (req) => this.handleHealth(conn, req),
+          fetch: (req) => this.handleHealth(req),
         },
         {
           path: MANAGER_DOCTOR_PATH,
           methods: ["GET"],
           requestBody: "buffered",
-          fetch: (req) => this.handleDoctor(conn, req),
+          fetch: (req) => this.handleDoctor(req),
         },
         {
           path: MANAGER_MEMORIES_PATH,
           methods: ["GET", "POST"],
           requestBody: "buffered",
-          fetch: (req) => this.handleMemories(conn, req),
+          fetch: (req) => this.handleMemories(req),
         },
         {
           path: MANAGER_SEARCH_PATH,
           methods: ["POST"],
           requestBody: "buffered",
-          fetch: (req) => this.handleSearch(conn, req),
+          fetch: (req) => this.handleSearch(req),
         },
         {
           path: MANAGER_MEMORY_PATH,
           methods: ["GET", "PATCH", "DELETE"],
           requestBody: "buffered",
-          fetch: (req) => this.handleMemoryItem(conn, req),
+          fetch: (req) => this.handleMemoryItem(req),
         },
         {
           path: MANAGER_MEMORY_RESTORE_PATH,
           methods: ["POST"],
           requestBody: "buffered",
-          fetch: (req) => this.handleMemoryRestore(conn, req),
+          fetch: (req) => this.handleMemoryRestore(req),
         },
         {
           path: MANAGER_REVISIONS_PATH,
           methods: ["GET"],
           requestBody: "buffered",
-          fetch: (req) => this.handleRevisions(conn, req),
+          fetch: (req) => this.handleRevisions(req),
         },
       ];
 
@@ -653,10 +593,7 @@ export class LiteMemManagerHost {
     }
   }
 
-  private async handleHealth(conn: DshManagerConnectionLike, request: Request): Promise<Response> {
-    const authErr = await enforceAdmit(conn, request);
-    if (authErr) return authErr;
-
+  private async handleHealth(request: Request): Promise<Response> {
     const method = (request.method || "GET").toUpperCase();
     if (method !== "GET") {
       return methodNotAllowedResponse("GET");
@@ -664,10 +601,7 @@ export class LiteMemManagerHost {
     return this.proxyUpstream("GET", "/v1/health", { signal: request.signal });
   }
 
-  private async handleDoctor(conn: DshManagerConnectionLike, request: Request): Promise<Response> {
-    const authErr = await enforceAdmit(conn, request);
-    if (authErr) return authErr;
-
+  private async handleDoctor(request: Request): Promise<Response> {
     const method = (request.method || "GET").toUpperCase();
     if (method !== "GET") {
       return methodNotAllowedResponse("GET");
@@ -692,13 +626,7 @@ export class LiteMemManagerHost {
     return this.proxyUpstream("GET", `/v1/doctor${querySuffix}`, { signal: request.signal });
   }
 
-  private async handleMemories(
-    conn: DshManagerConnectionLike,
-    request: Request,
-  ): Promise<Response> {
-    const authErr = await enforceAdmit(conn, request);
-    if (authErr) return authErr;
-
+  private async handleMemories(request: Request): Promise<Response> {
     const method = (request.method || "GET").toUpperCase();
     if (method !== "GET" && method !== "POST") {
       return methodNotAllowedResponse("GET, POST");
@@ -884,10 +812,7 @@ export class LiteMemManagerHost {
     });
   }
 
-  private async handleSearch(conn: DshManagerConnectionLike, request: Request): Promise<Response> {
-    const authErr = await enforceAdmit(conn, request);
-    if (authErr) return authErr;
-
+  private async handleSearch(request: Request): Promise<Response> {
     const method = (request.method || "GET").toUpperCase();
     if (method !== "POST") {
       return methodNotAllowedResponse("POST");
@@ -948,13 +873,7 @@ export class LiteMemManagerHost {
     });
   }
 
-  private async handleMemoryItem(
-    conn: DshManagerConnectionLike,
-    request: Request,
-  ): Promise<Response> {
-    const authErr = await enforceAdmit(conn, request);
-    if (authErr) return authErr;
-
+  private async handleMemoryItem(request: Request): Promise<Response> {
     const method = (request.method || "GET").toUpperCase();
     if (method !== "GET" && method !== "PATCH" && method !== "DELETE") {
       return methodNotAllowedResponse("GET, PATCH, DELETE");
@@ -1060,13 +979,7 @@ export class LiteMemManagerHost {
     });
   }
 
-  private async handleMemoryRestore(
-    conn: DshManagerConnectionLike,
-    request: Request,
-  ): Promise<Response> {
-    const authErr = await enforceAdmit(conn, request);
-    if (authErr) return authErr;
-
+  private async handleMemoryRestore(request: Request): Promise<Response> {
     const method = (request.method || "GET").toUpperCase();
     if (method !== "POST") {
       return methodNotAllowedResponse("POST");
@@ -1102,13 +1015,7 @@ export class LiteMemManagerHost {
     });
   }
 
-  private async handleRevisions(
-    conn: DshManagerConnectionLike,
-    request: Request,
-  ): Promise<Response> {
-    const authErr = await enforceAdmit(conn, request);
-    if (authErr) return authErr;
-
+  private async handleRevisions(request: Request): Promise<Response> {
     const method = (request.method || "GET").toUpperCase();
     if (method !== "GET") {
       return methodNotAllowedResponse("GET");

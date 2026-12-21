@@ -29,13 +29,14 @@ const MANAGER_DIR = path.resolve(import.meta.dirname, "..");
 // ---------------------------------------------------------------------------
 
 function createMockManagerContext(options: {
-  admitMode?: "owner" | "reject-401" | "false" | "guest" | "missing";
+  hostShape?: "dsh-cordis-proxy" | "fetch-only";
   useCordisInject?: boolean;
 } = {}) {
   const routes = new Map<string, DshManagerFetchRouteDefinition>();
   let disposedRouteCount = 0;
+  let admitCallCount = 0;
   let effectCleanup: (() => void | Promise<void>) | undefined;
-  let currentAdmitMode = options.admitMode ?? "owner";
+  const hostShape = options.hostShape ?? "dsh-cordis-proxy";
 
   const connection: any = {
     fetch: {
@@ -49,18 +50,15 @@ function createMockManagerContext(options: {
     },
   };
 
-  if (currentAdmitMode !== "missing") {
+  if (hostShape === "dsh-cordis-proxy") {
+    // Matches real DSH 0.2.3-alpha.4 Cordis HostConnectionService proxy:
+    // `conn.admit` exists on the service, but calling it from a plugin that only
+    // injects `["connection"]` throws because `this.authentication` is the
+    // `connection.authentication` Cordis sub-service. DSH's `/api` carrier
+    // already enforces trust + auth + owner-only admission before `route.fetch`.
     connection.admit = (_req: Request) => {
-      if (currentAdmitMode === "owner") {
-        return { peer: { principal: { kind: "owner" } } };
-      }
-      if (currentAdmitMode === "guest") {
-        return { peer: { principal: { kind: "guest" } } };
-      }
-      if (currentAdmitMode === "false") {
-        return false;
-      }
-      return { rejection: 401 };
+      admitCallCount++;
+      throw new Error('cannot get property "connection.authentication" without inject');
     };
   }
 
@@ -112,7 +110,7 @@ function createMockManagerContext(options: {
   ): Promise<{ status: number; headers: Headers; data: any }> {
     const route = routes.get(routePath);
     assert.ok(route, `Route ${routePath} should be registered`);
-    const url = `http://127.0.0.1:3000${routePath}${init.query ? `?${init.query}` : ""}`;
+    const url = `http://dsh.internal${routePath}${init.query ? `?${init.query}` : ""}`;
     const method = init.method ?? "GET";
     const hasBody = init.body !== undefined || init.rawBody !== undefined;
     const req = new Request(url, {
@@ -134,9 +132,7 @@ function createMockManagerContext(options: {
     routes,
     dispatch,
     forbiddenTouches,
-    setAdmitMode(mode: "owner" | "reject-401" | "false" | "guest") {
-      currentAdmitMode = mode;
-    },
+    getAdmitCallCount: () => admitCallCount,
     getDisposedRouteCount: () => disposedRouteCount,
     runEffectCleanup: () => effectCleanup?.(),
   };
@@ -446,12 +442,12 @@ describe("@local/dsh-litemem-manager: strict decoupling & bundle manifest", () =
 // ---------------------------------------------------------------------------
 
 describe("@local/dsh-litemem-manager: Host HTTP proxy routes end-to-end", () => {
-  it("enforces ctx.connection.admit 401/403 and 405 method guards on EVERY route and proxies full CRUD/search/restore/revisions/doctor", async () => {
+  it("aligns with DSH 0.2.3-alpha.4 conn.fetch.register gateway auth (never calls conn.admit), enforces 405 guards on EVERY route, and proxies full CRUD/search/restore/revisions/doctor", async () => {
     const store = new MemoryStore({
       config: { dbPath: ":memory:", embedding: { enabled: false } },
     });
     const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
-    const harness = createMockManagerContext({ admitMode: "reject-401", useCordisInject: true });
+    const harness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
     const host = apply(harness.ctx, { baseUrl: srv.url });
 
     try {
@@ -465,32 +461,55 @@ describe("@local/dsh-litemem-manager: Host HTTP proxy routes end-to-end", () => 
         { path: MANAGER_REVISIONS_PATH, validMethod: "GET", wrongMethod: "POST", allow: "GET" },
       ];
 
-      // 1. Auth 401 guard on EVERY route (rejection: 401 and boolean false)
+      // 1. Verify route registration contract matches DSH `/api` exact-route gateway
       for (const r of allRoutes) {
-        harness.setAdmitMode("reject-401");
-        const res1 = await harness.dispatch(r.path, { method: r.validMethod });
-        assert.equal(res1.status, 401, `Expected 401 on ${r.path} (rejection: 401)`);
-
-        harness.setAdmitMode("false");
-        const res2 = await harness.dispatch(r.path, { method: r.validMethod });
-        assert.equal(res2.status, 401, `Expected 401 on ${r.path} (admit=false)`);
-
-        harness.setAdmitMode("guest");
-        const res3 = await harness.dispatch(r.path, { method: r.validMethod });
-        assert.equal(res3.status, 403, `Expected 403 on ${r.path} for non-owner peer`);
+        const reg = harness.routes.get(r.path);
+        assert.ok(reg, `Route ${r.path} must be registered`);
+        assert.equal(reg.path.startsWith("/api/"), true, `Route ${r.path} must sit under /api/`);
+        assert.equal(reg.requestBody, "buffered");
+        assert.equal(new Set(reg.methods).size, reg.methods.length, `Route ${r.path} must not duplicate methods`);
       }
 
-      // Missing admit verifier also fails closed with 401
-      const missingAdmitHarness = createMockManagerContext({ admitMode: "missing" });
-      const missingHost = apply(missingAdmitHarness.ctx, { baseUrl: srv.url });
-      const unverifiedRes = await missingAdmitHarness.dispatch(MANAGER_HEALTH_PATH, { method: "GET" });
-      assert.equal(unverifiedRes.status, 401);
-      missingHost.dispose();
+      // 1b. Minimal fetch-only host (where conn.admit is absent) succeeds on GET and mutation routes
+      const fetchOnlyHarness = createMockManagerContext({ hostShape: "fetch-only" });
+      const fetchOnlyHost = apply(fetchOnlyHarness.ctx, { baseUrl: srv.url });
+      try {
+        const foHealth = await fetchOnlyHarness.dispatch(MANAGER_HEALTH_PATH, { method: "GET" });
+        assert.equal(foHealth.status, 200);
+        assert.equal(foHealth.data.status, "ok");
 
-      // Switch to admitted owner
-      harness.setAdmitMode("owner");
+        const foCreate = await fetchOnlyHarness.dispatch(MANAGER_MEMORIES_PATH, {
+          method: "POST",
+          body: {
+            kind: "fact",
+            scope: "global",
+            title: "Fetch-only host probe",
+            content: "Created on minimal conn.fetch.register host without conn.admit.",
+            force: true,
+          },
+        });
+        assert.equal(foCreate.status, 200);
+        const foId = foCreate.data.memory.id as string;
+        const foUpdatedAt = foCreate.data.memory.updated_at as number;
 
-      // 2. 405 Method Not Allowed on EVERY route
+        const foPatch = await fetchOnlyHarness.dispatch(MANAGER_MEMORY_PATH, {
+          method: "PATCH",
+          query: `id=${encodeURIComponent(foId)}`,
+          body: { title: "Fetch-only host probe v2", expected_updated_at: foUpdatedAt },
+        });
+        assert.equal(foPatch.status, 200);
+
+        const foDelete = await fetchOnlyHarness.dispatch(MANAGER_MEMORY_PATH, {
+          method: "DELETE",
+          query: `id=${encodeURIComponent(foId)}`,
+          body: { expected_updated_at: foPatch.data.memory.updated_at },
+        });
+        assert.equal(foDelete.status, 200);
+      } finally {
+        fetchOnlyHost.dispose();
+      }
+
+      // 2. 405 Method Not Allowed on EVERY route (on DSH Cordis proxy host where conn.admit throws)
       for (const r of allRoutes) {
         const res = await harness.dispatch(r.path, { method: r.wrongMethod });
         assert.equal(res.status, 405, `Expected 405 on ${r.wrongMethod} ${r.path}`);
@@ -647,6 +666,9 @@ describe("@local/dsh-litemem-manager: Host HTTP proxy routes end-to-end", () => 
       const doctorRes = await harness.dispatch(MANAGER_DOCTOR_PATH);
       assert.equal(doctorRes.status, 200);
       assert.equal(doctorRes.data.summary.total_active, 1);
+
+      // 13. Confirm route handlers NEVER called conn.admit() on DSH's Cordis proxy
+      assert.equal(harness.getAdmitCallCount(), 0);
     } finally {
       host.dispose();
       await srv.close();
@@ -761,7 +783,7 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       embeddingProvider: createDeterministicEmbeddingProvider(),
     });
     const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
-    const hostHarness = createMockManagerContext({ admitMode: "owner", useCordisInject: true });
+    const hostHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
     const host = apply(hostHarness.ctx, { baseUrl: srv.url });
 
     // Seed an active skill (long SOP so search returns summary mode!) + preference + stale dead-path fact
@@ -1061,7 +1083,7 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       embeddingProvider: createDeterministicEmbeddingProvider(),
     });
     const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
-    const hostHarness = createMockManagerContext({ admitMode: "owner", useCordisInject: true });
+    const hostHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
     const host = apply(hostHarness.ctx, { baseUrl: srv.url });
 
     const fullSop = [
