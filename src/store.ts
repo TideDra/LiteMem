@@ -11,7 +11,9 @@ import {
   float32ToBlob,
   formatEmbeddingInput,
   formatQueryForEmbedding,
+  normalizeVector,
   OpenAIEmbeddingClient,
+  type EmbedOptions,
   type EmbeddingProvider,
 } from "./embedding.ts";
 
@@ -29,7 +31,10 @@ import {
   DEFAULT_DOCTOR_COOLDOWN_TTL_MS,
   DOCTOR_COOLDOWN_CATEGORIES,
   DOCTOR_COOLDOWN_SOURCES,
+  EMBED_MODES,
   MAX_DOCTOR_COOLDOWN_TTL_MS,
+  MAX_EMBED_TEXT_CHARS,
+  MAX_EMBED_TEXTS_PER_REQUEST,
   MEMORY_KINDS,
   MEMORY_LIST_SORTS,
   MEMORY_LIST_STATUSES,
@@ -55,6 +60,9 @@ import {
   type DoctorReport,
   type DoctorSkillPromotionCluster,
   type DoctorSuppressedCandidate,
+  type EmbedMode,
+  type EmbedTextsParams,
+  type EmbedTextsResult,
   type HealthResponse,
   type ListMemoriesPageParams,
   type ListMemoriesPageResponse,
@@ -1245,6 +1253,169 @@ export class MemoryStore {
         clearTimeout(timer);
       }
     }
+  }
+
+  /**
+   * Stateless embedding endpoint backing `POST /v1/embed`.
+   * Reuses this MemoryStore's configured EmbeddingProvider and asymmetric
+   * `queryInstruction` without touching `memory.sqlite`.
+   */
+  async embedTexts(
+    params: EmbedTextsParams,
+    options?: EmbedOptions,
+  ): Promise<EmbedTextsResult> {
+    if (!params || typeof params !== "object" || Array.isArray(params)) {
+      throw new LiteMemError("VALIDATION_ERROR", "Expected JSON object body with texts array", 400);
+    }
+
+    const rawTexts = (params as { texts?: unknown }).texts;
+    if (!Array.isArray(rawTexts)) {
+      throw new LiteMemError(
+        "VALIDATION_ERROR",
+        'Field "texts" must be a non-empty array of strings',
+        400,
+      );
+    }
+    if (rawTexts.length < 1 || rawTexts.length > MAX_EMBED_TEXTS_PER_REQUEST) {
+      throw new LiteMemError(
+        "VALIDATION_ERROR",
+        `Field "texts" must contain between 1 and ${MAX_EMBED_TEXTS_PER_REQUEST} items (got ${rawTexts.length})`,
+        400,
+      );
+    }
+
+    const validatedTexts: string[] = [];
+    for (let i = 0; i < rawTexts.length; i++) {
+      const item = rawTexts[i];
+      if (typeof item !== "string") {
+        throw new LiteMemError("VALIDATION_ERROR", `Field "texts[${i}]" must be a string`, 400);
+      }
+      if (item.trim().length === 0) {
+        throw new LiteMemError(
+          "VALIDATION_ERROR",
+          `Field "texts[${i}]" must be a non-empty string`,
+          400,
+        );
+      }
+      if (item.length > MAX_EMBED_TEXT_CHARS) {
+        throw new LiteMemError(
+          "VALIDATION_ERROR",
+          `Field "texts[${i}]" exceeds maximum length of ${MAX_EMBED_TEXT_CHARS} characters`,
+          400,
+        );
+      }
+      validatedTexts.push(item);
+    }
+
+    const rawMode = (params as { mode?: unknown }).mode;
+    let mode: EmbedMode = "document";
+    if (rawMode !== undefined) {
+      if (
+        typeof rawMode !== "string" ||
+        !(EMBED_MODES as readonly string[]).includes(rawMode)
+      ) {
+        const modeLabel =
+          typeof rawMode === "string"
+            ? JSON.stringify(rawMode)
+            : rawMode === null
+              ? "null"
+              : typeof rawMode;
+        throw new LiteMemError(
+          "VALIDATION_ERROR",
+          `Invalid mode ${modeLabel}. Expected one of: ${EMBED_MODES.join(", ")}`,
+          400,
+        );
+      }
+      mode = rawMode as EmbedMode;
+    }
+
+    if (!this.embeddingProvider.enabled) {
+      throw new LiteMemError(
+        "EMBEDDING_DISABLED",
+        "Embedding provider is not configured or disabled",
+        503,
+      );
+    }
+
+    const prepared =
+      mode === "query"
+        ? validatedTexts.map((text) =>
+            formatQueryForEmbedding(text, this.config.embedding.queryInstruction),
+          )
+        : validatedTexts;
+
+    let rawVectors: Float32Array[];
+    try {
+      rawVectors = await this.embeddingProvider.embed(prepared, options);
+    } catch (err) {
+      if (err instanceof LiteMemError) {
+        throw err;
+      }
+      let message: string;
+      if (err instanceof Error) {
+        message = err.message;
+      } else {
+        try {
+          message = String(err);
+        } catch {
+          message = "Upstream embedding provider error";
+        }
+      }
+      throw new LiteMemError("EMBEDDING_ERROR", message, 502);
+    }
+
+    if (!Array.isArray(rawVectors) || rawVectors.length !== validatedTexts.length) {
+      throw new LiteMemError(
+        "EMBEDDING_ERROR",
+        `Embedding provider returned ${Array.isArray(rawVectors) ? rawVectors.length : 0} vectors for ${validatedTexts.length} texts`,
+        502,
+      );
+    }
+
+    let dims = 0;
+    const normalizedVectors: number[][] = [];
+    for (let i = 0; i < rawVectors.length; i++) {
+      const vec = rawVectors[i];
+      if (!vec || typeof vec.length !== "number" || vec.length <= 0) {
+        throw new LiteMemError(
+          "EMBEDDING_ERROR",
+          `Embedding provider returned empty vector at index ${i}`,
+          502,
+        );
+      }
+      if (i === 0) {
+        dims = vec.length;
+      } else if (vec.length !== dims) {
+        throw new LiteMemError(
+          "EMBEDDING_ERROR",
+          `Embedding vector dimension mismatch at index ${i}: expected ${dims}, got ${vec.length}`,
+          502,
+        );
+      }
+
+      let sumSq = 0;
+      for (let j = 0; j < vec.length; j++) {
+        const v = vec[j]!;
+        if (typeof v !== "number" || !Number.isFinite(v)) {
+          throw new LiteMemError(
+            "EMBEDDING_ERROR",
+            `Embedding vector contains non-finite value at index ${i}[${j}]`,
+            502,
+          );
+        }
+        sumSq += v * v;
+      }
+
+      const finalVec =
+        sumSq > 0 && Math.abs(sumSq - 1) > 1e-4 ? normalizeVector(vec) : vec;
+      normalizedVectors.push(Array.from(finalVec));
+    }
+
+    return {
+      model: this.embeddingProvider.model,
+      dims,
+      vectors: normalizedVectors,
+    };
   }
 
   private insertFtsRow(mem: {

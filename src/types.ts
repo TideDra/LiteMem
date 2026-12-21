@@ -41,6 +41,22 @@ export const RECENT_REVISION_SOURCES: readonly RecentRevisionSourceFilter[] = [
   "manager",
 ] as const;
 
+export const EMBED_MODES = ["document", "query"] as const;
+export type EmbedMode = (typeof EMBED_MODES)[number];
+export const MAX_EMBED_TEXTS_PER_REQUEST = 32;
+export const MAX_EMBED_TEXT_CHARS = 8192;
+
+export interface EmbedTextsParams {
+  texts: string[];
+  mode?: EmbedMode;
+}
+
+export interface EmbedTextsResult {
+  model: string;
+  dims: number;
+  vectors: number[][];
+}
+
 export interface MemoryRecord {
   id: string;
   kind: MemoryKind;

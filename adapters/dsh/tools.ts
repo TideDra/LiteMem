@@ -261,13 +261,13 @@ export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = buildUnifiedT
 export const SESSION_SEARCH_TOOL_SCHEMA: DshToolSchema = {
   name: SESSION_SEARCH_TOOL_NAME,
   description:
-    "Search, scroll, read, or browse past DSH session transcripts (read-only local FTS5 cache). " +
+    "Search, scroll, read, or browse past DSH session transcripts (read-only local hybrid BM25 + semantic cache). " +
     "Shapes inferred from args: query -> Discovery; session_id + around_seq/around_message_id -> Scroll; " +
     "session_id -> Read; neither -> Browse recent sessions.",
   parameters: {
     type: "object",
     properties: {
-      query: { type: "string", description: "FTS5 search query (Discovery shape)." },
+      query: { type: "string", description: "Hybrid BM25 + semantic search query (Discovery shape)." },
       session_id: {
         type: "string",
         description: "Target session ID (Read/Scroll, or scope Discovery to one session).",

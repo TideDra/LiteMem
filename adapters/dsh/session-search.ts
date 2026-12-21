@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -5,6 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { StringDecoder } from "node:string_decoder";
 import zlib from "node:zlib";
+import { blobToFloat32, float32ToBlob, normalizeVector } from "../../src/embedding.ts";
 import {
   buildFtsQuery,
   extractQuerySegments,
@@ -12,11 +14,29 @@ import {
 } from "../../src/tokenizer.ts";
 import { estimateShadowTextTokens } from "./shadow-session.ts";
 
-export const SESSION_SEARCH_SCHEMA_VERSION = 1;
+export const SESSION_SEARCH_SCHEMA_VERSION = 2;
 export const DEFAULT_SESSION_SEARCH_MAX_TOKENS = 3500;
 export const MIN_SESSION_SEARCH_MAX_TOKENS = 200;
 export const MAX_SESSION_SEARCH_MAX_TOKENS = 16000;
 export const DEFAULT_SESSION_SEARCH_SYNC_BUDGET_MS = 2500;
+
+export const MAX_SEMANTIC_CHUNK_CHARS = 1400;
+export const MAX_COMPACTION_CHUNKS_PER_EVENT = 24;
+export const MAX_COMPACTION_CHUNKS_PER_SESSION = 64;
+export const MIN_SEMANTIC_SIMILARITY = 0.42;
+
+const DEFAULT_EMBEDDING_BATCH_SIZE = 8;
+const MAX_EMBEDDING_BATCH_SIZE = 32;
+const DEFAULT_EMBEDDING_BACKFILL_THROTTLE_MS = 150;
+const DEFAULT_QUERY_EMBEDDING_TIMEOUT_MS = 1200;
+const EMBEDDER_UNAVAILABLE_COOLDOWN_MS = 60_000;
+const HYBRID_RRF_K = 60;
+
+const ROLE_MASK_USER = 1;
+const ROLE_MASK_ASSISTANT = 2;
+const MAX_TURN_TITLE_PREFIX_CHARS = 72;
+const MAX_TURN_USER_CHARS = 450;
+const MAX_TURN_ASSISTANT_CHARS = 850;
 
 const DEFAULT_DISCOVERY_LIMIT = 3;
 const MAX_DISCOVERY_LIMIT = 8;
@@ -52,7 +72,8 @@ CREATE TABLE IF NOT EXISTS indexed_sessions (
   updated_at INTEGER NOT NULL DEFAULT 0,
   message_count INTEGER NOT NULL DEFAULT 0,
   preview TEXT NOT NULL DEFAULT '',
-  content_indexed INTEGER NOT NULL DEFAULT 1
+  content_indexed INTEGER NOT NULL DEFAULT 1,
+  compaction_indexed INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_indexed_sessions_updated
@@ -87,11 +108,74 @@ CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts USING fts5(
   content,
   tokenize = 'unicode61 remove_diacritics 2'
 );
+
+CREATE TABLE IF NOT EXISTS session_semantic_chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL REFERENCES indexed_sessions(session_id) ON DELETE CASCADE,
+  chunk_kind TEXT NOT NULL CHECK (chunk_kind IN ('turn', 'compaction')),
+  chunk_index INTEGER NOT NULL,
+  anchor_seq INTEGER NOT NULL,
+  turn INTEGER NOT NULL DEFAULT 0,
+  timestamp INTEGER NOT NULL DEFAULT 0,
+  roles_mask INTEGER NOT NULL DEFAULT 0,
+  content TEXT NOT NULL,
+  content_hash TEXT NOT NULL,
+  UNIQUE(session_id, chunk_kind, chunk_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_semantic_chunks_session
+  ON session_semantic_chunks (session_id, anchor_seq);
+
+CREATE TABLE IF NOT EXISTS session_chunk_embeddings (
+  chunk_id INTEGER PRIMARY KEY REFERENCES session_semantic_chunks(id) ON DELETE CASCADE,
+  model TEXT NOT NULL,
+  dims INTEGER NOT NULL,
+  vector BLOB NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_chunk_embeddings_model
+  ON session_chunk_embeddings (model);
 `;
 
 export type SessionMessageRole = "user" | "assistant" | "tool";
 export type SessionSearchDetail = "auto" | "full" | "compact";
 export type SessionSearchShape = "discovery" | "scroll" | "read" | "browse";
+export type SessionSearchMode = "hybrid" | "bm25";
+export type SessionSearchMatchChannel = "bm25" | "vector";
+export type SessionSemanticChunkKind = "turn" | "compaction";
+
+export interface SessionSearchEmbedResult {
+  model: string;
+  dims: number;
+  vectors: Float32Array[];
+}
+
+export interface SessionSearchEmbedder {
+  embed(
+    texts: string[],
+    mode: "document" | "query",
+    options?: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<SessionSearchEmbedResult | null>;
+}
+
+export interface EmbedPendingChunksResult {
+  embedded: number;
+  batches: number;
+  remaining: number;
+  unavailable: boolean;
+}
+
+export interface SessionSemanticChunkInput {
+  chunkKind: SessionSemanticChunkKind;
+  chunkIndex: number;
+  anchorSeq: number;
+  turn: number;
+  timestamp: number;
+  rolesMask: number;
+  content: string;
+  contentHash: string;
+}
 
 export interface SessionSearchParams {
   query?: string;
@@ -114,6 +198,8 @@ export interface SessionSearchIndexStatus {
   indexed_sessions: number;
   pending_sessions: number;
   syncing: boolean;
+  embedded_chunks?: number;
+  pending_embeddings?: number;
 }
 
 export interface SessionSearchMessageView {
@@ -150,6 +236,7 @@ export interface SessionSearchDiscoveryItem {
   updated_at: number;
   message_count: number;
   score: number;
+  match_channels?: SessionSearchMatchChannel[];
   detail: "full" | "compact";
   snippet: string;
   anchor_seq: number;
@@ -162,6 +249,7 @@ export interface SessionSearchDiscoveryItem {
 
 export interface SessionSearchDiscoveryResponse {
   shape: "discovery";
+  search_mode: SessionSearchMode;
   query: string;
   results: SessionSearchDiscoveryItem[];
   estimated_tokens: number;
@@ -221,6 +309,11 @@ export interface SessionSearchIndexOptions {
   defaultMaxTokens?: number;
   syncBudgetMs?: number;
   log?: (message: string) => void;
+  embedder?: SessionSearchEmbedder;
+  embeddingBatchSize?: number;
+  embeddingBackfillThrottleMs?: number;
+  queryEmbeddingTimeoutMs?: number;
+  enableBackgroundEmbeddingBackfill?: boolean;
 }
 
 export function resolveDefaultSessionSearchDbPath(
@@ -444,23 +537,422 @@ interface ParsedSessionMessage {
   rawLength: number;
 }
 
+export interface ParsedCompactionEvent {
+  anchorSeq: number;
+  turn: number;
+  timestamp: number;
+  summaryText: string;
+}
+
 type ParseArchiveResult =
   | {
       ok: true;
       skippedSubagent: true;
       meta: ParsedSessionMeta;
       messages: [];
+      compactionEvents: [];
     }
   | {
       ok: true;
       skippedSubagent: false;
       meta: ParsedSessionMeta;
       messages: ParsedSessionMessage[];
+      compactionEvents: ParsedCompactionEvent[];
     }
   | {
       ok: false;
       error: string;
     };
+
+// ---------------------------------------------------------------------------
+// Redacted Semantic Chunk Builders (Turn & Compaction Summary)
+// ---------------------------------------------------------------------------
+
+function sha256Hex(text: string): string {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function truncateChunkText(text: string, maxChars: number): string {
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (normalized.length <= maxChars) return normalized;
+  if (maxChars <= 3) {
+    return normalized.slice(0, adjustSurrogateEnd(normalized, Math.max(0, maxChars)));
+  }
+  const budget = maxChars - 3;
+  const rawCut = adjustSurrogateEnd(normalized, budget);
+  const slice = normalized.slice(0, rawCut);
+  const minBoundary = Math.floor(budget * 0.78);
+  const boundary = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf(" "));
+  const end = boundary >= minBoundary ? adjustSurrogateEnd(normalized, boundary) : rawCut;
+  return `${normalized.slice(0, end).trimEnd()}...`;
+}
+
+export function buildTurnSemanticChunks(
+  sessionTitle: string,
+  messages: ReadonlyArray<{
+    seq: number;
+    turn: number;
+    role: SessionMessageRole;
+    timestamp: number;
+    content: string;
+  }>,
+  maxChars: number = MAX_SEMANTIC_CHUNK_CHARS,
+): SessionSemanticChunkInput[] {
+  const effectiveMax = Math.max(120, Math.min(MAX_SEMANTIC_CHUNK_CHARS, Math.floor(maxChars)));
+  const cleanTitle = collapseSingleLine(redactSecrets(sessionTitle), MAX_TURN_TITLE_PREFIX_CHARS);
+  const titlePrefix = cleanTitle ? `[${cleanTitle}]` : "";
+
+  interface TurnBucket {
+    turn: number;
+    userMsgs: Array<{ seq: number; timestamp: number; content: string }>;
+    assistantMsgs: Array<{ seq: number; timestamp: number; content: string }>;
+  }
+
+  const buckets = new Map<number, TurnBucket>();
+  const orderedTurnKeys: number[] = [];
+
+  for (const m of messages) {
+    if (m.role !== "user" && m.role !== "assistant") continue;
+    const safe = redactSecrets(m.content).trim();
+    if (!safe) continue;
+    let bucket = buckets.get(m.turn);
+    if (!bucket) {
+      bucket = { turn: m.turn, userMsgs: [], assistantMsgs: [] };
+      buckets.set(m.turn, bucket);
+      orderedTurnKeys.push(m.turn);
+    }
+    if (m.role === "user") {
+      bucket.userMsgs.push({ seq: m.seq, timestamp: m.timestamp, content: safe });
+    } else {
+      bucket.assistantMsgs.push({ seq: m.seq, timestamp: m.timestamp, content: safe });
+    }
+  }
+
+  const chunks: SessionSemanticChunkInput[] = [];
+  for (const turnKey of orderedTurnKeys) {
+    const bucket = buckets.get(turnKey)!;
+    const hasUser = bucket.userMsgs.length > 0;
+    const hasAssistant = bucket.assistantMsgs.length > 0;
+    const rolesMask = (hasUser ? ROLE_MASK_USER : 0) | (hasAssistant ? ROLE_MASK_ASSISTANT : 0);
+    if (rolesMask === 0) continue;
+
+    const anchorMsg = hasUser ? bucket.userMsgs[0]! : bucket.assistantMsgs[0]!;
+    let lastTs = anchorMsg.timestamp;
+    for (const u of bucket.userMsgs) {
+      if (u.timestamp > lastTs) lastTs = u.timestamp;
+    }
+    for (const a of bucket.assistantMsgs) {
+      if (a.timestamp > lastTs) lastTs = a.timestamp;
+    }
+
+    const prefixCost = titlePrefix ? titlePrefix.length + 1 : 0;
+    const bodyBudget = Math.max(80, effectiveMax - prefixCost);
+
+    let userCap = MAX_TURN_USER_CHARS;
+    let assistantCap = MAX_TURN_ASSISTANT_CHARS;
+    if (hasUser && !hasAssistant) {
+      userCap = Math.max(60, bodyBudget - 6);
+    } else if (!hasUser && hasAssistant) {
+      assistantCap = Math.max(60, bodyBudget - 11);
+    } else {
+      const overhead = 6 + 1 + 11; // "User: " + "\n" + "Assistant: "
+      const avail = Math.max(60, bodyBudget - overhead);
+      if (userCap + assistantCap > avail) {
+        userCap = Math.max(30, Math.floor(avail * 0.35));
+        assistantCap = Math.max(30, avail - userCap);
+      }
+    }
+
+    let userText = "";
+    if (hasUser) {
+      const combinedUser = bucket.userMsgs.map((u) => u.content).join("\n");
+      userText = truncateChunkText(combinedUser, userCap);
+    }
+
+    let assistantText = "";
+    if (hasAssistant) {
+      // Prefer the concluding non-empty assistant message of the turn; if it is tiny (< 40 chars)
+      // and an earlier assistant message exists in the same turn, prepend the penultimate one.
+      const lastAssistant = bucket.assistantMsgs[bucket.assistantMsgs.length - 1]!;
+      let chosenAssistant = lastAssistant.content;
+      if (bucket.assistantMsgs.length > 1 && chosenAssistant.length < 40) {
+        const prevAssistant = bucket.assistantMsgs[bucket.assistantMsgs.length - 2]!;
+        chosenAssistant = `${prevAssistant.content}\n${chosenAssistant}`;
+      }
+      assistantText = truncateChunkText(chosenAssistant, assistantCap);
+    }
+
+    const parts: string[] = [];
+    if (titlePrefix) parts.push(titlePrefix);
+    if (userText) parts.push(`User: ${userText}`);
+    if (assistantText) parts.push(`Assistant: ${assistantText}`);
+
+    let content = redactSecrets(parts.join("\n"));
+    if (content.length > effectiveMax) {
+      content = redactSecrets(truncateChunkText(content, effectiveMax));
+    }
+    if (!content) continue;
+
+    chunks.push({
+      chunkKind: "turn",
+      chunkIndex: chunks.length,
+      anchorSeq: anchorMsg.seq,
+      turn: bucket.turn,
+      timestamp: anchorMsg.timestamp || lastTs,
+      rolesMask,
+      content,
+      contentHash: sha256Hex(content),
+    });
+  }
+
+  return chunks;
+}
+
+const COMPACTION_WRAPPER_TAG_RE = /<\/?(?:CONTEXT_SUMMARY|summary)\b[^>]*>/gi;
+const COMPACTION_BOILERPLATE_LINE_RE =
+  /^(?:this session is being continued from a previous conversation[^\n]*|the conversation is summarized below:?|here is a summary of the conversation[^\n]*|below is a summary of the conversation[^\n]*|context summary:?|conversation summary:?|summary:?)\s*$/i;
+
+export function cleanCompactionSummaryText(raw: string): string {
+  if (!raw) return "";
+  const unwrapped = raw.replace(COMPACTION_WRAPPER_TAG_RE, "");
+  const lines = unwrapped.replace(/\r\n/g, "\n").split("\n");
+  let start = 0;
+  while (start < lines.length) {
+    const trimmed = lines[start]!.trim();
+    if (trimmed.length === 0 || COMPACTION_BOILERPLATE_LINE_RE.test(trimmed)) {
+      start++;
+      continue;
+    }
+    break;
+  }
+  const stripped = lines.slice(start).join("\n");
+  return redactSecrets(denoiseSessionText(stripped));
+}
+
+function splitLongPiece(text: string, maxChars: number): string[] {
+  const pieces: string[] = [];
+  let rest = text.trim();
+  while (rest.length > maxChars) {
+    const rawCut = adjustSurrogateEnd(rest, maxChars);
+    const slice = rest.slice(0, rawCut);
+    const minCut = Math.floor(maxChars * 0.65);
+    const nlCut = slice.lastIndexOf("\n");
+    const spCut = slice.lastIndexOf(" ");
+    const bestCut = nlCut >= minCut ? nlCut : spCut >= minCut ? spCut : rawCut;
+    const safeCut = Math.max(1, adjustSurrogateEnd(rest, bestCut));
+    const head = rest.slice(0, safeCut).trim();
+    if (head) pieces.push(head);
+    rest = rest.slice(safeCut).trim();
+  }
+  if (rest) pieces.push(rest);
+  return pieces;
+}
+
+export function splitCompactionSummaryIntoChunks(
+  cleanedText: string,
+  maxChars: number = MAX_SEMANTIC_CHUNK_CHARS,
+  maxChunks: number = MAX_COMPACTION_CHUNKS_PER_EVENT,
+): string[] {
+  const safe = redactSecrets(cleanedText).trim();
+  if (!safe || maxChunks <= 0) return [];
+  const effectiveMax = Math.max(120, Math.min(MAX_SEMANTIC_CHUNK_CHARS, Math.floor(maxChars)));
+
+  // 1. Split into markdown heading sections (`^#{1,3}\s+`), respecting fenced code blocks.
+  const sections: Array<{ heading: string; body: string }> = [];
+  const lines = safe.split("\n");
+  let curHeading = "";
+  let curLines: string[] = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  const flushSection = (): void => {
+    const body = curLines.join("\n").trim();
+    if (curHeading || body) {
+      sections.push({ heading: curHeading, body });
+    }
+    curLines = [];
+  };
+
+  for (const line of lines) {
+    const leading = line.replace(/^[ ]{0,3}/, "");
+    if (inFence) {
+      curLines.push(line);
+      if (leading.length >= fenceLen && leading[0] === fenceChar) {
+        let run = 0;
+        while (run < leading.length && leading[run] === fenceChar) run++;
+        if (run >= fenceLen && leading.slice(run).trim().length === 0) {
+          inFence = false;
+          fenceChar = "";
+          fenceLen = 0;
+        }
+      }
+      continue;
+    }
+
+    const backtickFence = /^(`{3,})[^`]*$/.exec(leading);
+    if (backtickFence) {
+      inFence = true;
+      fenceChar = "`";
+      fenceLen = backtickFence[1]!.length;
+      curLines.push(line);
+      continue;
+    }
+    const tildeFence = /^(~{3,})/.exec(leading);
+    if (tildeFence) {
+      inFence = true;
+      fenceChar = "~";
+      fenceLen = tildeFence[1]!.length;
+      curLines.push(line);
+      continue;
+    }
+
+    if (/^#{1,3}[ \t]+\S/.test(leading)) {
+      flushSection();
+      curHeading = truncateChunkText(leading.trim(), Math.min(140, Math.floor(effectiveMax * 0.25)));
+      continue;
+    }
+    curLines.push(line);
+  }
+  flushSection();
+
+  // 2. Pack sections and paragraph splits into chunks <= effectiveMax, prepending active heading on splits.
+  const result: string[] = [];
+  let buffer = "";
+
+  const pushChunk = (rawChunk: string): boolean => {
+    let finalChunk = redactSecrets(rawChunk.trim());
+    if (!finalChunk) return true;
+    if (finalChunk.length > effectiveMax) {
+      finalChunk = redactSecrets(truncateChunkText(finalChunk, effectiveMax));
+    }
+    if (!finalChunk) return true;
+    result.push(finalChunk);
+    return result.length < maxChunks;
+  };
+
+  const flushBuffer = (): boolean => {
+    if (!buffer) return true;
+    const ok = pushChunk(buffer);
+    buffer = "";
+    return ok;
+  };
+
+  for (const sec of sections) {
+    if (result.length >= maxChunks) break;
+    const wholeSection = sec.heading && sec.body
+      ? `${sec.heading}\n${sec.body}`
+      : sec.heading || sec.body;
+    if (!wholeSection) continue;
+
+    // Small section fits into current buffer directly
+    if (buffer && buffer.length + 2 + wholeSection.length <= effectiveMax) {
+      buffer = `${buffer}\n\n${wholeSection}`;
+      continue;
+    }
+
+    // Whole section fits cleanly in its own chunk
+    if (wholeSection.length <= effectiveMax) {
+      if (!flushBuffer()) break;
+      buffer = wholeSection;
+      continue;
+    }
+
+    // Oversized section: flush prior buffer, then split on paragraphs/lines while prepending active heading
+    if (!flushBuffer()) break;
+
+    const headingPrefix = sec.heading ? `${sec.heading}\n` : "";
+    const paraBudget = Math.max(40, effectiveMax - headingPrefix.length);
+    const rawParas = (sec.body || "")
+      .split(/\n{2,}/)
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0);
+
+    const atomicUnits: string[] = [];
+    for (const para of rawParas) {
+      if (para.length <= paraBudget) {
+        atomicUnits.push(para);
+      } else {
+        const subLines = para.split("\n");
+        let lineAcc = "";
+        for (const sl of subLines) {
+          if (!sl.trim()) continue;
+          if (sl.length > paraBudget) {
+            if (lineAcc) {
+              atomicUnits.push(lineAcc);
+              lineAcc = "";
+            }
+            for (const piece of splitLongPiece(sl, paraBudget)) {
+              atomicUnits.push(piece);
+            }
+          } else if (!lineAcc) {
+            lineAcc = sl;
+          } else if (lineAcc.length + 1 + sl.length <= paraBudget) {
+            lineAcc = `${lineAcc}\n${sl}`;
+          } else {
+            atomicUnits.push(lineAcc);
+            lineAcc = sl;
+          }
+        }
+        if (lineAcc) atomicUnits.push(lineAcc);
+      }
+    }
+
+    let secBuf = "";
+    for (const unit of atomicUnits) {
+      if (result.length >= maxChunks) break;
+      if (!secBuf) {
+        secBuf = `${headingPrefix}${unit}`;
+      } else if (secBuf.length + 2 + unit.length <= effectiveMax) {
+        secBuf = `${secBuf}\n\n${unit}`;
+      } else {
+        if (!pushChunk(secBuf)) {
+          secBuf = "";
+          break;
+        }
+        secBuf = `${headingPrefix}${unit}`;
+      }
+    }
+    if (secBuf && result.length < maxChunks) {
+      if (!pushChunk(secBuf)) break;
+    }
+  }
+
+  if (buffer && result.length < maxChunks) {
+    pushChunk(buffer);
+  }
+
+  return result;
+}
+
+export function buildCompactionSemanticChunks(
+  events: readonly ParsedCompactionEvent[],
+  maxChars: number = MAX_SEMANTIC_CHUNK_CHARS,
+): SessionSemanticChunkInput[] {
+  const chunks: SessionSemanticChunkInput[] = [];
+  for (const ev of events) {
+    if (chunks.length >= MAX_COMPACTION_CHUNKS_PER_SESSION) break;
+    const remainingSessionCap = MAX_COMPACTION_CHUNKS_PER_SESSION - chunks.length;
+    const eventCap = Math.min(MAX_COMPACTION_CHUNKS_PER_EVENT, remainingSessionCap);
+    const pieces = splitCompactionSummaryIntoChunks(ev.summaryText, maxChars, eventCap);
+    for (const piece of pieces) {
+      if (chunks.length >= MAX_COMPACTION_CHUNKS_PER_SESSION) break;
+      const safe = redactSecrets(piece);
+      if (!safe) continue;
+      chunks.push({
+        chunkKind: "compaction",
+        chunkIndex: chunks.length,
+        anchorSeq: Math.max(0, ev.anchorSeq),
+        turn: ev.turn,
+        timestamp: ev.timestamp,
+        rolesMask: 0,
+        content: safe,
+        contentHash: sha256Hex(safe),
+      });
+    }
+  }
+  return chunks;
+}
 
 function deriveFallbackSessionId(filePath: string): string {
   const base = path.basename(filePath);
@@ -504,6 +996,7 @@ async function parseSessionArchiveFile(
 
     const callIdToToolName = new Map<string, string>();
     const messages: ParsedSessionMessage[] = [];
+    const compactionEvents: ParsedCompactionEvent[] = [];
 
     const cleanup = (): void => {
       options.signal?.removeEventListener("abort", onAbort);
@@ -584,6 +1077,7 @@ async function parseSessionArchiveFile(
               preview: "",
             },
             messages: [],
+            compactionEvents: [],
           });
           return false;
         }
@@ -755,6 +1249,20 @@ async function parseSessionArchiveFile(
         return true;
       }
 
+      if (type === "compaction/summary") {
+        const rawSummary = extractVisibleTextFromContent(data["summary"]);
+        const cleanedSummary = cleanCompactionSummaryText(rawSummary);
+        if (cleanedSummary) {
+          compactionEvents.push({
+            anchorSeq: Math.max(0, messages.length - 1),
+            turn: eventTurn,
+            timestamp: msgTimestamp,
+            summaryText: cleanedSummary,
+          });
+        }
+        return true;
+      }
+
       return true;
     };
 
@@ -811,6 +1319,7 @@ async function parseSessionArchiveFile(
           preview: finalPreview,
         },
         messages,
+        compactionEvents,
       });
     });
 
@@ -1134,24 +1643,29 @@ function formatBoundedEchoedText(
   maxChars: number,
   maxTokensBudget: number,
 ): { text: string; truncated: boolean } {
-  const safe = redactSecrets(raw).replace(/\s+/g, " ").trim();
+  // Sanitize ASCII control characters (which JSON-escape to 6-char \u00XX sequences) before collapsing whitespace.
+  const sanitized = redactSecrets(raw)
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   const tokenCap = Math.min(36, Math.max(12, Math.floor(maxTokensBudget * 0.2)));
-  let out = safe;
+  let out = sanitized;
   let truncated = false;
   if (out.length > maxChars) {
     const cut = adjustSurrogateEnd(out, Math.max(1, maxChars - 3));
     out = `${out.slice(0, cut)}...`;
     truncated = true;
   }
-  if (estimateShadowTextTokens(out) > tokenCap) {
-    let lo = 1;
+  // Measure JSON-serialized token cost so escaped chars (e.g. \", \\, surrogate/unicode) never overflow.
+  if (estimateShadowTextTokens(JSON.stringify(out)) > tokenCap) {
+    let lo = 0;
     let hi = out.length;
-    let best = "...";
+    let best = "";
     while (lo <= hi) {
       const mid = Math.floor((lo + hi) / 2);
       const end = adjustSurrogateEnd(out, mid);
-      const candidate = `${out.slice(0, end)}...`;
-      if (estimateShadowTextTokens(candidate) <= tokenCap) {
+      const candidate = mid === 0 ? "" : `${out.slice(0, end)}...`;
+      if (estimateShadowTextTokens(JSON.stringify(candidate)) <= tokenCap) {
         best = candidate;
         lo = mid + 1;
       } else {
@@ -1162,6 +1676,46 @@ function formatBoundedEchoedText(
     truncated = true;
   }
   return { text: out, truncated };
+}
+
+/**
+ * Guarantee an envelope's echoed `query` or `session_id` never pushes the serialized
+ * response above `max_tokens` (even with 0 results/messages under tight budgets).
+ */
+function enforceEchoedFieldBudget<
+  K extends "query" | "session_id",
+  T extends Record<K, string> & {
+    estimated_tokens: number;
+    max_tokens: number;
+    truncated: boolean;
+  },
+>(response: T, field: K): T {
+  finalizeTokenCount(response);
+  if (response.estimated_tokens <= response.max_tokens) return response;
+
+  const original = response[field];
+  if (original.length > 0) {
+    response.truncated = true;
+    let lo = 0;
+    let hi = original.length - 1;
+    let best = "";
+    while (lo <= hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      const end = adjustSurrogateEnd(original, mid);
+      const candidate = mid === 0 ? "" : `${original.slice(0, end)}...`;
+      response[field] = candidate as T[K];
+      response.estimated_tokens = response.max_tokens;
+      if (measurePayloadTokens(response) <= response.max_tokens) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    response[field] = best as T[K];
+    finalizeTokenCount(response);
+  }
+  return response;
 }
 
 function fitCroppedMessageView(
@@ -1316,6 +1870,43 @@ function yieldEventLoop(): Promise<void> {
   });
 }
 
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (ms <= 0) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    timer.unref?.();
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function dotProduct(a: Float32Array, b: Float32Array): number {
+  const len = Math.min(a.length, b.length);
+  let sum = 0;
+  for (let i = 0; i < len; i++) {
+    sum += a[i]! * b[i]!;
+  }
+  return sum;
+}
+
+function isNonZeroFiniteVector(vec: Float32Array): boolean {
+  if (vec.length === 0) return false;
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i++) {
+    const v = vec[i]!;
+    if (!Number.isFinite(v)) return false;
+    sumSq += v * v;
+  }
+  return sumSq > 1e-12 && Number.isFinite(sumSq);
+}
+
 // ---------------------------------------------------------------------------
 // Discovered File & DB Row Types
 // ---------------------------------------------------------------------------
@@ -1340,6 +1931,24 @@ interface IndexedSessionRow {
   message_count: number;
   preview: string;
   content_indexed: number;
+  compaction_indexed: number;
+}
+
+interface CachedChunkVector {
+  chunkId: number;
+  sessionId: string;
+  chunkKind: SessionSemanticChunkKind;
+  chunkIndex: number;
+  anchorSeq: number;
+  turn: number;
+  timestamp: number;
+  rolesMask: number;
+  cwdNormalized: string;
+  origin: string;
+  startedAt: number;
+  updatedAt: number;
+  dims: number;
+  vector: Float32Array;
 }
 
 interface StoredMessageRow {
@@ -1465,13 +2074,26 @@ export class SessionSearchIndex {
   readonly defaultMaxTokens: number;
   readonly syncBudgetMs: number;
   private readonly log?: (message: string) => void;
+  private readonly embedder?: SessionSearchEmbedder;
+  private readonly embeddingBatchSize: number;
+  private readonly embeddingBackfillThrottleMs: number;
+  private readonly queryEmbeddingTimeoutMs: number;
+  private readonly enableBackgroundEmbeddingBackfill: boolean;
 
   private db: DatabaseSync | null = null;
   private disposed = false;
   private warmupTimer: ReturnType<typeof setTimeout> | null = null;
   private warmupAbort: AbortController | null = null;
+  private backfillTimer: ReturnType<typeof setTimeout> | null = null;
+  private backfillAbort: AbortController | null = null;
   private activeSyncPromise: Promise<SessionSearchIndexStatus> | null = null;
   private activeWarmupPromise: Promise<void> | null = null;
+  private activeBackfillPromise: Promise<void> | null = null;
+  private activeEmbedPromise: Promise<EmbedPendingChunksResult> | null = null;
+  private embedderBackoffUntilMs = 0;
+  private activeEmbeddingModel: string | null = null;
+  private vectorCache = new Map<number, CachedChunkVector>();
+  private vectorCacheModel: string | null = null;
   private lastKnownPending = 0;
 
   constructor(options: SessionSearchIndexOptions) {
@@ -1490,6 +2112,31 @@ export class SessionSearchIndex {
       60_000,
     );
     this.log = options.log;
+    this.embedder = options.embedder;
+    this.embeddingBatchSize = clampInt(
+      options.embeddingBatchSize,
+      DEFAULT_EMBEDDING_BATCH_SIZE,
+      1,
+      MAX_EMBEDDING_BATCH_SIZE,
+    );
+    this.embeddingBackfillThrottleMs = clampInt(
+      options.embeddingBackfillThrottleMs,
+      DEFAULT_EMBEDDING_BACKFILL_THROTTLE_MS,
+      0,
+      60_000,
+    );
+    this.queryEmbeddingTimeoutMs = clampInt(
+      options.queryEmbeddingTimeoutMs,
+      DEFAULT_QUERY_EMBEDDING_TIMEOUT_MS,
+      50,
+      30_000,
+    );
+    const inTestRunner =
+      Boolean(process.env["NODE_TEST_CONTEXT"]) || process.execArgv.includes("--test");
+    this.enableBackgroundEmbeddingBackfill =
+      options.enableBackgroundEmbeddingBackfill !== undefined
+        ? Boolean(options.enableBackgroundEmbeddingBackfill) && Boolean(options.embedder)
+        : Boolean(options.embedder) && !inTestRunner;
   }
 
   private ensureDb(): DatabaseSync {
@@ -1512,11 +2159,100 @@ export class SessionSearchIndex {
     db.exec("PRAGMA synchronous = NORMAL;");
     db.exec("PRAGMA busy_timeout = 5000;");
     db.exec("PRAGMA foreign_keys = ON;");
+
+    const uvRow = db.prepare("PRAGMA user_version;").get() as { user_version?: number } | undefined;
+    const existingVersion = Number(uvRow?.user_version ?? 0);
+
+    // Ensure v1 -> v2 additive column exists before schema SQL (idempotent).
+    const indexedSessionsInfo = db
+      .prepare("PRAGMA table_info(indexed_sessions)")
+      .all() as Array<{ name: string }>;
+    if (
+      indexedSessionsInfo.length > 0 &&
+      !indexedSessionsInfo.some((col) => col.name === "compaction_indexed")
+    ) {
+      db.exec("ALTER TABLE indexed_sessions ADD COLUMN compaction_indexed INTEGER NOT NULL DEFAULT 0;");
+    }
+
     db.exec(SESSION_SEARCH_SCHEMA_SQL);
-    db.exec(`PRAGMA user_version = ${SESSION_SEARCH_SCHEMA_VERSION};`);
+
+    if (existingVersion < SESSION_SEARCH_SCHEMA_VERSION) {
+      this.migrateV1ToV2(db);
+      db.exec(`PRAGMA user_version = ${SESSION_SEARCH_SCHEMA_VERSION};`);
+    }
+
+    // Hydrate last known embedding model if any embeddings already exist.
+    const latestModelRow = db
+      .prepare("SELECT model FROM session_chunk_embeddings ORDER BY updated_at DESC LIMIT 1")
+      .get() as { model: string } | undefined;
+    if (latestModelRow?.model) {
+      this.activeEmbeddingModel = latestModelRow.model;
+    }
 
     this.db = db;
     return db;
+  }
+
+  /**
+   * Idempotent additive v1 -> v2 migration:
+   * Preserves all existing indexed_sessions, session_messages, and session_messages_fts rows,
+   * and backfills `turn` semantic chunks directly from existing `session_messages` for
+   * already-indexed non-subagent sessions without re-decompressing archives.
+   */
+  private migrateV1ToV2(db: DatabaseSync): void {
+    const sessionsToBackfill = db
+      .prepare(
+        `SELECT s.session_id, s.title
+         FROM indexed_sessions s
+         WHERE s.content_indexed = 1
+           AND s.origin != 'subagent'
+           AND NOT EXISTS (
+             SELECT 1 FROM session_semantic_chunks c
+             WHERE c.session_id = s.session_id AND c.chunk_kind = 'turn'
+           )`,
+      )
+      .all() as Array<{ session_id: string; title: string }>;
+
+    if (sessionsToBackfill.length === 0) return;
+
+    this.withTransaction(db, () => {
+      const selMsgs = db.prepare(
+        `SELECT seq, turn, role, timestamp, content
+         FROM session_messages
+         WHERE session_id = ? AND role IN ('user', 'assistant')
+         ORDER BY seq ASC`,
+      );
+      const insChunk = db.prepare(
+        `INSERT OR IGNORE INTO session_semantic_chunks (
+          session_id, chunk_kind, chunk_index, anchor_seq, turn, timestamp, roles_mask, content, content_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      for (const sess of sessionsToBackfill) {
+        const msgs = selMsgs.all(sess.session_id) as Array<{
+          seq: number;
+          turn: number;
+          role: SessionMessageRole;
+          timestamp: number;
+          content: string;
+        }>;
+        if (msgs.length === 0) continue;
+        const turnChunks = buildTurnSemanticChunks(sess.title, msgs);
+        for (const chunk of turnChunks) {
+          insChunk.run(
+            sess.session_id,
+            chunk.chunkKind,
+            chunk.chunkIndex,
+            chunk.anchorSeq,
+            chunk.turn,
+            chunk.timestamp,
+            chunk.rolesMask,
+            chunk.content,
+            chunk.contentHash,
+          );
+        }
+      }
+    });
   }
 
   private withTransaction<T>(db: DatabaseSync, fn: () => T): T {
@@ -1540,6 +2276,573 @@ export class SessionSearchIndex {
       .prepare("SELECT COUNT(*) AS cnt FROM indexed_sessions WHERE content_indexed = 1")
       .get() as { cnt: number } | undefined;
     return Number(row?.cnt ?? 0);
+  }
+
+  private getEmbeddingStats(db: DatabaseSync): { embedded: number; pending: number } {
+    const totalRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM session_semantic_chunks c
+         JOIN indexed_sessions s ON s.session_id = c.session_id
+         WHERE s.content_indexed = 1`,
+      )
+      .get() as { cnt: number } | undefined;
+    const total = Number(totalRow?.cnt ?? 0);
+    if (total === 0) return { embedded: 0, pending: 0 };
+
+    const embeddedRow = this.activeEmbeddingModel
+      ? (db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM session_chunk_embeddings e
+             JOIN session_semantic_chunks c ON c.id = e.chunk_id
+             JOIN indexed_sessions s ON s.session_id = c.session_id
+             WHERE s.content_indexed = 1 AND e.model = ?`,
+          )
+          .get(this.activeEmbeddingModel) as { cnt: number } | undefined)
+      : (db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM session_chunk_embeddings e
+             JOIN session_semantic_chunks c ON c.id = e.chunk_id
+             JOIN indexed_sessions s ON s.session_id = c.session_id
+             WHERE s.content_indexed = 1`,
+          )
+          .get() as { cnt: number } | undefined);
+
+    const embedded = Number(embeddedRow?.cnt ?? 0);
+    return {
+      embedded,
+      pending: Math.max(0, total - embedded),
+    };
+  }
+
+  private buildIndexStatus(
+    db: DatabaseSync,
+    pendingSessions: number,
+    syncing: boolean,
+  ): SessionSearchIndexStatus {
+    const status: SessionSearchIndexStatus = {
+      indexed_sessions: this.countIndexedSessions(db),
+      pending_sessions: pendingSessions,
+      syncing,
+    };
+    const stats = this.getEmbeddingStats(db);
+    if (this.embedder !== undefined || stats.embedded > 0) {
+      status.embedded_chunks = stats.embedded;
+      status.pending_embeddings = stats.pending;
+    }
+    return status;
+  }
+
+  private evictSessionFromVectorCache(sessionId: string): void {
+    if (this.vectorCache.size === 0) return;
+    for (const [chunkId, entry] of this.vectorCache) {
+      if (entry.sessionId === sessionId) {
+        this.vectorCache.delete(chunkId);
+      }
+    }
+  }
+
+  /**
+   * Diff-aware upsert of semantic chunks for a session.
+   * Preserves existing `session_chunk_embeddings` rows whenever `(chunk_kind, chunk_index, content_hash)`
+   * is unchanged so live sessions only embed newly added or modified chunks.
+   */
+  private upsertSessionSemanticChunks(
+    db: DatabaseSync,
+    sessionMeta: {
+      sessionId: string;
+      cwd: string;
+      origin: string;
+      startedAt: number;
+      updatedAt: number;
+    },
+    desiredChunks: readonly SessionSemanticChunkInput[],
+    kindsToReplace: readonly SessionSemanticChunkKind[],
+  ): void {
+    if (kindsToReplace.length === 0) return;
+    const placeholders = kindsToReplace.map(() => "?").join(",");
+    const existingRows = db
+      .prepare(
+        `SELECT id, chunk_kind, chunk_index, content_hash
+         FROM session_semantic_chunks
+         WHERE session_id = ? AND chunk_kind IN (${placeholders})`,
+      )
+      .all(sessionMeta.sessionId, ...kindsToReplace) as Array<{
+      id: number;
+      chunk_kind: SessionSemanticChunkKind;
+      chunk_index: number;
+      content_hash: string;
+    }>;
+
+    const existingByKey = new Map<string, (typeof existingRows)[number]>();
+    for (const r of existingRows) {
+      existingByKey.set(`${r.chunk_kind}:${r.chunk_index}`, r);
+    }
+
+    const cwdNormalized = sessionMeta.cwd.replace(/\\/g, "/").toLowerCase();
+    const retainedKeys = new Set<string>();
+
+    const updMetaOnly = db.prepare(
+      `UPDATE session_semantic_chunks
+       SET anchor_seq = ?, turn = ?, timestamp = ?, roles_mask = ?
+       WHERE id = ?`,
+    );
+    const updChanged = db.prepare(
+      `UPDATE session_semantic_chunks
+       SET anchor_seq = ?, turn = ?, timestamp = ?, roles_mask = ?, content = ?, content_hash = ?
+       WHERE id = ?`,
+    );
+    const delEmb = db.prepare("DELETE FROM session_chunk_embeddings WHERE chunk_id = ?");
+    const insChunk = db.prepare(
+      `INSERT INTO session_semantic_chunks (
+        session_id, chunk_kind, chunk_index, anchor_seq, turn, timestamp, roles_mask, content, content_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const delChunk = db.prepare("DELETE FROM session_semantic_chunks WHERE id = ?");
+
+    for (const chunk of desiredChunks) {
+      const key = `${chunk.chunkKind}:${chunk.chunkIndex}`;
+      retainedKeys.add(key);
+      const prev = existingByKey.get(key);
+
+      if (prev && prev.content_hash === chunk.contentHash) {
+        // Content hash unchanged: preserve chunk row AND existing embedding row!
+        updMetaOnly.run(chunk.anchorSeq, chunk.turn, chunk.timestamp, chunk.rolesMask, prev.id);
+        const cached = this.vectorCache.get(prev.id);
+        if (cached) {
+          cached.anchorSeq = chunk.anchorSeq;
+          cached.turn = chunk.turn;
+          cached.timestamp = chunk.timestamp;
+          cached.rolesMask = chunk.rolesMask;
+          cached.cwdNormalized = cwdNormalized;
+          cached.origin = sessionMeta.origin;
+          cached.startedAt = sessionMeta.startedAt;
+          cached.updatedAt = sessionMeta.updatedAt;
+        }
+      } else if (prev) {
+        // Content hash changed: update chunk content and invalidate its stale embedding.
+        updChanged.run(
+          chunk.anchorSeq,
+          chunk.turn,
+          chunk.timestamp,
+          chunk.rolesMask,
+          chunk.content,
+          chunk.contentHash,
+          prev.id,
+        );
+        delEmb.run(prev.id);
+        this.vectorCache.delete(prev.id);
+      } else {
+        insChunk.run(
+          sessionMeta.sessionId,
+          chunk.chunkKind,
+          chunk.chunkIndex,
+          chunk.anchorSeq,
+          chunk.turn,
+          chunk.timestamp,
+          chunk.rolesMask,
+          chunk.content,
+          chunk.contentHash,
+        );
+      }
+    }
+
+    for (const [key, prev] of existingByKey) {
+      if (!retainedKeys.has(key)) {
+        delChunk.run(prev.id);
+        this.vectorCache.delete(prev.id);
+      }
+    }
+  }
+
+  /**
+   * Lazily hydrate the in-memory vector cache for `model` from SQLite.
+   */
+  private ensureVectorCache(db: DatabaseSync, model: string): Map<number, CachedChunkVector> {
+    if (this.vectorCacheModel === model) {
+      return this.vectorCache;
+    }
+
+    this.vectorCache.clear();
+    const rows = db
+      .prepare(
+        `SELECT
+           e.chunk_id, e.dims, e.vector,
+           c.session_id, c.chunk_kind, c.chunk_index, c.anchor_seq, c.turn, c.timestamp, c.roles_mask,
+           s.cwd, s.origin, s.started_at, s.updated_at
+         FROM session_chunk_embeddings e
+         JOIN session_semantic_chunks c ON c.id = e.chunk_id
+         JOIN indexed_sessions s ON s.session_id = c.session_id
+         WHERE e.model = ? AND s.content_indexed = 1`,
+      )
+      .all(model) as Array<{
+      chunk_id: number;
+      dims: number;
+      vector: Uint8Array;
+      session_id: string;
+      chunk_kind: SessionSemanticChunkKind;
+      chunk_index: number;
+      anchor_seq: number;
+      turn: number;
+      timestamp: number;
+      roles_mask: number;
+      cwd: string;
+      origin: string;
+      started_at: number;
+      updated_at: number;
+    }>;
+
+    for (const row of rows) {
+      if (!row.vector || row.dims <= 0) continue;
+      try {
+        const vec = blobToFloat32(row.vector, row.dims);
+        if (!isNonZeroFiniteVector(vec)) continue;
+        this.vectorCache.set(row.chunk_id, {
+          chunkId: row.chunk_id,
+          sessionId: row.session_id,
+          chunkKind: row.chunk_kind,
+          chunkIndex: row.chunk_index,
+          anchorSeq: row.anchor_seq,
+          turn: row.turn,
+          timestamp: row.timestamp,
+          rolesMask: row.roles_mask,
+          cwdNormalized: row.cwd.replace(/\\/g, "/").toLowerCase(),
+          origin: row.origin,
+          startedAt: row.started_at,
+          updatedAt: row.updated_at,
+          dims: row.dims,
+          vector: vec,
+        });
+      } catch {
+        // Ignore corrupted vector blobs safely.
+      }
+    }
+
+    this.vectorCacheModel = model;
+    return this.vectorCache;
+  }
+
+  /**
+   * Schedule a single-flight, throttled background embedding backfill pass.
+   * Yields `embeddingBackfillThrottleMs` between batches, backs off 60s when the embedding
+   * service is unavailable, and cancels immediately on `dispose()`.
+   */
+  scheduleEmbeddingBackfill(delayMs: number = 50): void {
+    if (
+      this.disposed ||
+      !this.embedder ||
+      !this.enableBackgroundEmbeddingBackfill ||
+      this.backfillTimer ||
+      this.activeBackfillPromise
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    const cooldownRemaining = Math.max(0, this.embedderBackoffUntilMs - now);
+    const effectiveDelay = Math.max(Math.max(0, Math.floor(delayMs)), cooldownRemaining);
+
+    this.backfillTimer = setTimeout(() => {
+      this.backfillTimer = null;
+      if (this.disposed || !this.embedder || this.activeBackfillPromise) return;
+      if (Date.now() < this.embedderBackoffUntilMs) return;
+
+      const controller = new AbortController();
+      this.backfillAbort = controller;
+
+      this.activeBackfillPromise = (async () => {
+        try {
+          await this.embedPendingChunks({ signal: controller.signal });
+        } catch (err) {
+          if (!this.disposed && !controller.signal.aborted) {
+            this.log?.(
+              `session-search embedding backfill error: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        } finally {
+          if (this.backfillAbort === controller) {
+            this.backfillAbort = null;
+            this.activeBackfillPromise = null;
+          }
+        }
+      })();
+    }, effectiveDelay);
+    this.backfillTimer.unref?.();
+  }
+
+  /**
+   * Embed pending semantic chunks in bounded batches of `embeddingBatchSize`,
+   * prioritizing non-subagent sessions and newest sessions first.
+   */
+  async embedPendingChunks(
+    options: { maxBatches?: number; signal?: AbortSignal } = {},
+  ): Promise<EmbedPendingChunksResult> {
+    if (this.disposed || !this.embedder || options.signal?.aborted) {
+      return { embedded: 0, batches: 0, remaining: 0, unavailable: !this.embedder };
+    }
+
+    // Serialize concurrent embedding passes cleanly.
+    while (this.activeEmbedPromise) {
+      if (this.disposed || options.signal?.aborted) {
+        return { embedded: 0, batches: 0, remaining: 0, unavailable: false };
+      }
+      await this.activeEmbedPromise.catch(() => undefined);
+    }
+
+    const run = this.executeEmbedPendingChunks(options);
+    this.activeEmbedPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.activeEmbedPromise === run) {
+        this.activeEmbedPromise = null;
+      }
+    }
+  }
+
+  private async executeEmbedPendingChunks(options: {
+    maxBatches?: number;
+    signal?: AbortSignal;
+  }): Promise<EmbedPendingChunksResult> {
+    if (this.disposed || !this.embedder || options.signal?.aborted) {
+      return { embedded: 0, batches: 0, remaining: 0, unavailable: !this.embedder };
+    }
+
+    const db = this.ensureDb();
+    const maxBatches =
+      options.maxBatches !== undefined && Number.isFinite(options.maxBatches)
+        ? Math.max(0, Math.floor(options.maxBatches))
+        : Number.POSITIVE_INFINITY;
+
+    let embeddedCount = 0;
+    let batchesRun = 0;
+    let unavailable = false;
+
+    interface PendingChunkRow {
+      id: number;
+      session_id: string;
+      chunk_kind: SessionSemanticChunkKind;
+      chunk_index: number;
+      anchor_seq: number;
+      turn: number;
+      timestamp: number;
+      roles_mask: number;
+      content: string;
+      content_hash: string;
+      cwd: string;
+      origin: string;
+      started_at: number;
+      updated_at: number;
+    }
+
+    interface LiveChunkRow {
+      id: number;
+      session_id: string;
+      chunk_kind: SessionSemanticChunkKind;
+      chunk_index: number;
+      anchor_seq: number;
+      turn: number;
+      timestamp: number;
+      roles_mask: number;
+      content_hash: string;
+      cwd: string;
+      origin: string;
+      started_at: number;
+      updated_at: number;
+      content_indexed: number;
+    }
+
+    const selectPendingBatch = (): PendingChunkRow[] => {
+      if (this.activeEmbeddingModel) {
+        return db
+          .prepare(
+            `SELECT
+               c.id, c.session_id, c.chunk_kind, c.chunk_index, c.anchor_seq, c.turn,
+               c.timestamp, c.roles_mask, c.content, c.content_hash,
+               s.cwd, s.origin, s.started_at, s.updated_at
+             FROM session_semantic_chunks c
+             JOIN indexed_sessions s ON s.session_id = c.session_id
+             LEFT JOIN session_chunk_embeddings e ON e.chunk_id = c.id
+             WHERE s.content_indexed = 1
+               AND (e.chunk_id IS NULL OR e.model != ?)
+             ORDER BY (CASE WHEN s.origin = 'subagent' THEN 1 ELSE 0 END) ASC,
+                      s.updated_at DESC,
+                      c.id DESC
+             LIMIT ?`,
+          )
+          .all(this.activeEmbeddingModel, this.embeddingBatchSize) as unknown as PendingChunkRow[];
+      }
+      return db
+        .prepare(
+          `SELECT
+             c.id, c.session_id, c.chunk_kind, c.chunk_index, c.anchor_seq, c.turn,
+             c.timestamp, c.roles_mask, c.content, c.content_hash,
+             s.cwd, s.origin, s.started_at, s.updated_at
+           FROM session_semantic_chunks c
+           JOIN indexed_sessions s ON s.session_id = c.session_id
+           LEFT JOIN session_chunk_embeddings e ON e.chunk_id = c.id
+           WHERE s.content_indexed = 1
+             AND e.chunk_id IS NULL
+           ORDER BY (CASE WHEN s.origin = 'subagent' THEN 1 ELSE 0 END) ASC,
+                    s.updated_at DESC,
+                    c.id DESC
+           LIMIT ?`,
+        )
+        .all(this.embeddingBatchSize) as unknown as PendingChunkRow[];
+    };
+
+    while (batchesRun < maxBatches && !this.disposed && !options.signal?.aborted) {
+      const batch = selectPendingBatch();
+      if (batch.length === 0) break;
+
+      // Defense-in-depth: redact every chunk text right before embedding.
+      const texts = batch.map((row) => redactSecrets(row.content));
+      let embedRes: SessionSearchEmbedResult | null = null;
+      try {
+        embedRes = await this.embedder.embed(texts, "document", {
+          signal: options.signal,
+        });
+      } catch (err) {
+        if (this.disposed || options.signal?.aborted) break;
+        unavailable = true;
+        this.embedderBackoffUntilMs = Date.now() + EMBEDDER_UNAVAILABLE_COOLDOWN_MS;
+        this.log?.(
+          `session-search embedder unavailable, backing off ${EMBEDDER_UNAVAILABLE_COOLDOWN_MS}ms: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+        break;
+      }
+
+      if (this.disposed || options.signal?.aborted) break;
+
+      if (
+        !embedRes ||
+        typeof embedRes.model !== "string" ||
+        embedRes.model.trim().length === 0 ||
+        !Number.isInteger(embedRes.dims) ||
+        embedRes.dims <= 0 ||
+        !Array.isArray(embedRes.vectors) ||
+        embedRes.vectors.length !== batch.length
+      ) {
+        unavailable = true;
+        this.embedderBackoffUntilMs = Date.now() + EMBEDDER_UNAVAILABLE_COOLDOWN_MS;
+        break;
+      }
+
+      const normalizedVectors: Float32Array[] = [];
+      let validBatch = true;
+      for (let i = 0; i < embedRes.vectors.length; i++) {
+        const rawVec = embedRes.vectors[i];
+        if (!rawVec || rawVec.length !== embedRes.dims) {
+          validBatch = false;
+          break;
+        }
+        const normVec = normalizeVector(rawVec);
+        if (!isNonZeroFiniteVector(normVec)) {
+          validBatch = false;
+          break;
+        }
+        normalizedVectors.push(normVec);
+      }
+
+      if (!validBatch) {
+        unavailable = true;
+        this.embedderBackoffUntilMs = Date.now() + EMBEDDER_UNAVAILABLE_COOLDOWN_MS;
+        break;
+      }
+
+      const model = embedRes.model.trim();
+      const dims = embedRes.dims;
+      const nowMs = Date.now();
+
+      if (this.activeEmbeddingModel !== model) {
+        this.activeEmbeddingModel = model;
+      }
+      if (this.vectorCacheModel !== null && this.vectorCacheModel !== model) {
+        this.vectorCache.clear();
+        this.vectorCacheModel = null;
+      }
+
+      this.withTransaction(db, () => {
+        const upsertEmb = db.prepare(
+          `INSERT INTO session_chunk_embeddings (chunk_id, model, dims, vector, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(chunk_id) DO UPDATE SET
+             model = excluded.model,
+             dims = excluded.dims,
+             vector = excluded.vector,
+             updated_at = excluded.updated_at`,
+        );
+        const selectLiveChunk = db.prepare(
+          `SELECT
+             c.id, c.session_id, c.chunk_kind, c.chunk_index, c.anchor_seq, c.turn,
+             c.timestamp, c.roles_mask, c.content_hash,
+             s.cwd, s.origin, s.started_at, s.updated_at, s.content_indexed
+           FROM session_semantic_chunks c
+           JOIN indexed_sessions s ON s.session_id = c.session_id
+           WHERE c.id = ?`,
+        );
+        for (let i = 0; i < batch.length; i++) {
+          const row = batch[i]!;
+          const live = selectLiveChunk.get(row.id) as LiveChunkRow | undefined;
+          // Guard against concurrent re-index mutating/replacing the chunk while embed() was in flight.
+          if (
+            !live ||
+            live.content_indexed !== 1 ||
+            live.session_id !== row.session_id ||
+            live.content_hash !== row.content_hash
+          ) {
+            this.vectorCache.delete(row.id);
+            continue;
+          }
+          const vec = normalizedVectors[i]!;
+          const u8 = float32ToBlob(vec);
+          const blob = Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
+          upsertEmb.run(live.id, model, dims, blob, nowMs);
+
+          if (this.vectorCacheModel === model) {
+            this.vectorCache.set(live.id, {
+              chunkId: live.id,
+              sessionId: live.session_id,
+              chunkKind: live.chunk_kind,
+              chunkIndex: live.chunk_index,
+              anchorSeq: live.anchor_seq,
+              turn: live.turn,
+              timestamp: live.timestamp,
+              rolesMask: live.roles_mask,
+              cwdNormalized: live.cwd.replace(/\\/g, "/").toLowerCase(),
+              origin: live.origin,
+              startedAt: live.started_at,
+              updatedAt: live.updated_at,
+              dims,
+              vector: vec,
+            });
+          }
+          embeddedCount++;
+        }
+      });
+
+      this.embedderBackoffUntilMs = 0;
+      batchesRun++;
+
+      if (batchesRun < maxBatches && !this.disposed && !options.signal?.aborted) {
+        const more = selectPendingBatch();
+        if (more.length === 0) break;
+        const ok = await abortableSleep(this.embeddingBackfillThrottleMs, options.signal);
+        if (!ok) break;
+      }
+    }
+
+    const remaining = this.disposed ? 0 : this.getEmbeddingStats(db).pending;
+    return {
+      embedded: embeddedCount,
+      batches: batchesRun,
+      remaining,
+      unavailable,
+    };
   }
 
   /**
@@ -1574,6 +2877,9 @@ export class SessionSearchIndex {
           });
           if (status.pending_sessions === 0) break;
           await yieldEventLoop();
+        }
+        if (!this.disposed && !controller.signal.aborted && this.enableBackgroundEmbeddingBackfill) {
+          this.scheduleEmbeddingBackfill(50);
         }
       } catch (err) {
         if (!this.disposed && !controller.signal.aborted) {
@@ -1650,7 +2956,9 @@ export class SessionSearchIndex {
 
     const existingRows = db
       .prepare(
-        "SELECT session_id, file_path, mtime_ms, size_bytes, origin, content_indexed FROM indexed_sessions",
+        `SELECT session_id, file_path, mtime_ms, size_bytes, origin, content_indexed, compaction_indexed,
+                cwd, started_at, updated_at
+         FROM indexed_sessions`,
       )
       .all() as Array<{
       session_id: string;
@@ -1659,6 +2967,10 @@ export class SessionSearchIndex {
       size_bytes: number;
       origin: string;
       content_indexed: number;
+      compaction_indexed: number;
+      cwd: string;
+      started_at: number;
+      updated_at: number;
     }>;
 
     const byPath = new Map<string, (typeof existingRows)[number]>();
@@ -1677,11 +2989,11 @@ export class SessionSearchIndex {
           const curMtime = Math.floor(st.mtimeMs);
           const unchanged = known.mtime_ms === curMtime && known.size_bytes === st.size;
           if (unchanged && known.content_indexed === 1) {
-            return {
-              indexed_sessions: this.countIndexedSessions(db),
-              pending_sessions: this.lastKnownPending,
-              syncing: this.activeWarmupPromise !== null || this.lastKnownPending > 0,
-            };
+            return this.buildIndexStatus(
+              db,
+              this.lastKnownPending,
+              this.activeWarmupPromise !== null || this.lastKnownPending > 0,
+            );
           }
           // Re-index or on-demand index this exact target file (including subagent!).
           await this.indexSingleArchive(
@@ -1690,11 +3002,19 @@ export class SessionSearchIndex {
             true,
             options.signal,
           );
-          return {
-            indexed_sessions: this.countIndexedSessions(db),
-            pending_sessions: this.lastKnownPending,
-            syncing: this.activeWarmupPromise !== null || this.lastKnownPending > 0,
-          };
+          const status = this.buildIndexStatus(
+            db,
+            this.lastKnownPending,
+            this.activeWarmupPromise !== null || this.lastKnownPending > 0,
+          );
+          if (
+            this.enableBackgroundEmbeddingBackfill &&
+            (status.pending_embeddings ?? 0) > 0 &&
+            !this.disposed
+          ) {
+            this.scheduleEmbeddingBackfill(50);
+          }
+          return status;
         } catch {
           // File disappeared or moved; fall through to full directory discovery.
         }
@@ -1719,15 +3039,18 @@ export class SessionSearchIndex {
           delFts.run(row.session_id);
           delMsgs.run(row.session_id);
           delSess.run(row.file_path);
+          this.evictSessionFromVectorCache(row.session_id);
         }
       });
     }
 
-    // Build queue of files needing indexing.
+    // Build queue of files needing indexing (new/changed archives + v1 compaction_indexed=0 backfill).
     interface PendingItem {
       archive: DiscoveredArchive;
       forceSubagent: boolean;
       isTarget: boolean;
+      compactionOnly: boolean;
+      existingRow?: (typeof existingRows)[number];
     }
     const pending: PendingItem[] = [];
     for (const archive of discovered) {
@@ -1745,7 +3068,19 @@ export class SessionSearchIndex {
       if (unchanged) {
         // Already indexed (1), or already recorded as corrupted (-1), or skipped subagent (0).
         if (prev.content_indexed === 0 && (includeSubagents || isTarget)) {
-          pending.push({ archive, forceSubagent: true, isTarget });
+          pending.push({ archive, forceSubagent: true, isTarget, compactionOnly: false });
+        } else if (
+          prev.content_indexed === 1 &&
+          prev.compaction_indexed === 0 &&
+          (prev.origin !== "subagent" || includeSubagents || isTarget)
+        ) {
+          pending.push({
+            archive,
+            forceSubagent: prev.origin === "subagent",
+            isTarget,
+            compactionOnly: true,
+            existingRow: prev,
+          });
         }
         continue;
       }
@@ -1754,12 +3089,17 @@ export class SessionSearchIndex {
         archive,
         forceSubagent: includeSubagents || isTarget,
         isTarget,
+        compactionOnly: false,
       });
     }
 
-    // Move explicit targetSessionId candidates to the very front of the queue.
-    if (targetSessionId && pending.length > 1) {
-      pending.sort((a, b) => Number(b.isTarget) - Number(a.isTarget));
+    // Priority: explicit targetSessionId first, then new/updated archives before v1 compaction backfill.
+    if (pending.length > 1) {
+      pending.sort(
+        (a, b) =>
+          Number(b.isTarget) - Number(a.isTarget) ||
+          Number(a.compactionOnly) - Number(b.compactionOnly),
+      );
     }
 
     let processed = 0;
@@ -1776,12 +3116,22 @@ export class SessionSearchIndex {
         break;
       }
 
-      let indexedId = await this.indexSingleArchive(
-        db,
-        item.archive,
-        item.forceSubagent,
-        options.signal,
-      );
+      let indexedId: string | null;
+      if (item.compactionOnly && item.existingRow) {
+        indexedId = await this.indexCompactionOnlyArchive(
+          db,
+          item.archive,
+          item.existingRow,
+          options.signal,
+        );
+      } else {
+        indexedId = await this.indexSingleArchive(
+          db,
+          item.archive,
+          item.forceSubagent,
+          options.signal,
+        );
+      }
       processed++;
 
       if (targetSessionId && indexedId === targetSessionId) {
@@ -1808,18 +3158,69 @@ export class SessionSearchIndex {
 
     const remaining = Math.max(0, pending.length - processed);
     this.lastKnownPending = remaining;
-    const indexedCount = this.countIndexedSessions(db);
     const syncing = remaining > 0;
 
     if (syncing && options.scheduleFollowupWarmup !== false && !this.disposed && !foundTarget) {
       this.startBackgroundWarmup(50);
     }
 
-    return {
-      indexed_sessions: indexedCount,
-      pending_sessions: remaining,
-      syncing,
-    };
+    const status = this.buildIndexStatus(db, remaining, syncing);
+    if (
+      this.enableBackgroundEmbeddingBackfill &&
+      (status.pending_embeddings ?? 0) > 0 &&
+      !this.disposed &&
+      !options.signal?.aborted
+    ) {
+      this.scheduleEmbeddingBackfill(50);
+    }
+    return status;
+  }
+
+  private async indexCompactionOnlyArchive(
+    db: DatabaseSync,
+    archive: DiscoveredArchive,
+    existing: {
+      session_id: string;
+      cwd: string;
+      origin: string;
+      started_at: number;
+      updated_at: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<string | null> {
+    const parsed = await parseSessionArchiveFile(archive.filePath, archive.mtimeMs, {
+      forceIndexSubagent: existing.origin === "subagent",
+      signal,
+    });
+    if (this.disposed || signal?.aborted) return null;
+    if (!parsed.ok) {
+      if (parsed.error === "aborted") return null;
+      this.log?.(
+        `skipping compaction extraction for unreadable archive ${archive.filePath}: ${parsed.error}`,
+      );
+      return null;
+    }
+    if (parsed.skippedSubagent) return existing.session_id;
+
+    const compactionChunks = buildCompactionSemanticChunks(parsed.compactionEvents);
+    this.withTransaction(db, () => {
+      this.upsertSessionSemanticChunks(
+        db,
+        {
+          sessionId: existing.session_id,
+          cwd: existing.cwd,
+          origin: existing.origin,
+          startedAt: existing.started_at,
+          updatedAt: existing.updated_at,
+        },
+        compactionChunks,
+        ["compaction"],
+      );
+      db.prepare("UPDATE indexed_sessions SET compaction_indexed = 1 WHERE session_id = ?").run(
+        existing.session_id,
+      );
+    });
+    return existing.session_id;
   }
 
   private async indexSingleArchive(
@@ -1851,11 +3252,12 @@ export class SessionSearchIndex {
           archive.filePath,
           sid,
         );
+        this.evictSessionFromVectorCache(sid);
         db.prepare(
           `INSERT INTO indexed_sessions (
             session_id, file_path, mtime_ms, size_bytes, cwd, title, origin, agent_preset,
-            started_at, updated_at, message_count, preview, content_indexed
-          ) VALUES (?, ?, ?, ?, '', '', '', '', ?, ?, 0, '', -1)`,
+            started_at, updated_at, message_count, preview, content_indexed, compaction_indexed
+          ) VALUES (?, ?, ?, ?, '', '', '', '', ?, ?, 0, '', -1, 0)`,
         ).run(
           sid,
           archive.filePath,
@@ -1868,11 +3270,19 @@ export class SessionSearchIndex {
       return null;
     }
 
-    const { meta, messages, skippedSubagent } = parsed;
+    const { meta, messages, compactionEvents, skippedSubagent } = parsed;
     const contentIndexed = skippedSubagent ? 0 : 1;
+    const compactionIndexed = skippedSubagent ? 0 : 1;
+
+    const desiredSemanticChunks: SessionSemanticChunkInput[] = skippedSubagent
+      ? []
+      : [
+          ...buildTurnSemanticChunks(meta.title, messages),
+          ...buildCompactionSemanticChunks(compactionEvents),
+        ];
 
     this.withTransaction(db, () => {
-      // Remove any previous session mapped to this file_path or session_id.
+      // Remove any previous DIFFERENT session mapped to this file_path.
       const oldByPath = db
         .prepare("SELECT session_id FROM indexed_sessions WHERE file_path = ?")
         .get(archive.filePath) as { session_id: string } | undefined;
@@ -1882,20 +3292,30 @@ export class SessionSearchIndex {
         );
         db.prepare("DELETE FROM session_messages WHERE session_id = ?").run(oldByPath.session_id);
         db.prepare("DELETE FROM indexed_sessions WHERE session_id = ?").run(oldByPath.session_id);
+        this.evictSessionFromVectorCache(oldByPath.session_id);
       }
 
-      db.prepare("DELETE FROM session_messages_fts WHERE session_id = ?").run(meta.sessionId);
-      db.prepare("DELETE FROM session_messages WHERE session_id = ?").run(meta.sessionId);
-      db.prepare("DELETE FROM indexed_sessions WHERE session_id = ? OR file_path = ?").run(
-        meta.sessionId,
-        archive.filePath,
-      );
-
+      // Upsert indexed_sessions IN-PLACE (never DELETE same session_id!) so ON DELETE CASCADE
+      // preserves unchanged session_semantic_chunks and their session_chunk_embeddings.
       db.prepare(
         `INSERT INTO indexed_sessions (
           session_id, file_path, mtime_ms, size_bytes, cwd, title, origin, agent_preset,
-          started_at, updated_at, message_count, preview, content_indexed
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          started_at, updated_at, message_count, preview, content_indexed, compaction_indexed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET
+          file_path = excluded.file_path,
+          mtime_ms = excluded.mtime_ms,
+          size_bytes = excluded.size_bytes,
+          cwd = excluded.cwd,
+          title = excluded.title,
+          origin = excluded.origin,
+          agent_preset = excluded.agent_preset,
+          started_at = excluded.started_at,
+          updated_at = excluded.updated_at,
+          message_count = excluded.message_count,
+          preview = excluded.preview,
+          content_indexed = excluded.content_indexed,
+          compaction_indexed = excluded.compaction_indexed`,
       ).run(
         meta.sessionId,
         archive.filePath,
@@ -1910,7 +3330,11 @@ export class SessionSearchIndex {
         messages.length,
         meta.preview,
         contentIndexed,
+        compactionIndexed,
       );
+
+      db.prepare("DELETE FROM session_messages_fts WHERE session_id = ?").run(meta.sessionId);
+      db.prepare("DELETE FROM session_messages WHERE session_id = ?").run(meta.sessionId);
 
       if (!skippedSubagent && messages.length > 0) {
         const titleTokens = tokenizeForFts(meta.title);
@@ -1943,6 +3367,24 @@ export class SessionSearchIndex {
             tokenizeForFts(m.content),
           );
         }
+      }
+
+      if (skippedSubagent) {
+        db.prepare("DELETE FROM session_semantic_chunks WHERE session_id = ?").run(meta.sessionId);
+        this.evictSessionFromVectorCache(meta.sessionId);
+      } else {
+        this.upsertSessionSemanticChunks(
+          db,
+          {
+            sessionId: meta.sessionId,
+            cwd: meta.cwd,
+            origin: meta.origin,
+            startedAt: meta.startedAt,
+            updatedAt: meta.updatedAt,
+          },
+          desiredSemanticChunks,
+          ["turn", "compaction"],
+        );
       }
     });
 
@@ -1984,8 +3426,153 @@ export class SessionSearchIndex {
   }
 
   // -------------------------------------------------------------------------
-  // Shape 1: Discovery (`query` provided)
+  // Shape 1: Discovery (`query` provided) — Hybrid RRF (FTS5 BM25 + Semantic)
   // -------------------------------------------------------------------------
+
+  private hasAnyStoredEmbeddings(db: DatabaseSync): boolean {
+    const row = db
+      .prepare("SELECT 1 AS ok FROM session_chunk_embeddings LIMIT 1")
+      .get() as { ok: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
+  private async embedQueryWithTimeout(
+    safeQuery: string,
+    externalSignal?: AbortSignal,
+  ): Promise<SessionSearchEmbedResult | null> {
+    if (!this.embedder || this.disposed || externalSignal?.aborted) return null;
+
+    const controller = new AbortController();
+    const onExternalAbort = (): void => {
+      controller.abort(externalSignal?.reason);
+    };
+    if (externalSignal) {
+      if (externalSignal.aborted) return null;
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        controller.abort(new Error(`Query embedding timed out after ${this.queryEmbeddingTimeoutMs}ms`));
+        resolve(null);
+      }, this.queryEmbeddingTimeoutMs);
+      timer.unref?.();
+    });
+
+    try {
+      const embedPromise = Promise.resolve()
+        .then(() =>
+          this.embedder!.embed([safeQuery], "query", {
+            signal: controller.signal,
+            timeoutMs: this.queryEmbeddingTimeoutMs,
+          }),
+        )
+        .catch(() => null);
+
+      const res = await Promise.race([embedPromise, timeoutPromise]);
+      if (this.disposed || controller.signal.aborted || !res) return null;
+      if (
+        typeof res.model !== "string" ||
+        res.model.trim().length === 0 ||
+        !Number.isInteger(res.dims) ||
+        res.dims <= 0 ||
+        !Array.isArray(res.vectors) ||
+        res.vectors.length !== 1
+      ) {
+        return null;
+      }
+      const rawVec = res.vectors[0];
+      if (!rawVec || rawVec.length !== res.dims) return null;
+      const normVec = normalizeVector(rawVec);
+      if (!isNonZeroFiniteVector(normVec)) return null;
+      return {
+        model: res.model.trim(),
+        dims: res.dims,
+        vectors: [normVec],
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  private resolveNearestAnchorMessage(
+    db: DatabaseSync,
+    sessionId: string,
+    anchorSeq: number,
+    chunkTurn: number,
+    roleFilter: SessionMessageRole | undefined,
+  ): StoredMessageRow | null {
+    if (roleFilter) {
+      const row = db
+        .prepare(
+          `SELECT id, session_id, seq, turn, role, tool_name, timestamp, content, raw_length
+           FROM session_messages
+           WHERE session_id = ? AND role = ?
+           ORDER BY (CASE WHEN turn = ? THEN 0 ELSE 1 END) ASC, ABS(seq - ?) ASC, seq ASC
+           LIMIT 1`,
+        )
+        .get(sessionId, roleFilter, chunkTurn, anchorSeq) as StoredMessageRow | undefined;
+      return row ?? null;
+    }
+
+    const row = db
+      .prepare(
+        `SELECT id, session_id, seq, turn, role, tool_name, timestamp, content, raw_length
+         FROM session_messages
+         WHERE session_id = ?
+         ORDER BY ABS(seq - ?) ASC, seq ASC
+         LIMIT 1`,
+      )
+      .get(sessionId, anchorSeq) as StoredMessageRow | undefined;
+    return row ?? null;
+  }
+
+  private resolveAnchorMessageInBounds(
+    db: DatabaseSync,
+    entry: CachedChunkVector,
+    roleFilter: SessionMessageRole | undefined,
+    sinceMs: number | undefined,
+    untilMs: number | undefined,
+  ): StoredMessageRow | null {
+    const clauses: string[] = ["session_id = ?"];
+    const args: Array<string | number> = [entry.sessionId];
+
+    if (entry.chunkKind === "turn") {
+      clauses.push("turn = ?");
+      args.push(entry.turn);
+      if (roleFilter) {
+        clauses.push("role = ?");
+        args.push(roleFilter);
+      } else {
+        clauses.push("role IN ('user', 'assistant')");
+      }
+    } else if (roleFilter) {
+      clauses.push("role = ?");
+      args.push(roleFilter);
+    }
+
+    if (sinceMs !== undefined) {
+      clauses.push("(CASE WHEN timestamp > 0 THEN timestamp ELSE ? END) >= ?");
+      args.push(entry.updatedAt, sinceMs);
+    }
+    if (untilMs !== undefined) {
+      clauses.push("(CASE WHEN timestamp > 0 THEN timestamp ELSE ? END) <= ?");
+      args.push(entry.startedAt, untilMs);
+    }
+
+    const row = db
+      .prepare(
+        `SELECT id, session_id, seq, turn, role, tool_name, timestamp, content, raw_length
+         FROM session_messages
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY ABS(seq - ?) ASC, seq ASC
+         LIMIT 1`,
+      )
+      .get(...args, entry.anchorSeq) as StoredMessageRow | undefined;
+    return row ?? null;
+  }
 
   private async executeDiscovery(
     params: SessionSearchParams,
@@ -2018,119 +3605,416 @@ export class SessionSearchIndex {
     const echoedQuery = formatBoundedEchoedText(query, MAX_ECHOED_QUERY_CHARS, maxTokens);
     const db = this.ensureDb();
     const ftsQuery = buildFtsQuery(query);
-    if (!ftsQuery) {
-      return finalizeTokenCount({
-        shape: "discovery" as const,
-        query: echoedQuery.text,
-        results: [],
-        estimated_tokens: 0,
-        max_tokens: maxTokens,
-        truncated: echoedQuery.truncated,
-        index_status: indexStatus,
-      });
+    if (!ftsQuery && !/[\p{L}\p{N}]/u.test(query)) {
+      return enforceEchoedFieldBudget(
+        {
+          shape: "discovery" as const,
+          search_mode: "bm25" as const,
+          query: echoedQuery.text,
+          results: [],
+          estimated_tokens: 0,
+          max_tokens: maxTokens,
+          truncated: echoedQuery.truncated,
+          index_status: indexStatus,
+        },
+        "query",
+      );
     }
 
-    const whereClauses: string[] = [
-      "session_messages_fts MATCH ?",
-      "s.content_indexed = 1",
-    ];
-    const bindArgs: Array<string | number> = [ftsQuery];
+    // Channel 1: FTS5 BM25 (covers user/assistant/tool)
+    const candidateCap = Math.max(limit * 4, 24);
+    type Bm25SessionCandidate = DiscoveryCandidateRow & { combinedScore: number };
+    let bm25Candidates: Bm25SessionCandidate[] = [];
 
-    if (explicitSessionId) {
-      whereClauses.push("s.session_id = ?");
-      bindArgs.push(explicitSessionId);
-    } else {
-      if (!includeCurrent && context.currentSessionId) {
-        whereClauses.push("s.session_id != ?");
-        bindArgs.push(context.currentSessionId);
-      }
-      if (!includeSubagents) {
-        whereClauses.push("s.origin != 'subagent'");
-      }
-    }
+    if (ftsQuery) {
+      const whereClauses: string[] = [
+        "session_messages_fts MATCH ?",
+        "s.content_indexed = 1",
+      ];
+      const bindArgs: Array<string | number> = [ftsQuery];
 
-    if (workspaceFilter) {
-      whereClauses.push("LOWER(REPLACE(s.cwd, '\\', '/')) LIKE ? ESCAPE '\\'");
-      bindArgs.push(`%${escapeSqlLike(workspaceFilter)}%`);
-    }
-    if (roleFilter) {
-      whereClauses.push("m.role = ?");
-      bindArgs.push(roleFilter);
-    }
-    if (sinceMs !== undefined) {
-      whereClauses.push("(CASE WHEN m.timestamp > 0 THEN m.timestamp ELSE s.updated_at END) >= ?");
-      bindArgs.push(sinceMs);
-    }
-    if (untilMs !== undefined) {
-      whereClauses.push("(CASE WHEN m.timestamp > 0 THEN m.timestamp ELSE s.started_at END) <= ?");
-      bindArgs.push(untilMs);
-    }
-
-    const sql = `
-      SELECT
-        m.id, m.session_id, m.seq, m.turn, m.role, m.tool_name, m.timestamp, m.content, m.raw_length,
-        s.title, s.cwd, s.origin, s.agent_preset, s.started_at, s.updated_at, s.message_count,
-        bm25(session_messages_fts, 0.0, 0.0, 2.5, 1.0) AS bm25_score
-      FROM session_messages_fts
-      JOIN session_messages m ON m.id = CAST(session_messages_fts.message_id AS INTEGER)
-      JOIN indexed_sessions s ON s.session_id = m.session_id
-      WHERE ${whereClauses.join(" AND ")}
-      ORDER BY bm25_score ASC, m.timestamp DESC, m.seq ASC
-      LIMIT ?
-    `;
-
-    const fetchCap = Math.max(limit * 40, 200);
-    const rawRows = db.prepare(sql).all(...bindArgs, fetchCap) as unknown as DiscoveryCandidateRow[];
-
-    // Deduplicate by session_id: combine session-level relevance (title + content hits)
-    // while preferring a content-matching message as the anchor over a title-only seq=0 row.
-    const grouped = new Map<
-      string,
-      {
-        bestRow: DiscoveryCandidateRow;
-        bestContentRow: DiscoveryCandidateRow | null;
-        bestScore: number;
-        hitCount: number;
-      }
-    >();
-    for (const row of rawRows) {
-      const score = Math.abs(row.bm25_score);
-      const hasContentHit = findBestMatchSpan(redactSecrets(row.content), query) !== null;
-      const existing = grouped.get(row.session_id);
-      if (!existing) {
-        grouped.set(row.session_id, {
-          bestRow: row,
-          bestContentRow: hasContentHit ? row : null,
-          bestScore: score,
-          hitCount: 1,
-        });
+      if (explicitSessionId) {
+        whereClauses.push("s.session_id = ?");
+        bindArgs.push(explicitSessionId);
       } else {
-        existing.hitCount++;
-        if (score > existing.bestScore) {
-          existing.bestScore = score;
-          existing.bestRow = row;
+        if (!includeCurrent && context.currentSessionId) {
+          whereClauses.push("s.session_id != ?");
+          bindArgs.push(context.currentSessionId);
         }
-        if (
-          hasContentHit &&
-          (!existing.bestContentRow || score > Math.abs(existing.bestContentRow.bm25_score))
-        ) {
-          existing.bestContentRow = row;
+        if (!includeSubagents) {
+          whereClauses.push("s.origin != 'subagent'");
+        }
+      }
+
+      if (workspaceFilter) {
+        whereClauses.push("LOWER(REPLACE(s.cwd, '\\', '/')) LIKE ? ESCAPE '\\'");
+        bindArgs.push(`%${escapeSqlLike(workspaceFilter)}%`);
+      }
+      if (roleFilter) {
+        whereClauses.push("m.role = ?");
+        bindArgs.push(roleFilter);
+      }
+      if (sinceMs !== undefined) {
+        whereClauses.push("(CASE WHEN m.timestamp > 0 THEN m.timestamp ELSE s.updated_at END) >= ?");
+        bindArgs.push(sinceMs);
+      }
+      if (untilMs !== undefined) {
+        whereClauses.push("(CASE WHEN m.timestamp > 0 THEN m.timestamp ELSE s.started_at END) <= ?");
+        bindArgs.push(untilMs);
+      }
+
+      const sql = `
+        SELECT
+          m.id, m.session_id, m.seq, m.turn, m.role, m.tool_name, m.timestamp, m.content, m.raw_length,
+          s.title, s.cwd, s.origin, s.agent_preset, s.started_at, s.updated_at, s.message_count,
+          bm25(session_messages_fts, 0.0, 0.0, 2.5, 1.0) AS bm25_score
+        FROM session_messages_fts
+        JOIN session_messages m ON m.id = CAST(session_messages_fts.message_id AS INTEGER)
+        JOIN indexed_sessions s ON s.session_id = m.session_id
+        WHERE ${whereClauses.join(" AND ")}
+        ORDER BY bm25_score ASC, m.timestamp DESC, m.seq ASC
+        LIMIT ?
+      `;
+
+      const fetchCap = Math.max(limit * 40, 200);
+      const rawRows = db.prepare(sql).all(...bindArgs, fetchCap) as unknown as DiscoveryCandidateRow[];
+
+      // Deduplicate by session_id: combine session-level relevance (title + content hits)
+      // while preferring a content-matching message as the anchor over a title-only seq=0 row.
+      const grouped = new Map<
+        string,
+        {
+          bestRow: DiscoveryCandidateRow;
+          bestContentRow: DiscoveryCandidateRow | null;
+          bestScore: number;
+          hitCount: number;
+        }
+      >();
+      for (const row of rawRows) {
+        const score = Math.abs(row.bm25_score);
+        const hasContentHit = findBestMatchSpan(redactSecrets(row.content), query) !== null;
+        const existing = grouped.get(row.session_id);
+        if (!existing) {
+          grouped.set(row.session_id, {
+            bestRow: row,
+            bestContentRow: hasContentHit ? row : null,
+            bestScore: score,
+            hitCount: 1,
+          });
+        } else {
+          existing.hitCount++;
+          if (score > existing.bestScore) {
+            existing.bestScore = score;
+            existing.bestRow = row;
+          }
+          if (
+            hasContentHit &&
+            (!existing.bestContentRow || score > Math.abs(existing.bestContentRow.bm25_score))
+          ) {
+            existing.bestContentRow = row;
+          }
+        }
+      }
+
+      bm25Candidates = [...grouped.values()]
+        .map((g) => {
+          const chosen = g.bestContentRow ?? g.bestRow;
+          // Modest multi-hit boost (e.g. matching both title and message content)
+          const combinedScore = g.bestScore * (1 + Math.min(0.35, (g.hitCount - 1) * 0.15));
+          return { ...chosen, combinedScore };
+        })
+        .sort((a, b) => b.combinedScore - a.combinedScore || b.updated_at - a.updated_at)
+        .slice(0, candidateCap);
+    }
+
+    // Channel 2: Semantic Vector (skipped when embedder absent, role === "tool", or no embeddings cached)
+    interface VectorSessionCandidate {
+      sessionId: string;
+      chunkId: number;
+      chunkKind: SessionSemanticChunkKind;
+      anchorSeq: number;
+      turn: number;
+      timestamp: number;
+      updatedAt: number;
+      similarity: number;
+      resolvedAnchor?: StoredMessageRow;
+    }
+
+    let searchMode: SessionSearchMode = "bm25";
+    let vectorCandidates: VectorSessionCandidate[] = [];
+    const needsExactMessageBoundsCheck =
+      sinceMs !== undefined || untilMs !== undefined || roleFilter !== undefined;
+
+    if (this.embedder && roleFilter !== "tool" && this.hasAnyStoredEmbeddings(db)) {
+      const safeQuery = redactSecrets(query);
+      const qEmbed = await this.embedQueryWithTimeout(safeQuery, context.signal);
+      if (qEmbed && !this.disposed) {
+        const qVec = qEmbed.vectors[0]!;
+        const cache = this.ensureVectorCache(db, qEmbed.model);
+        if (cache.size > 0) {
+          searchMode = "hybrid";
+          const bestBySession = new Map<string, VectorSessionCandidate>();
+
+          for (const entry of cache.values()) {
+            if (entry.dims !== qVec.length) continue;
+
+            // Strict filter parity with BM25 SQL
+            if (explicitSessionId) {
+              if (entry.sessionId !== explicitSessionId) continue;
+            } else {
+              if (!includeCurrent && context.currentSessionId && entry.sessionId === context.currentSessionId) {
+                continue;
+              }
+              if (!includeSubagents && entry.origin === "subagent") {
+                continue;
+              }
+            }
+
+            if (workspaceFilter && !entry.cwdNormalized.includes(workspaceFilter)) {
+              continue;
+            }
+
+            if (roleFilter === "user") {
+              if (entry.chunkKind !== "turn" || (entry.rolesMask & ROLE_MASK_USER) === 0) {
+                continue;
+              }
+            } else if (roleFilter === "assistant") {
+              if (entry.chunkKind !== "turn" || (entry.rolesMask & ROLE_MASK_ASSISTANT) === 0) {
+                continue;
+              }
+            }
+
+            // Compaction chunks carry a single compaction-event timestamp; check bounds immediately.
+            // Turn chunks may span different user/assistant timestamps in the same turn, so their
+            // exact message-level role + since/until check happens below via session_messages!
+            if (entry.chunkKind === "compaction") {
+              if (sinceMs !== undefined) {
+                const effSince = entry.timestamp > 0 ? entry.timestamp : entry.updatedAt;
+                if (effSince < sinceMs) continue;
+              }
+              if (untilMs !== undefined) {
+                const effUntil = entry.timestamp > 0 ? entry.timestamp : entry.startedAt;
+                if (effUntil > untilMs) continue;
+              }
+            }
+
+            const sim = dotProduct(qVec, entry.vector);
+            if (sim < MIN_SEMANTIC_SIMILARITY) continue;
+
+            let resolvedAnchor: StoredMessageRow | undefined;
+            if (needsExactMessageBoundsCheck) {
+              const matchedMsg = this.resolveAnchorMessageInBounds(
+                db,
+                entry,
+                roleFilter,
+                sinceMs,
+                untilMs,
+              );
+              if (!matchedMsg) continue;
+              resolvedAnchor = matchedMsg;
+            }
+
+            const effectiveAnchorSeq = resolvedAnchor ? resolvedAnchor.seq : entry.anchorSeq;
+            const effectiveTimestamp = resolvedAnchor ? resolvedAnchor.timestamp : entry.timestamp;
+
+            const prev = bestBySession.get(entry.sessionId);
+            if (
+              !prev ||
+              sim > prev.similarity ||
+              (sim === prev.similarity && effectiveTimestamp > prev.timestamp)
+            ) {
+              bestBySession.set(entry.sessionId, {
+                sessionId: entry.sessionId,
+                chunkId: entry.chunkId,
+                chunkKind: entry.chunkKind,
+                anchorSeq: effectiveAnchorSeq,
+                turn: entry.turn,
+                timestamp: effectiveTimestamp,
+                updatedAt: entry.updatedAt,
+                similarity: sim,
+                ...(resolvedAnchor ? { resolvedAnchor } : {}),
+              });
+            }
+          }
+
+          vectorCandidates = [...bestBySession.values()]
+            .sort((a, b) => b.similarity - a.similarity || b.updatedAt - a.updatedAt)
+            .slice(0, candidateCap);
         }
       }
     }
 
-    const deduped: Array<DiscoveryCandidateRow & { combinedScore: number }> = [...grouped.values()]
-      .map((g) => {
-        const chosen = g.bestContentRow ?? g.bestRow;
-        // Modest multi-hit boost (e.g. matching both title and message content)
-        const combinedScore = g.bestScore * (1 + Math.min(0.35, (g.hitCount - 1) * 0.15));
-        return { ...chosen, combinedScore };
-      })
-      .sort((a, b) => b.combinedScore - a.combinedScore || b.updated_at - a.updated_at)
-      .slice(0, limit);
+    // Fuse BM25 + Vector candidates via Reciprocal Rank Fusion (k = 60) when hybrid is active
+    interface ResolvedDiscoveryCandidate extends StoredMessageRow {
+      title: string;
+      cwd: string;
+      origin: string;
+      agent_preset: string;
+      started_at: number;
+      updated_at: number;
+      message_count: number;
+      finalScore: number;
+      matchChannels: SessionSearchMatchChannel[];
+      vectorChunkContent?: string;
+    }
+
+    const deduped: ResolvedDiscoveryCandidate[] = [];
+
+    if (searchMode === "hybrid") {
+      interface FusedSessionEntry {
+        sessionId: string;
+        bm25?: Bm25SessionCandidate;
+        bm25Rank?: number;
+        vec?: VectorSessionCandidate;
+        vecRank?: number;
+        rrfScore: number;
+        updatedAt: number;
+      }
+
+      const fused = new Map<string, FusedSessionEntry>();
+      for (let i = 0; i < bm25Candidates.length; i++) {
+        const b = bm25Candidates[i]!;
+        const rank = i + 1;
+        fused.set(b.session_id, {
+          sessionId: b.session_id,
+          bm25: b,
+          bm25Rank: rank,
+          rrfScore: 1 / (HYBRID_RRF_K + rank),
+          updatedAt: b.updated_at,
+        });
+      }
+      for (let i = 0; i < vectorCandidates.length; i++) {
+        const v = vectorCandidates[i]!;
+        const rank = i + 1;
+        const vecRrf = 1 / (HYBRID_RRF_K + rank);
+        const existing = fused.get(v.sessionId);
+        if (existing) {
+          existing.vec = v;
+          existing.vecRank = rank;
+          existing.rrfScore += vecRrf;
+        } else {
+          fused.set(v.sessionId, {
+            sessionId: v.sessionId,
+            vec: v,
+            vecRank: rank,
+            rrfScore: vecRrf,
+            updatedAt: v.updatedAt,
+          });
+        }
+      }
+
+      const orderedFused = [...fused.values()].sort((a, b) => {
+        if (b.rrfScore !== a.rrfScore) return b.rrfScore - a.rrfScore;
+        const aCh = (a.bm25 ? 1 : 0) + (a.vec ? 1 : 0);
+        const bCh = (b.bm25 ? 1 : 0) + (b.vec ? 1 : 0);
+        if (bCh !== aCh) return bCh - aCh;
+        const aSim = a.vec?.similarity ?? 0;
+        const bSim = b.vec?.similarity ?? 0;
+        if (bSim !== aSim) return bSim - aSim;
+        const aBm25 = a.bm25?.combinedScore ?? 0;
+        const bBm25 = b.bm25?.combinedScore ?? 0;
+        if (bBm25 !== aBm25) return bBm25 - aBm25;
+        return b.updatedAt - a.updatedAt;
+      });
+
+      const selectSession = db.prepare(
+        "SELECT * FROM indexed_sessions WHERE session_id = ? AND content_indexed = 1",
+      );
+      const selectChunkContent = db.prepare(
+        "SELECT content FROM session_semantic_chunks WHERE id = ?",
+      );
+
+      for (const entry of orderedFused) {
+        if (deduped.length >= limit) break;
+        const matchChannels: SessionSearchMatchChannel[] = [];
+        if (entry.bm25) matchChannels.push("bm25");
+        if (entry.vec) matchChannels.push("vector");
+
+        let chunkContent: string | undefined;
+        if (entry.vec) {
+          const cRow = selectChunkContent.get(entry.vec.chunkId) as { content: string } | undefined;
+          if (cRow?.content) chunkContent = redactSecrets(cRow.content);
+        }
+
+        if (entry.bm25) {
+          const b = entry.bm25;
+          deduped.push({
+            id: b.id,
+            session_id: b.session_id,
+            seq: b.seq,
+            turn: b.turn,
+            role: b.role,
+            tool_name: b.tool_name,
+            timestamp: b.timestamp,
+            content: b.content,
+            raw_length: b.raw_length,
+            title: b.title,
+            cwd: b.cwd,
+            origin: b.origin,
+            agent_preset: b.agent_preset,
+            started_at: b.started_at,
+            updated_at: b.updated_at,
+            message_count: b.message_count,
+            finalScore: entry.rrfScore,
+            matchChannels,
+            ...(chunkContent ? { vectorChunkContent: chunkContent } : {}),
+          });
+        } else if (entry.vec) {
+          const sess = selectSession.get(entry.sessionId) as IndexedSessionRow | undefined;
+          if (!sess) continue;
+          const anchorRow =
+            entry.vec.resolvedAnchor ??
+            this.resolveNearestAnchorMessage(
+              db,
+              entry.sessionId,
+              entry.vec.anchorSeq,
+              entry.vec.turn,
+              roleFilter,
+            );
+          if (!anchorRow) continue;
+          deduped.push({
+            ...anchorRow,
+            title: sess.title,
+            cwd: sess.cwd,
+            origin: sess.origin,
+            agent_preset: sess.agent_preset,
+            started_at: sess.started_at,
+            updated_at: sess.updated_at,
+            message_count: sess.message_count,
+            finalScore: entry.rrfScore,
+            matchChannels,
+            ...(chunkContent ? { vectorChunkContent: chunkContent } : {}),
+          });
+        }
+      }
+    } else {
+      for (const b of bm25Candidates.slice(0, limit)) {
+        deduped.push({
+          id: b.id,
+          session_id: b.session_id,
+          seq: b.seq,
+          turn: b.turn,
+          role: b.role,
+          tool_name: b.tool_name,
+          timestamp: b.timestamp,
+          content: b.content,
+          raw_length: b.raw_length,
+          title: b.title,
+          cwd: b.cwd,
+          origin: b.origin,
+          agent_preset: b.agent_preset,
+          started_at: b.started_at,
+          updated_at: b.updated_at,
+          message_count: b.message_count,
+          finalScore: b.combinedScore,
+          matchChannels: ["bm25"],
+        });
+      }
+    }
 
     const response: SessionSearchDiscoveryResponse = {
       shape: "discovery",
+      search_mode: searchMode,
       query: echoedQuery.text,
       results: [],
       estimated_tokens: maxTokens,
@@ -2171,9 +4055,12 @@ export class SessionSearchIndex {
 
       const safeTitle = redactSecrets(cand.title);
       const safeCwd = redactSecrets(cand.cwd);
-      const snippetSource = findBestMatchSpan(redactSecrets(cand.content), query)
+      const hasLiteralAnchorHit = findBestMatchSpan(redactSecrets(cand.content), query) !== null;
+      const snippetSource = hasLiteralAnchorHit
         ? cand.content
-        : safeTitle || cand.content;
+        : cand.vectorChunkContent
+          ? cand.vectorChunkContent
+          : safeTitle || cand.content;
 
       const item: SessionSearchDiscoveryItem = {
         session_id: redactSecrets(cand.session_id),
@@ -2183,7 +4070,8 @@ export class SessionSearchIndex {
         started_at: cand.started_at,
         updated_at: cand.updated_at,
         message_count: cand.message_count,
-        score: Number(cand.combinedScore.toFixed(4)),
+        score: Number(cand.finalScore.toFixed(searchMode === "hybrid" ? 6 : 4)),
+        match_channels: cand.matchChannels,
         detail: itemDetail,
         snippet: buildHighlightedSnippet(snippetSource, query, DEFAULT_SNIPPET_CHARS),
         anchor_seq: cand.seq,
@@ -2226,6 +4114,20 @@ export class SessionSearchIndex {
         if (maxTokens - measurePayloadTokens(response) < 65 && item.title.length > 48) {
           item.title = collapseSingleLine(item.title, 48);
           response.truncated = true;
+        }
+        if (rank === 0 && maxTokens - measurePayloadTokens(response) < 65) {
+          if (item.cwd.length > 0) {
+            item.cwd = "";
+            response.truncated = true;
+          }
+          if (maxTokens - measurePayloadTokens(response) < 65 && item.snippet.length > 0) {
+            item.snippet = "";
+            response.truncated = true;
+          }
+          if (maxTokens - measurePayloadTokens(response) < 65 && item.title.length > 20) {
+            item.title = collapseSingleLine(item.title, 20);
+            response.truncated = true;
+          }
         }
       };
 
@@ -2428,6 +4330,9 @@ export class SessionSearchIndex {
         }
         finalizeTokenCount(response);
       }
+      if (response.estimated_tokens > maxTokens) {
+        enforceEchoedFieldBudget(response, "query");
+      }
     }
     return response;
   }
@@ -2466,18 +4371,21 @@ export class SessionSearchIndex {
       .get(sessionId) as IndexedSessionRow | undefined;
 
     if (!sess) {
-      return finalizeTokenCount({
-        shape: "scroll" as const,
-        session_id: echoedSessionId.text,
-        found: false,
-        messages: [],
-        messages_before: 0,
-        messages_after: 0,
-        estimated_tokens: 0,
-        max_tokens: maxTokens,
-        truncated: echoedSessionId.truncated,
-        index_status: indexStatus,
-      });
+      return enforceEchoedFieldBudget(
+        {
+          shape: "scroll" as const,
+          session_id: echoedSessionId.text,
+          found: false,
+          messages: [],
+          messages_before: 0,
+          messages_after: 0,
+          estimated_tokens: 0,
+          max_tokens: maxTokens,
+          truncated: echoedSessionId.truncated,
+          index_status: indexStatus,
+        },
+        "session_id",
+      );
     }
 
     let anchorSeq = 0;
@@ -2621,7 +4529,7 @@ export class SessionSearchIndex {
     }
 
     enforceMessageListBudget(response, anchorSeq, updateScrollCounters);
-    return response;
+    return enforceEchoedFieldBudget(response, "session_id");
   }
 
   // -------------------------------------------------------------------------
@@ -2657,17 +4565,20 @@ export class SessionSearchIndex {
       .get(sessionId) as IndexedSessionRow | undefined;
 
     if (!sess) {
-      return finalizeTokenCount({
-        shape: "read" as const,
-        session_id: echoedSessionId.text,
-        found: false,
-        messages: [],
-        omitted_messages: 0,
-        estimated_tokens: 0,
-        max_tokens: maxTokens,
-        truncated: echoedSessionId.truncated,
-        index_status: indexStatus,
-      });
+      return enforceEchoedFieldBudget(
+        {
+          shape: "read" as const,
+          session_id: echoedSessionId.text,
+          found: false,
+          messages: [],
+          omitted_messages: 0,
+          estimated_tokens: 0,
+          max_tokens: maxTokens,
+          truncated: echoedSessionId.truncated,
+          index_status: indexStatus,
+        },
+        "session_id",
+      );
     }
 
     const rows = roleFilter
@@ -2782,7 +4693,7 @@ export class SessionSearchIndex {
     }
 
     enforceMessageListBudget(response, rows[0]?.seq, updateReadCounters);
-    return response;
+    return enforceEchoedFieldBudget(response, "session_id");
   }
 
   // -------------------------------------------------------------------------
@@ -2883,8 +4794,9 @@ export class SessionSearchIndex {
   }
 
   /**
-   * Cleanly cancel any pending background warm-up timer, abort in-flight sync,
-   * wait for it to unwind, and close the SQLite handle with zero leaked handles.
+   * Cleanly cancel any pending background warm-up & embedding backfill timers,
+   * abort in-flight sync/embedding calls, wait for them to unwind, clear vector cache,
+   * and close the SQLite handle with zero leaked handles.
    */
   async dispose(): Promise<void> {
     if (this.disposed) return;
@@ -2898,12 +4810,29 @@ export class SessionSearchIndex {
       this.warmupAbort.abort(new Error("SessionSearchIndex disposed"));
     }
 
+    if (this.backfillTimer) {
+      clearTimeout(this.backfillTimer);
+      this.backfillTimer = null;
+    }
+    if (this.backfillAbort && !this.backfillAbort.signal.aborted) {
+      this.backfillAbort.abort(new Error("SessionSearchIndex disposed"));
+    }
+
     if (this.activeWarmupPromise) {
       await this.activeWarmupPromise.catch(() => undefined);
     }
     if (this.activeSyncPromise) {
       await this.activeSyncPromise.catch(() => undefined);
     }
+    if (this.activeBackfillPromise) {
+      await this.activeBackfillPromise.catch(() => undefined);
+    }
+    if (this.activeEmbedPromise) {
+      await this.activeEmbedPromise.catch(() => undefined);
+    }
+
+    this.vectorCache.clear();
+    this.vectorCacheModel = null;
 
     if (this.db) {
       try {

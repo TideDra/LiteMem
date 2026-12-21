@@ -19,6 +19,9 @@ import type {
   DoctorSkillPromotionCluster,
   DoctorSummary,
   DoctorSuppressedCandidate,
+  EmbedMode,
+  EmbedTextsParams,
+  EmbedTextsResult,
   GetMemoryResponse,
   HealthResponse,
   ListSessionRevisionsResponse,
@@ -67,6 +70,9 @@ export type {
   DoctorSkillPromotionCluster,
   DoctorSummary,
   DoctorSuppressedCandidate,
+  EmbedMode,
+  EmbedTextsParams,
+  EmbedTextsResult,
   GetMemoryResponse,
   HealthResponse,
   ListSessionRevisionsResponse,
@@ -93,6 +99,17 @@ export type {
   WriterLeaseReleaseResponse,
   WriterLeaseRenewResponse,
 };
+
+export interface EmbedRequestParams {
+  texts: readonly string[];
+  mode?: EmbedMode;
+}
+
+export interface EmbedResponse {
+  model: string;
+  dims: number;
+  vectors: Float32Array[];
+}
 
 /** Three strictly isolated tool-execution roles per DESIGN.md §4.1. */
 export type AdapterRole = "main" | "fork_read_watcher" | "fork_write_extractor";

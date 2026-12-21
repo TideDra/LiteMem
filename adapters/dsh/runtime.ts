@@ -48,6 +48,7 @@ import {
   resolveDefaultSessionSearchDbPath,
   resolveDefaultSessionsDir,
   SessionSearchIndex,
+  type SessionSearchEmbedder,
 } from "./session-search.ts";
 import {
   clampCompactionRatios,
@@ -1918,11 +1919,36 @@ export class LiteMemDshAdapter {
 
     // 1. Initialize isolated SessionSearchIndex (if enabled) & register unified tools globally
     if (this.config.enableSessionSearch) {
+      const sessionSearchEmbedder: SessionSearchEmbedder = {
+        embed: async (texts, mode, options) => {
+          try {
+            return await this.client.embed(
+              { texts, mode },
+              {
+                signal: options?.signal,
+                ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+              },
+            );
+          } catch (err) {
+            if (err instanceof LiteMemClientError) {
+              if (err.code !== "ABORTED") {
+                this.log(`session-search embed fallback (${err.code}): ${err.message}`);
+              }
+              return null;
+            }
+            this.log(
+              `session-search embed fallback: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            return null;
+          }
+        },
+      };
       this.sessionSearchIndex = new SessionSearchIndex({
         sessionsDir: this.config.sessionsDir,
         dbPath: this.config.sessionSearchDbPath,
         defaultMaxTokens: this.config.sessionSearchDefaultMaxTokens,
         syncBudgetMs: this.config.sessionSearchSyncBudgetMs,
+        embedder: sessionSearchEmbedder,
         log: (msg) => this.log(msg),
       });
     }

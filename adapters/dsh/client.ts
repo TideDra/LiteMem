@@ -1,3 +1,4 @@
+import { normalizeVector } from "../../src/embedding.ts";
 import type {
   BootstrapResponse,
   CreateParams,
@@ -8,6 +9,9 @@ import type {
   DoctorCooldownRecord,
   DoctorParams,
   DoctorReport,
+  EmbedRequestParams,
+  EmbedResponse,
+  EmbedTextsResult,
   GetMemoryResponse,
   HealthResponse,
   ListSessionRevisionsResponse,
@@ -39,6 +43,7 @@ export interface LiteMemRequestOptions {
   leaseToken?: string;
   trackHit?: boolean;
   consolidator?: boolean;
+  timeoutMs?: number;
 }
 
 function normalizeRequestOptions(
@@ -279,6 +284,68 @@ export class LiteMemClient {
   ): Promise<SearchResponse> {
     const opts = normalizeRequestOptions(signalOrOptions);
     return this.requestJson<SearchResponse>("POST", "/v1/search", params, opts);
+  }
+
+  async embed(
+    params: EmbedRequestParams,
+    signalOrOptions?: AbortSignal | LiteMemRequestOptions,
+  ): Promise<EmbedResponse> {
+    const opts = normalizeRequestOptions(signalOrOptions);
+    const body = {
+      texts: Array.isArray(params.texts) ? [...params.texts] : params.texts,
+      ...(params.mode !== undefined ? { mode: params.mode } : {}),
+    };
+    const raw = await this.requestJson<EmbedTextsResult>("POST", "/v1/embed", body, opts);
+    if (
+      !raw ||
+      typeof raw !== "object" ||
+      typeof raw.model !== "string" ||
+      raw.model.trim().length === 0 ||
+      typeof raw.dims !== "number" ||
+      !Number.isInteger(raw.dims) ||
+      raw.dims <= 0 ||
+      !Array.isArray(raw.vectors)
+    ) {
+      throw new LiteMemClientError(
+        "Invalid embedding response from LiteMem POST /v1/embed",
+        "INVALID_RESPONSE",
+      );
+    }
+
+    const expectedCount = Array.isArray(params.texts) ? params.texts.length : 0;
+    if (raw.vectors.length !== expectedCount) {
+      throw new LiteMemClientError(
+        `Embedding response vector count mismatch: expected ${expectedCount}, got ${raw.vectors.length}`,
+        "INVALID_RESPONSE",
+      );
+    }
+
+    const vectors: Float32Array[] = [];
+    for (let i = 0; i < raw.vectors.length; i++) {
+      const vec = raw.vectors[i];
+      if (!Array.isArray(vec) || vec.length !== raw.dims) {
+        throw new LiteMemClientError(
+          `Invalid embedding vector length at index ${i}: expected ${raw.dims}, got ${Array.isArray(vec) ? vec.length : -1}`,
+          "INVALID_RESPONSE",
+        );
+      }
+      for (let j = 0; j < vec.length; j++) {
+        const v = vec[j];
+        if (typeof v !== "number" || !Number.isFinite(v)) {
+          throw new LiteMemClientError(
+            `Embedding vector contains non-finite value at index ${i}[${j}]`,
+            "INVALID_RESPONSE",
+          );
+        }
+      }
+      vectors.push(normalizeVector(vec));
+    }
+
+    return {
+      model: raw.model,
+      dims: raw.dims,
+      vectors,
+    };
   }
 
   async getMemory(

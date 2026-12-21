@@ -11,6 +11,7 @@ import {
   type BootstrapParams,
   type CreateParams,
   type DeleteParams,
+  type EmbedTextsParams,
   type ListMemoriesPageParams,
   type ListRecentRevisionsParams,
   type MemoryKind,
@@ -595,6 +596,59 @@ export function createHttpServer(
         writeFence?.assertWriteAllowed?.();
         sendJson(res, 200, result);
         return;
+      }
+
+      // 4b. POST /v1/embed (stateless embedding proxy reusing store's EmbeddingProvider & queryInstruction)
+      if (pathname === "/v1/embed") {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
+          return;
+        }
+
+        const isDisconnected = (): boolean =>
+          req.aborted || res.destroyed || res.closed || Boolean(res.socket?.destroyed);
+
+        if (isDisconnected()) {
+          return;
+        }
+
+        const disconnectAbort = new AbortController();
+        const onDisconnect = (): void => {
+          if (!res.writableEnded) {
+            disconnectAbort.abort(new Error("Client disconnected while awaiting embeddings"));
+          }
+        };
+        res.on("close", onDisconnect);
+        req.on("aborted", onDisconnect);
+
+        try {
+          const result = await store.embedTexts(parsed.value as EmbedTextsParams, {
+            signal: disconnectAbort.signal,
+          });
+          if (disconnectAbort.signal.aborted || res.writableEnded || isDisconnected()) {
+            return;
+          }
+          sendJson(res, 200, result);
+          return;
+        } catch (err) {
+          if (disconnectAbort.signal.aborted || res.writableEnded || isDisconnected()) {
+            return;
+          }
+          throw err;
+        } finally {
+          res.off("close", onDisconnect);
+          req.off("aborted", onDisconnect);
+        }
       }
 
       // 5. GET / POST /v1/memories
