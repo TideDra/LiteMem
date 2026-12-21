@@ -3,9 +3,16 @@ import type { AddressInfo } from "node:net";
 import { isSupportedMcpProtocolVersion, McpHandler } from "./mcp.ts";
 import { LiteMemError, type MemoryStore, type WriteFenceOptions } from "./store.ts";
 import {
+  MEMORY_KINDS,
+  MEMORY_LIST_SORTS,
+  MEMORY_LIST_STATUSES,
   type BootstrapParams,
   type CreateParams,
   type DeleteParams,
+  type ListMemoriesPageParams,
+  type MemoryKind,
+  type MemoryListSort,
+  type MemoryListStatusFilter,
   type RecallParams,
   type RestoreParams,
   type SearchParams,
@@ -17,6 +24,16 @@ import {
 import { WriterLeaseManager } from "./writer-lease.ts";
 
 const ALLOWED_LOCAL_ORIGIN_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const BASE10_UINT_RE = /^\d+$/u;
+const MAX_SAFE_INT32 = 2_147_483_647;
+
+function parseBoundedBase10Int(raw: string, min: number, max: number = MAX_SAFE_INT32): number | null {
+  const trimmed = raw.trim();
+  if (!BASE10_UINT_RE.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < min || parsed > max) return null;
+  return parsed;
+}
 
 /**
  * Validate HTTP Origin header for local-only Streamable HTTP MCP endpoints.
@@ -213,7 +230,7 @@ export function createHttpServer(
         return;
       }
 
-      // 1b. GET /v1/revisions?source_session=<id>&limit=<n> (read-only session revision audit)
+      // 1b. GET /v1/revisions?source_session=<id>&limit=<n> OR ?memory_id=<id>&limit=<n>
       if (pathname === "/v1/revisions") {
         if (method !== "GET") {
           res.writeHead(405, { allow: "GET" });
@@ -221,28 +238,41 @@ export function createHttpServer(
           return;
         }
         const sourceSession = url.searchParams.get("source_session")?.trim() ?? "";
-        if (sourceSession.length === 0) {
+        const memoryId = url.searchParams.get("memory_id")?.trim() ?? "";
+        if (sourceSession.length === 0 && memoryId.length === 0) {
           sendJson(res, 400, {
             error: "VALIDATION_ERROR",
-            message: "source_session query parameter is required",
+            message: "Either source_session or memory_id query parameter is required",
+          });
+          return;
+        }
+        if (sourceSession.length > 0 && memoryId.length > 0) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "Provide either source_session or memory_id query parameter, not both",
           });
           return;
         }
         const rawLimit = url.searchParams.get("limit");
         let limit = 100;
         if (rawLimit !== null && rawLimit.trim().length > 0) {
-          const parsedLimit = Number(rawLimit.trim());
-          if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+          const parsedLimit = parseBoundedBase10Int(rawLimit, 1);
+          if (parsedLimit === null) {
             sendJson(res, 400, {
               error: "VALIDATION_ERROR",
-              message: "limit must be a positive integer",
+              message: "limit must be a positive base-10 integer within 32-bit bounds",
             });
             return;
           }
           limit = Math.min(500, parsedLimit);
         }
-        const items = store.listRevisionsBySession(sourceSession, limit);
-        sendJson(res, 200, { source_session: sourceSession, items });
+        if (sourceSession.length > 0) {
+          const items = store.listRevisionsBySession(sourceSession, limit);
+          sendJson(res, 200, { source_session: sourceSession, items });
+          return;
+        }
+        const items = store.listRevisionsByMemory(memoryId, limit);
+        sendJson(res, 200, { memory_id: memoryId, items });
         return;
       }
 
@@ -385,10 +415,108 @@ export function createHttpServer(
         return;
       }
 
-      // 5. POST /v1/memories
+      // 5. GET / POST /v1/memories
       if (pathname === "/v1/memories") {
+        if (method === "GET") {
+          const params: ListMemoriesPageParams = {};
+
+          const rawKind = url.searchParams.get("kind");
+          if (rawKind !== null && rawKind.trim().length > 0) {
+            const trimmedKind = rawKind.trim();
+            if (!(MEMORY_KINDS as readonly string[]).includes(trimmedKind)) {
+              sendJson(res, 400, {
+                error: "VALIDATION_ERROR",
+                message: `Invalid kind "${trimmedKind}". Expected one of: ${MEMORY_KINDS.join(", ")}`,
+              });
+              return;
+            }
+            params.kind = trimmedKind as MemoryKind;
+          }
+
+          const rawScope = url.searchParams.get("scope");
+          if (rawScope !== null && rawScope.trim().length > 0) {
+            params.scope = rawScope.trim();
+          }
+
+          const rawStatus = url.searchParams.get("status");
+          if (rawStatus !== null && rawStatus.trim().length > 0) {
+            const trimmedStatus = rawStatus.trim();
+            if (!(MEMORY_LIST_STATUSES as readonly string[]).includes(trimmedStatus)) {
+              sendJson(res, 400, {
+                error: "VALIDATION_ERROR",
+                message: `Invalid status "${trimmedStatus}". Expected one of: ${MEMORY_LIST_STATUSES.join(", ")}`,
+              });
+              return;
+            }
+            params.status = trimmedStatus as MemoryListStatusFilter;
+          }
+
+          const rawPinned = url.searchParams.get("pinned");
+          if (rawPinned !== null && rawPinned.trim().length > 0) {
+            const trimmedPinned = rawPinned.trim();
+            if (trimmedPinned === "true") {
+              params.pinned = true;
+            } else if (trimmedPinned === "false") {
+              params.pinned = false;
+            } else {
+              sendJson(res, 400, {
+                error: "VALIDATION_ERROR",
+                message: `Invalid pinned "${trimmedPinned}". Expected "true" or "false"`,
+              });
+              return;
+            }
+          }
+
+          const rawSort = url.searchParams.get("sort");
+          if (rawSort !== null && rawSort.trim().length > 0) {
+            const trimmedSort = rawSort.trim();
+            if (!(MEMORY_LIST_SORTS as readonly string[]).includes(trimmedSort)) {
+              sendJson(res, 400, {
+                error: "VALIDATION_ERROR",
+                message: `Invalid sort "${trimmedSort}". Expected one of: ${MEMORY_LIST_SORTS.join(", ")}`,
+              });
+              return;
+            }
+            params.sort = trimmedSort as MemoryListSort;
+          }
+
+          const rawQ = url.searchParams.get("q");
+          if (rawQ !== null && rawQ.trim().length > 0) {
+            params.q = rawQ.trim();
+          }
+
+          const rawLimit = url.searchParams.get("limit");
+          if (rawLimit !== null && rawLimit.trim().length > 0) {
+            const parsedLimit = parseBoundedBase10Int(rawLimit, 1);
+            if (parsedLimit === null) {
+              sendJson(res, 400, {
+                error: "VALIDATION_ERROR",
+                message: "limit must be a positive base-10 integer within 32-bit bounds",
+              });
+              return;
+            }
+            params.limit = Math.min(200, parsedLimit);
+          }
+
+          const rawOffset = url.searchParams.get("offset");
+          if (rawOffset !== null && rawOffset.trim().length > 0) {
+            const parsedOffset = parseBoundedBase10Int(rawOffset, 0);
+            if (parsedOffset === null) {
+              sendJson(res, 400, {
+                error: "VALIDATION_ERROR",
+                message: "offset must be a non-negative base-10 integer within 32-bit bounds",
+              });
+              return;
+            }
+            params.offset = parsedOffset;
+          }
+
+          const page = await store.listMemoriesPage(params);
+          sendJson(res, 200, page);
+          return;
+        }
         if (method !== "POST") {
-          res.writeHead(405, { allow: "POST" });
+          res.writeHead(405, { allow: "GET, POST" });
           res.end();
           return;
         }

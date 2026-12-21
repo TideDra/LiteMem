@@ -2063,4 +2063,354 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
       store.close();
     }
   });
+
+  it("serves GET /v1/memories with filtering, LIKE wildcard escaping, unflushed usage-hit sorting, pagination, facets, and 400 validation", async () => {
+    const store = new MemoryStore({
+      config: {
+        dbPath: ":memory:",
+        embedding: { enabled: false },
+        consolidation: { usageFlushIntervalMs: 60_000 },
+      },
+    });
+    const started = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+
+    type MemoriesPage = {
+      memories: Array<{
+        id: string;
+        kind: string;
+        scope: string;
+        title: string;
+        applies_when: string;
+        content: string;
+        keywords: string;
+        pinned: boolean;
+        status: string;
+        created_at: number;
+        updated_at: number;
+        recall_count: number;
+        last_recalled_at: number;
+      }>;
+      total: number;
+      limit: number;
+      offset: number;
+      scopes: string[];
+      counts_by_kind: { preference: number; experience: number; fact: number; skill: number };
+      counts_by_status: { active: number; superseded: number; deleted: number };
+    };
+
+    const getPage = async (query: string = ""): Promise<{ status: number; data: any }> => {
+      const res = await fetch(`${started.url}/v1/memories${query ? `?${query}` : ""}`);
+      return { status: res.status, data: await res.json() };
+    };
+
+    const tick = () => new Promise((r) => setTimeout(r, 3));
+
+    try {
+      // Seed memories across kinds, scopes, pinned states, and special LIKE characters
+      const mPref = (
+        await store.create({
+          kind: "preference",
+          scope: "global",
+          title: "Target 100% test coverage",
+          applies_when: "writing unit tests",
+          keywords: "coverage, quality",
+          content: "Always aim for 100% branch coverage on core modules.",
+          pinned: true,
+          force: true,
+        })
+      ).memory!;
+      await tick();
+
+      const mExp = (
+        await store.create({
+          kind: "experience",
+          scope: "repo:/work/alpha",
+          title: "SQLite foo_bar lock pitfall",
+          applies_when: "debugging WAL busy errors",
+          keywords: "sqlite_wal, foo_bar",
+          content: "Avoid holding transactions open across network calls (1000ms timeout).",
+          pinned: false,
+          force: true,
+        })
+      ).memory!;
+      await tick();
+
+      const mFact = (
+        await store.create({
+          kind: "fact",
+          scope: "repo:/work/alpha",
+          title: "Windows artifact path",
+          applies_when: "packaging Windows builds",
+          keywords: "win32, paths",
+          content: "Build outputs live under C:\\build\\artifacts and fooXbar temp dir.",
+          pinned: false,
+          force: true,
+        })
+      ).memory!;
+      await tick();
+
+      const mSkill = (
+        await store.create({
+          kind: "skill",
+          scope: "repo:/work/beta",
+          title: "Release checklist SOP",
+          applies_when: "cutting a release tag",
+          keywords: "release, deploy, semver",
+          content: "## Steps\n1. Run tests\n2. Tag version\n3. Publish",
+          pinned: true,
+          force: true,
+        })
+      ).memory!;
+
+      const mToSupersede = (
+        await store.create({
+          kind: "fact",
+          scope: "repo:/work/alpha",
+          title: "Old port 8080",
+          content: "Legacy port was 8080.",
+          force: true,
+        })
+      ).memory!;
+
+      const mToDelete = (
+        await store.create({
+          kind: "experience",
+          scope: "global",
+          title: "Temporary migration note",
+          content: "Remove after v3 rollout completes.",
+          force: true,
+        })
+      ).memory!;
+
+      // Update mPref (the oldest created_at) so updated_at order differs from created_at order,
+      // and supersede mToSupersede at the same time
+      await store.update({
+        id: mPref.id,
+        content: "Always aim for 100% branch coverage on core modules (updated).",
+        replaces: [mToSupersede.id],
+      });
+      await store.delete({ id: mToDelete.id, reason: "rollout done" });
+
+      // 1. Default GET /v1/memories (status=active, sort=updated_at, limit=50, offset=0)
+      const def = await getPage();
+      assert.equal(def.status, 200);
+      const defPage = def.data as MemoriesPage;
+      assert.equal(defPage.total, 4);
+      assert.equal(defPage.limit, 50);
+      assert.equal(defPage.offset, 0);
+      assert.equal(defPage.memories.length, 4);
+      assert.deepEqual(defPage.scopes, ["global", "repo:/work/alpha", "repo:/work/beta"]);
+      assert.deepEqual(defPage.counts_by_kind, {
+        preference: 1,
+        experience: 1,
+        fact: 1,
+        skill: 1,
+      });
+      assert.deepEqual(defPage.counts_by_status, {
+        active: 4,
+        superseded: 1,
+        deleted: 1,
+      });
+      // mPref was updated most recently, so sort=updated_at puts it first
+      assert.equal(defPage.memories[0]!.id, mPref.id);
+
+      // 2. sort=created_at puts mSkill (newest active created_at) ahead of mPref (oldest created_at)
+      const byCreated = (await getPage("sort=created_at")).data as MemoriesPage;
+      assert.deepEqual(
+        byCreated.memories.map((m) => m.id),
+        [mSkill.id, mFact.id, mExp.id, mPref.id],
+      );
+
+      // 3. Filtering by kind, scope, status, pinned
+      const byKind = (await getPage("kind=skill")).data as MemoriesPage;
+      assert.equal(byKind.total, 1);
+      assert.equal(byKind.memories[0]!.id, mSkill.id);
+      // Facets stay global across the store regardless of active filter
+      assert.deepEqual(byKind.counts_by_kind, { preference: 1, experience: 1, fact: 1, skill: 1 });
+      assert.deepEqual(byKind.counts_by_status, { active: 4, superseded: 1, deleted: 1 });
+
+      const byScope = (await getPage(`scope=${encodeURIComponent("repo:/work/alpha")}`))
+        .data as MemoriesPage;
+      assert.equal(byScope.total, 2);
+      assert.deepEqual(
+        new Set(byScope.memories.map((m) => m.id)),
+        new Set([mExp.id, mFact.id]),
+      );
+
+      const byPinnedTrue = (await getPage("pinned=true")).data as MemoriesPage;
+      assert.equal(byPinnedTrue.total, 2);
+      assert.deepEqual(
+        new Set(byPinnedTrue.memories.map((m) => m.id)),
+        new Set([mPref.id, mSkill.id]),
+      );
+
+      const byPinnedFalse = (await getPage("pinned=false")).data as MemoriesPage;
+      assert.equal(byPinnedFalse.total, 2);
+      assert.deepEqual(
+        new Set(byPinnedFalse.memories.map((m) => m.id)),
+        new Set([mExp.id, mFact.id]),
+      );
+
+      const bySuperseded = (await getPage("status=superseded")).data as MemoriesPage;
+      assert.equal(bySuperseded.total, 1);
+      assert.equal(bySuperseded.memories[0]!.id, mToSupersede.id);
+
+      const byDeleted = (await getPage("status=deleted")).data as MemoriesPage;
+      assert.equal(byDeleted.total, 1);
+      assert.equal(byDeleted.memories[0]!.id, mToDelete.id);
+
+      const byAll = (await getPage("status=all")).data as MemoriesPage;
+      assert.equal(byAll.total, 6);
+
+      // 4. Case-insensitive q across title, content, keywords, applies_when + LIKE wildcard escaping
+      const qTitle = (await getPage(`q=${encodeURIComponent("RELEASE CHECKLIST")}`))
+        .data as MemoriesPage;
+      assert.deepEqual(
+        qTitle.memories.map((m) => m.id),
+        [mSkill.id],
+      );
+
+      const qKeywords = (await getPage(`q=${encodeURIComponent("SEMVER")}`)).data as MemoriesPage;
+      assert.deepEqual(
+        qKeywords.memories.map((m) => m.id),
+        [mSkill.id],
+      );
+
+      const qAppliesWhen = (await getPage(`q=${encodeURIComponent("WAL BUSY")}`))
+        .data as MemoriesPage;
+      assert.deepEqual(
+        qAppliesWhen.memories.map((m) => m.id),
+        [mExp.id],
+      );
+
+      // Literal '%' must match "100%" (mPref) and NOT "1000ms" (mExp)
+      const qPercent = (await getPage(`q=${encodeURIComponent("100%")}`)).data as MemoriesPage;
+      assert.deepEqual(
+        qPercent.memories.map((m) => m.id),
+        [mPref.id],
+      );
+
+      // Literal '_' must match "foo_bar" (mExp) and NOT "fooXbar" (mFact)
+      const qUnderscore = (await getPage(`q=${encodeURIComponent("foo_bar")}`))
+        .data as MemoriesPage;
+      assert.deepEqual(
+        qUnderscore.memories.map((m) => m.id),
+        [mExp.id],
+      );
+
+      // Literal '\' must match "C:\build\artifacts" (mFact)
+      const qBackslash = (await getPage(`q=${encodeURIComponent("C:\\build\\artifacts")}`))
+        .data as MemoriesPage;
+      assert.deepEqual(
+        qBackslash.memories.map((m) => m.id),
+        [mFact.id],
+      );
+
+      // 5. Unflushed usage hits: overlaid on default sort AND flushed before SQL ORDER BY on recall_count/last_recalled_at
+      const t1 = Date.now() + 1_000;
+      const t2 = t1 + 5_000;
+      const t3 = t2 + 5_000;
+
+      // Record 3 unflushed hits on mExp (older timestamp t1) and 1 unflushed hit on mFact (newer timestamp t2)
+      await postJson(`${started.url}/v1/usage-hits`, { ids: [mExp.id], timestamp: t1 - 200 });
+      await postJson(`${started.url}/v1/usage-hits`, { ids: [mExp.id], timestamp: t1 - 100 });
+      await postJson(`${started.url}/v1/usage-hits`, { ids: [mExp.id], timestamp: t1 });
+      await postJson(`${started.url}/v1/usage-hits`, { ids: [mFact.id], timestamp: t2 });
+
+      // Default sort=updated_at overlays pending hits without waiting for timer
+      const overlaid = (await getPage("sort=updated_at")).data as MemoriesPage;
+      const overlaidExp = overlaid.memories.find((m) => m.id === mExp.id)!;
+      assert.equal(overlaidExp.recall_count, 3);
+      assert.equal(overlaidExp.last_recalled_at, t1);
+
+      // sort=recall_count flushes pending hits first so SQL ORDER BY & pagination are exact
+      const byRecallPage1 = (await getPage("sort=recall_count&limit=2&offset=0"))
+        .data as MemoriesPage;
+      assert.equal(byRecallPage1.total, 4);
+      assert.equal(byRecallPage1.limit, 2);
+      assert.equal(byRecallPage1.offset, 0);
+      assert.deepEqual(
+        byRecallPage1.memories.map((m) => m.id),
+        [mExp.id, mFact.id],
+      );
+      assert.equal(byRecallPage1.memories[0]!.recall_count, 3);
+      assert.equal(byRecallPage1.memories[1]!.recall_count, 1);
+
+      const byRecallPage2 = (await getPage("sort=recall_count&limit=2&offset=2"))
+        .data as MemoriesPage;
+      assert.equal(byRecallPage2.total, 4);
+      assert.equal(byRecallPage2.memories.length, 2);
+      assert.equal(byRecallPage2.memories[0]!.recall_count, 0);
+
+      // Record a new unflushed hit on mSkill at newest timestamp t3 -> sort=last_recalled_at puts mSkill first
+      await postJson(`${started.url}/v1/usage-hits`, { ids: [mSkill.id], timestamp: t3 });
+      const byLastRecalled = (await getPage("sort=last_recalled_at")).data as MemoriesPage;
+      assert.deepEqual(
+        byLastRecalled.memories.slice(0, 3).map((m) => m.id),
+        [mSkill.id, mFact.id, mExp.id],
+      );
+      assert.equal(byLastRecalled.memories[0]!.last_recalled_at, t3);
+
+      // 6. Pagination limit clamping (> 200 -> 200) and out-of-range offset
+      const clamped = (await getPage("limit=999&offset=10")).data as MemoriesPage;
+      assert.equal(clamped.limit, 200);
+      assert.equal(clamped.offset, 10);
+      assert.equal(clamped.total, 4);
+      assert.deepEqual(clamped.memories, []);
+
+      // 7. POST /v1/memories still works on same path; unsupported method returns 405 with GET, POST
+      const createdViaPost = await postJson<{ status: string; memory: { id: string } }>(
+        `${started.url}/v1/memories`,
+        {
+          kind: "fact",
+          scope: "global",
+          title: "POST still works",
+          content: "Created via POST /v1/memories alongside GET /v1/memories.",
+          force: true,
+        },
+      );
+      assert.equal(createdViaPost.status, 200);
+      assert.equal(createdViaPost.data!.status, "created");
+
+      const putRes = await fetch(`${started.url}/v1/memories`, { method: "PUT" });
+      assert.equal(putRes.status, 405);
+      assert.equal(putRes.headers.get("allow"), "GET, POST");
+
+      // 8. Invalid query params (including huge / scientific-notation offset & limit) return 400 (never 500)
+      for (const badQuery of [
+        "kind=invalid",
+        "status=archived",
+        "pinned=yes",
+        "pinned=1",
+        "pinned=TRUE",
+        "sort=title",
+        "limit=0",
+        "limit=-5",
+        "limit=abc",
+        "limit=1.5",
+        "limit=1e20",
+        "limit=99999999999999999999",
+        "limit=2147483648",
+        "offset=-1",
+        "offset=xyz",
+        "offset=2.5",
+        "offset=1e20",
+        "offset=99999999999999999999",
+        "offset=2147483648",
+      ]) {
+        const badRes = await getPage(badQuery);
+        assert.equal(badRes.status, 400, `Expected 400 for query "${badQuery}"`);
+        assert.equal(badRes.data.error, "VALIDATION_ERROR");
+      }
+
+      // Direct store caller with huge offset clamps safely without SQLite datatype mismatch
+      const hugeDirect = await store.listMemoriesPage({ offset: 1e20, limit: 1e20 });
+      assert.equal(hugeDirect.limit, 200);
+      assert.equal(hugeDirect.offset, 2_147_483_647);
+      assert.deepEqual(hugeDirect.memories, []);
+    } finally {
+      await started.close();
+      store.close();
+    }
+  });
 });

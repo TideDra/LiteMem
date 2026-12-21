@@ -13,6 +13,20 @@ export const MEMORY_KINDS: readonly MemoryKind[] = [
 ] as const;
 export const MEMORY_ORIGINS: readonly MemoryOrigin[] = ["user", "agent"] as const;
 export const MEMORY_STATUSES: readonly MemoryStatus[] = ["active", "superseded", "deleted"] as const;
+export type MemoryListStatusFilter = MemoryStatus | "all";
+export type MemoryListSort = "updated_at" | "recall_count" | "last_recalled_at" | "created_at";
+export const MEMORY_LIST_STATUSES: readonly MemoryListStatusFilter[] = [
+  "active",
+  "superseded",
+  "deleted",
+  "all",
+] as const;
+export const MEMORY_LIST_SORTS: readonly MemoryListSort[] = [
+  "updated_at",
+  "recall_count",
+  "last_recalled_at",
+  "created_at",
+] as const;
 
 export interface MemoryRecord {
   id: string;
@@ -62,6 +76,21 @@ export interface SessionRevisionItem {
 export interface ListSessionRevisionsResponse {
   source_session: string;
   items: SessionRevisionItem[];
+}
+
+export interface MemoryRevisionItem {
+  rev_id: number;
+  memory_id: string;
+  action: RevisionAction;
+  reason: string | null;
+  source_session: string | null;
+  created_at: number;
+  prev_snapshot: Partial<MemoryRecord> | null;
+}
+
+export interface ListMemoryRevisionsResponse {
+  memory_id: string;
+  items: MemoryRevisionItem[];
 }
 
 export interface SearchParams {
@@ -365,6 +394,27 @@ export interface ListResponse {
   limit: number;
   offset: number;
   items: MemoryRecord[];
+}
+
+export interface ListMemoriesPageParams {
+  kind?: MemoryKind;
+  scope?: string;
+  status?: MemoryListStatusFilter;
+  pinned?: boolean;
+  sort?: MemoryListSort;
+  q?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListMemoriesPageResponse {
+  memories: MemoryRecord[];
+  total: number;
+  limit: number;
+  offset: number;
+  scopes: string[];
+  counts_by_kind: Record<MemoryKind, number>;
+  counts_by_status: Record<MemoryStatus, number>;
 }
 
 export interface ReindexParams {

@@ -186,3 +186,12 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
   2. **置顶保护（Pinned Preservation）**：每次 `memory_update` 前实时 `getMemory(id)`，硬拒绝将 `pinned: true` 改为 `pinned: false`，并硬拒绝经 `replaces: [...]` 覆盖任何 `pinned === true` 记忆除非保留/更新目标具有 `pinned: true`。
   3. **代码级技能防缩水**：在单次整理运行内追踪通过 `memory_get(id)` 读取过的技能 ID；任何针对既有 `kind === "skill"` 的 `memory_update` 若未在本轮先调用 `memory_get(id)` 一律代码级硬拒绝。
   4. **爆炸半径硬上限**：强制计数 `deletesUsed <= consolidateMaxDeletesPerRun`（默认 `3`）与 `writesUsed <= consolidateMaxWritesPerRun`（默认 `10`），达上限即返回结构化工具错误阻断后续写入，引导整理器安全收尾。
+
+### 4.8 独立全局记忆与技能管理面板插件（`@local/dsh-litemem-manager`，`adapters/dsh-manager/`）
+- **严格解耦架构**：与 `@local/dsh-litemem-memory`（`adapters/dsh/`）完全解耦，零交叉导入、零 LLM 工具注册、零会话/Agent/Bootstrap/Recall/Watcher/Extractor/Consolidator 钩子，可独立安装、启停或卸载；仅通过 Host 认证代理路由直连 `litemem.service`（`LITEMEM_URL`，默认 `http://127.0.0.1:1940`）。
+- **核心只读列表与单条修订历史接口（保持 4 表 `user_version = 3` 架构不变）**：
+  - `GET /v1/memories`（`MemoryStore.listMemoriesPage()`）：支持 `kind`/`scope`/`status`（`active|superseded|deleted|all`）/`pinned`（`true|false`）/`sort`（`updated_at|recall_count|last_recalled_at|created_at`）/`q`（参数化 `LOWER(...) LIKE ? ESCAPE '\'` 跨标题/正文/关键词/适用场景匹配）与 `limit`（1..200）/ `offset` 分页；按 `recall_count`/`last_recalled_at` 排序前自动冲刷挂起的使用命中并在返回时叠加实时命中；一次返回 `scopes`、活跃 `counts_by_kind` 与全局 `counts_by_status` 过滤分面。
+  - `GET /v1/revisions?memory_id=<id>&limit=<n>`（`MemoryStore.listRevisionsByMemory()`）：在不影响现有 `source_session` 行为的前提下支持按 `memory_id` 倒序返回修订历史及结构化解析的 `prev_snapshot`。
+- **Host 认证代理与零构建 Web UI**：
+  - Host（`adapters/dsh-manager/index.ts`）在 `/api/local/litemem-manager/*` 下注册 `health`、`doctor`、`memories`（`GET|POST`）、`search`（`POST`）、`memory`（`GET|PATCH|DELETE`）、`memory/restore`（`POST`）、`revisions`（`GET`）7 条路由，每条均前置强制 `ctx.connection.admit(req)`（未通过返回 `401`）、严格 HTTP 方法校验（`405`）与严格 ID/参数/URL 校验（防路径穿越与 SSRF）。
+  - Web UI（`adapters/dsh-manager/client.js`，零构建 React 19）按 DSH `0.2.3-alpha.4` 契约挂载至 `sidebar.panellist`（`id: "litemem-manager"`，中/英：`记忆管理` / `Memory`）与根 `main` 键值插槽，提供健康与 Bootstrap 预算栏、**全部记忆**（关键词筛选 + 语义混合检索 `%`/`BM25`、全量 `skill` 实时拉取、一键置顶、新建与 CAS `409` 冲突重载编辑、两步内联删除、变更历史时间线）、**回收站与归档**（`deleted`/`superseded` 一键无损恢复）与**健康体检（Doctor）**（6 类诊断视图与一键跳转查看）。

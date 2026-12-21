@@ -26,6 +26,8 @@ import {
 } from "./tokenizer.ts";
 import {
   MEMORY_KINDS,
+  MEMORY_LIST_SORTS,
+  MEMORY_LIST_STATUSES,
   MEMORY_ORIGINS,
   MEMORY_STATUSES,
   type BootstrapParams,
@@ -42,12 +44,17 @@ import {
   type DoctorReport,
   type DoctorSkillPromotionCluster,
   type HealthResponse,
+  type ListMemoriesPageParams,
+  type ListMemoriesPageResponse,
   type ListParams,
   type ListResponse,
   type LiteMemConfig,
   type MemoryKind,
+  type MemoryListSort,
+  type MemoryListStatusFilter,
   type MemoryOrigin,
   type MemoryRecord,
+  type MemoryRevisionItem,
   type MemoryStatus,
   type PartialLiteMemConfig,
   type RecallParams,
@@ -168,6 +175,45 @@ function assertStatus(status: unknown): MemoryStatus {
     );
   }
   return status as MemoryStatus;
+}
+
+function assertListStatus(status: unknown): MemoryListStatusFilter {
+  if (typeof status !== "string" || !(MEMORY_LIST_STATUSES as readonly string[]).includes(status)) {
+    throw new LiteMemError(
+      "INVALID_STATUS",
+      `Invalid status "${String(status)}". Expected one of: ${MEMORY_LIST_STATUSES.join(", ")}`,
+      400,
+    );
+  }
+  return status as MemoryListStatusFilter;
+}
+
+function assertListSort(sort: unknown): MemoryListSort {
+  if (typeof sort !== "string" || !(MEMORY_LIST_SORTS as readonly string[]).includes(sort)) {
+    throw new LiteMemError(
+      "INVALID_SORT",
+      `Invalid sort "${String(sort)}". Expected one of: ${MEMORY_LIST_SORTS.join(", ")}`,
+      400,
+    );
+  }
+  return sort as MemoryListSort;
+}
+
+function escapeSqlLikePattern(raw: string): string {
+  return raw.replace(/\\/gu, "\\\\").replace(/%/gu, "\\%").replace(/_/gu, "\\_");
+}
+
+function parseRevisionSnapshot(raw: string | null): Partial<MemoryRecord> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Partial<MemoryRecord>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 const CROSS_REPO_SHARED_KINDS: ReadonlySet<MemoryKind> = new Set<MemoryKind>([
@@ -825,6 +871,41 @@ export class MemoryStore {
         source_session: r.source_session || normalizedSession,
       };
     });
+  }
+
+  /**
+   * List up to `limit` (default 100, clamped 1..500) newest-first revisions for a single
+   * `memory_id`, with `prev_snapshot` parsed cleanly for UI revision-history inspection.
+   */
+  listRevisionsByMemory(memoryId: string, limit: number = 100): MemoryRevisionItem[] {
+    const normalizedId = typeof memoryId === "string" ? memoryId.trim() : "";
+    if (normalizedId.length === 0) {
+      throw new LiteMemError("VALIDATION_ERROR", "memory_id is required", 400);
+    }
+    const safeLimit =
+      typeof limit === "number" && Number.isFinite(limit)
+        ? Math.max(1, Math.min(500, Math.floor(limit)))
+        : 100;
+
+    const rows = this.db
+      .prepare(
+        `SELECT rev_id, memory_id, action, prev_snapshot, reason, source_session, created_at
+         FROM memory_revisions
+         WHERE memory_id = ?
+         ORDER BY rev_id DESC
+         LIMIT ?`,
+      )
+      .all(normalizedId, safeLimit) as unknown as RevisionRecord[];
+
+    return rows.map((r) => ({
+      rev_id: Number(r.rev_id),
+      memory_id: r.memory_id,
+      action: r.action,
+      reason: r.reason ?? null,
+      source_session: r.source_session ?? null,
+      created_at: Number(r.created_at),
+      prev_snapshot: parseRevisionSnapshot(r.prev_snapshot ?? null),
+    }));
   }
 
   private async embedSafe(
@@ -3379,6 +3460,150 @@ export class MemoryStore {
       limit,
       offset,
       items: rows.map((row) => this.applyPendingUsageHit(rowToMemory(row))),
+    };
+  }
+
+  /**
+   * Paginated, filterable, sortable listing of memories with instant UI filter facets
+   * (`scopes`, `counts_by_kind` for active memories, `counts_by_status`).
+   * Flushes pending usage hits before SQL ordering when sorting by `recall_count` or
+   * `last_recalled_at`, and always overlays any pending hits onto returned records.
+   */
+  async listMemoriesPage(params: ListMemoriesPageParams = {}): Promise<ListMemoriesPageResponse> {
+    const status: MemoryListStatusFilter =
+      params.status !== undefined ? assertListStatus(params.status) : "active";
+    const kind: MemoryKind | undefined =
+      params.kind !== undefined ? assertKind(params.kind) : undefined;
+    const pinned: boolean | undefined = assertOptionalBoolean(params.pinned, "pinned");
+    const sort: MemoryListSort =
+      params.sort !== undefined ? assertListSort(params.sort) : "updated_at";
+    const scope =
+      typeof params.scope === "string" && params.scope.trim().length > 0
+        ? params.scope.trim()
+        : undefined;
+    const q =
+      typeof params.q === "string" && params.q.trim().length > 0 ? params.q.trim() : undefined;
+
+    const MAX_SAFE_OFFSET = 2_147_483_647;
+    const limit =
+      typeof params.limit === "number" && Number.isFinite(params.limit)
+        ? Math.max(1, Math.min(200, Math.floor(params.limit)))
+        : 50;
+    const offset =
+      typeof params.offset === "number" && Number.isFinite(params.offset)
+        ? Math.max(0, Math.min(MAX_SAFE_OFFSET, Math.floor(params.offset)))
+        : 0;
+
+    if (sort === "recall_count" || sort === "last_recalled_at") {
+      await this.flushUsageHits();
+    }
+
+    const whereParts: string[] = [];
+    const sqlParams: SQLInputValue[] = [];
+
+    if (status !== "all") {
+      whereParts.push("status = ?");
+      sqlParams.push(status);
+    }
+
+    if (kind !== undefined) {
+      whereParts.push("kind = ?");
+      sqlParams.push(kind);
+    }
+
+    if (scope !== undefined) {
+      whereParts.push("scope = ?");
+      sqlParams.push(scope);
+    }
+
+    if (pinned !== undefined) {
+      whereParts.push("pinned = ?");
+      sqlParams.push(pinned ? 1 : 0);
+    }
+
+    if (q !== undefined) {
+      const pattern = `%${escapeSqlLikePattern(q.toLowerCase())}%`;
+      whereParts.push(
+        `(LOWER(title) LIKE ? ESCAPE '\\' OR LOWER(content) LIKE ? ESCAPE '\\' OR LOWER(keywords) LIKE ? ESCAPE '\\' OR LOWER(applies_when) LIKE ? ESCAPE '\\')`,
+      );
+      sqlParams.push(pattern, pattern, pattern, pattern);
+    }
+
+    const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+
+    let orderByClause: string;
+    switch (sort) {
+      case "recall_count":
+        orderByClause = "ORDER BY recall_count DESC, last_recalled_at DESC, updated_at DESC, id DESC";
+        break;
+      case "last_recalled_at":
+        orderByClause = "ORDER BY last_recalled_at DESC, recall_count DESC, updated_at DESC, id DESC";
+        break;
+      case "created_at":
+        orderByClause = "ORDER BY created_at DESC, updated_at DESC, id DESC";
+        break;
+      case "updated_at":
+      default:
+        orderByClause = "ORDER BY updated_at DESC, created_at DESC, id DESC";
+        break;
+    }
+
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM memories ${whereClause}`)
+      .get(...sqlParams) as { c: number };
+
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM memories ${whereClause}
+         ${orderByClause}
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...sqlParams, limit, offset) as unknown as RawMemoryRow[];
+
+    const scopeRows = this.db
+      .prepare(
+        `SELECT DISTINCT scope FROM memories
+         ORDER BY CASE WHEN scope = 'global' THEN 0 ELSE 1 END, scope ASC`,
+      )
+      .all() as unknown as Array<{ scope: string }>;
+
+    const countsByKind: Record<MemoryKind, number> = {
+      preference: 0,
+      experience: 0,
+      fact: 0,
+      skill: 0,
+    };
+    const kindRows = this.db
+      .prepare("SELECT kind, COUNT(*) AS c FROM memories WHERE status = 'active' GROUP BY kind")
+      .all() as unknown as Array<{ kind: string; c: number }>;
+    for (const row of kindRows) {
+      if (row.kind in countsByKind) {
+        countsByKind[row.kind as MemoryKind] = Number(row.c);
+      }
+    }
+
+    const countsByStatus: Record<MemoryStatus, number> = {
+      active: 0,
+      superseded: 0,
+      deleted: 0,
+    };
+    const statusRows = this.db
+      .prepare("SELECT status, COUNT(*) AS c FROM memories GROUP BY status")
+      .all() as unknown as Array<{ status: string; c: number }>;
+    for (const row of statusRows) {
+      if (row.status in countsByStatus) {
+        countsByStatus[row.status as MemoryStatus] = Number(row.c);
+      }
+    }
+
+    return {
+      memories: rows.map((row) => this.applyPendingUsageHit(rowToMemory(row))),
+      total: Number(countRow.c),
+      limit,
+      offset,
+      scopes: scopeRows.map((r) => r.scope),
+      counts_by_kind: countsByKind,
+      counts_by_status: countsByStatus,
     };
   }
 }

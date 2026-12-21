@@ -258,3 +258,188 @@ describe("GET /v1/memories/:id & LiteMemClient.getMemory", () => {
     }
   });
 });
+
+describe("GET /v1/revisions?memory_id=... & MemoryStore.listRevisionsByMemory", () => {
+  it("returns newest-first revisions with parsed prev_snapshot across create -> update -> delete -> restore while preserving source_session", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const client = new LiteMemClient({ baseUrl: srv.url });
+
+    try {
+      // 1. create
+      const created = await store.create({
+        kind: "preference",
+        scope: "global",
+        title: "Revision lifecycle v1",
+        applies_when: "during code reviews",
+        keywords: "review, v1",
+        content: "Body v1: prefer small commits.",
+        pinned: false,
+        source_session: "sess-rev-1",
+        reason: "initial rule",
+      });
+      assert.equal(created.status, "created");
+      const memId = created.memory!.id;
+
+      // Another memory whose revisions must stay isolated
+      const other = await store.create({
+        kind: "fact",
+        scope: "global",
+        title: "Other unrelated memory",
+        content: "Unrelated content.",
+        source_session: "sess-rev-1",
+        reason: "other create",
+      });
+      const otherId = other.memory!.id;
+
+      // 2. update (and supersede other)
+      const updated = await store.update({
+        id: memId,
+        title: "Revision lifecycle v2",
+        content: "Body v2: prefer small, well-tested commits.",
+        pinned: true,
+        replaces: [otherId],
+        source_session: "sess-rev-2",
+        reason: "expanded rule",
+      });
+      assert.equal(updated.status, "updated");
+
+      // 3. delete
+      const deleted = await store.delete({
+        id: memId,
+        source_session: "sess-rev-3",
+        reason: "temporarily retired",
+      });
+      assert.equal(deleted.status, "deleted");
+
+      // 4. restore
+      const restored = await store.restore({
+        id: memId,
+        source_session: "sess-rev-4",
+        reason: "re-enabled by user",
+      });
+      assert.equal(restored.status, "restored");
+
+      // Fetch via HTTP GET /v1/revisions?memory_id=<id>
+      const httpRes = await fetch(
+        `${srv.url}/v1/revisions?memory_id=${encodeURIComponent(memId)}`,
+      );
+      assert.equal(httpRes.status, 200);
+      const body = (await httpRes.json()) as {
+        memory_id: string;
+        items: Array<{
+          rev_id: number;
+          memory_id: string;
+          action: string;
+          reason: string | null;
+          source_session: string | null;
+          created_at: number;
+          prev_snapshot: Record<string, unknown> | null;
+        }>;
+      };
+
+      assert.equal(body.memory_id, memId);
+      assert.equal(body.items.length, 4);
+
+      // Strictly newest-first order: restore(update) -> delete -> update -> create
+      assert.deepEqual(
+        body.items.map((r) => r.rev_id),
+        [restored.revision_id, deleted.revision_id, updated.revision_id, created.revision_id],
+      );
+      assert.deepEqual(
+        body.items.map((r) => r.action),
+        ["update", "delete", "update", "create"],
+      );
+      assert.deepEqual(
+        body.items.map((r) => r.source_session),
+        ["sess-rev-4", "sess-rev-3", "sess-rev-2", "sess-rev-1"],
+      );
+
+      // Verify parsed prev_snapshot at each lifecycle step
+      // [0] restore: prev_snapshot was the deleted v2 state
+      assert.equal(body.items[0]!.reason, "restore: re-enabled by user");
+      assert.equal(body.items[0]!.prev_snapshot?.status, "deleted");
+      assert.equal(body.items[0]!.prev_snapshot?.title, "Revision lifecycle v2");
+      assert.equal(body.items[0]!.prev_snapshot?.pinned, true);
+
+      // [1] delete: prev_snapshot was the active v2 state
+      assert.equal(body.items[1]!.reason, "temporarily retired");
+      assert.equal(body.items[1]!.prev_snapshot?.status, "active");
+      assert.equal(body.items[1]!.prev_snapshot?.title, "Revision lifecycle v2");
+      assert.equal(
+        body.items[1]!.prev_snapshot?.content,
+        "Body v2: prefer small, well-tested commits.",
+      );
+
+      // [2] update: prev_snapshot was the active v1 state
+      assert.equal(body.items[2]!.reason, "expanded rule");
+      assert.equal(body.items[2]!.prev_snapshot?.status, "active");
+      assert.equal(body.items[2]!.prev_snapshot?.title, "Revision lifecycle v1");
+      assert.equal(body.items[2]!.prev_snapshot?.content, "Body v1: prefer small commits.");
+      assert.equal(body.items[2]!.prev_snapshot?.pinned, false);
+
+      // [3] create: prev_snapshot is null
+      assert.equal(body.items[3]!.reason, "initial rule");
+      assert.equal(body.items[3]!.prev_snapshot, null);
+
+      // Verify limit returns newest N in newest-first order
+      const limitedRes = await fetch(
+        `${srv.url}/v1/revisions?memory_id=${encodeURIComponent(memId)}&limit=2`,
+      );
+      assert.equal(limitedRes.status, 200);
+      const limitedBody = (await limitedRes.json()) as {
+        memory_id: string;
+        items: Array<{ rev_id: number; action: string }>;
+      };
+      assert.equal(limitedBody.items.length, 2);
+      assert.deepEqual(
+        limitedBody.items.map((r) => r.rev_id),
+        [restored.revision_id, deleted.revision_id],
+      );
+
+      // Verify other memory has its own isolated create + supersede revisions
+      const otherRevs = store.listRevisionsByMemory(otherId);
+      assert.deepEqual(
+        otherRevs.map((r) => r.action),
+        ["supersede", "create"],
+      );
+      assert.equal(otherRevs[0]!.prev_snapshot?.title, "Other unrelated memory");
+      assert.equal(otherRevs[1]!.prev_snapshot, null);
+
+      // Unknown memory_id returns 200 with empty items
+      const unknownRes = await fetch(`${srv.url}/v1/revisions?memory_id=mem_does_not_exist`);
+      assert.equal(unknownRes.status, 200);
+      const unknownBody = (await unknownRes.json()) as { memory_id: string; items: unknown[] };
+      assert.equal(unknownBody.memory_id, "mem_does_not_exist");
+      assert.deepEqual(unknownBody.items, []);
+
+      // Existing source_session endpoint still works identically
+      const bySession = await client.listSessionRevisions({ source_session: "sess-rev-1" });
+      assert.equal(bySession.source_session, "sess-rev-1");
+      assert.equal(bySession.items.length, 2);
+      assert.deepEqual(
+        bySession.items.map((r) => `${r.action}:${r.memory_id}`),
+        [`create:${memId}`, `create:${otherId}`],
+      );
+      assert.equal(bySession.items[0]!.title, "Revision lifecycle v1");
+
+      // 400 validation: neither supplied, both empty, both supplied, invalid limit
+      for (const badQuery of [
+        "",
+        "?source_session=&memory_id=",
+        "?memory_id=%20%20",
+        `?source_session=sess-rev-1&memory_id=${encodeURIComponent(memId)}`,
+        `?memory_id=${encodeURIComponent(memId)}&limit=0`,
+        `?memory_id=${encodeURIComponent(memId)}&limit=abc`,
+      ]) {
+        const res = await fetch(`${srv.url}/v1/revisions${badQuery}`);
+        assert.equal(res.status, 400, `Expected 400 for /v1/revisions${badQuery}`);
+      }
+    } finally {
+      await srv.close();
+      store.close();
+    }
+  });
+});
