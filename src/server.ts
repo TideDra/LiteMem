@@ -6,15 +6,20 @@ import {
   MEMORY_KINDS,
   MEMORY_LIST_SORTS,
   MEMORY_LIST_STATUSES,
+  RECENT_REVISION_SOURCES,
+  REVISION_ACTIONS,
   type BootstrapParams,
   type CreateParams,
   type DeleteParams,
   type ListMemoriesPageParams,
+  type ListRecentRevisionsParams,
   type MemoryKind,
   type MemoryListSort,
   type MemoryListStatusFilter,
   type RecallParams,
+  type RecentRevisionSourceFilter,
   type RestoreParams,
+  type RevisionAction,
   type SearchParams,
   type UpdateParams,
   type UsageHitsParams,
@@ -273,6 +278,87 @@ export function createHttpServer(
         }
         const items = store.listRevisionsByMemory(memoryId, limit);
         sendJson(res, 200, { memory_id: memoryId, items });
+        return;
+      }
+
+      // 1c. GET /v1/revisions/recent?action=...&source=...&source_session=...&limit=...&offset=...
+      if (pathname === "/v1/revisions/recent") {
+        if (method !== "GET") {
+          res.writeHead(405, { allow: "GET" });
+          res.end();
+          return;
+        }
+        const params: ListRecentRevisionsParams = {};
+
+        const rawAction = url.searchParams.get("action");
+        if (rawAction !== null && rawAction.trim().length > 0) {
+          const trimmedAction = rawAction.trim();
+          if (!(REVISION_ACTIONS as readonly string[]).includes(trimmedAction)) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: `Invalid action "${trimmedAction}". Expected one of: ${REVISION_ACTIONS.join(", ")}`,
+            });
+            return;
+          }
+          params.action = trimmedAction as RevisionAction;
+        }
+
+        const rawSource = url.searchParams.get("source");
+        if (rawSource !== null && rawSource.trim().length > 0) {
+          const trimmedSource = rawSource.trim();
+          if (!(RECENT_REVISION_SOURCES as readonly string[]).includes(trimmedSource)) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: `Invalid source "${trimmedSource}". Expected one of: ${RECENT_REVISION_SOURCES.join(", ")}`,
+            });
+            return;
+          }
+          params.source = trimmedSource as RecentRevisionSourceFilter;
+        }
+
+        const rawSourceSession = url.searchParams.get("source_session");
+        if (rawSourceSession !== null) {
+          if (rawSourceSession.length > 256) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: "source_session must be at most 256 characters",
+            });
+            return;
+          }
+          const trimmedSession = rawSourceSession.trim();
+          if (trimmedSession.length > 0) {
+            params.source_session = trimmedSession;
+          }
+        }
+
+        const rawLimit = url.searchParams.get("limit");
+        if (rawLimit !== null && rawLimit.trim().length > 0) {
+          const parsedLimit = parseBoundedBase10Int(rawLimit, 1);
+          if (parsedLimit === null) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: "limit must be a positive base-10 integer within 32-bit bounds",
+            });
+            return;
+          }
+          params.limit = Math.min(200, parsedLimit);
+        }
+
+        const rawOffset = url.searchParams.get("offset");
+        if (rawOffset !== null && rawOffset.trim().length > 0) {
+          const parsedOffset = parseBoundedBase10Int(rawOffset, 0);
+          if (parsedOffset === null) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: "offset must be a non-negative base-10 integer within 32-bit bounds",
+            });
+            return;
+          }
+          params.offset = parsedOffset;
+        }
+
+        const result = store.listRecentRevisions(params);
+        sendJson(res, 200, result);
         return;
       }
 

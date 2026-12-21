@@ -9,11 +9,19 @@
  *   talking directly to `litemem.service` (`LITEMEM_URL`, default `http://127.0.0.1:1940`).
  */
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 export const name = "litemem-manager";
 export const inject = ["connection"] as const;
 
 export const DEFAULT_LITEMEM_URL = "http://127.0.0.1:1940";
 export const DEFAULT_UPSTREAM_TIMEOUT_MS = 15_000;
+export const DEFAULT_MANAGER_SOURCE_SESSION = "web-manager";
+export const DEFAULT_CONSOLIDATE_WRITE_THRESHOLD = 20;
+export const DEFAULT_CONSOLIDATE_MIN_INTERVAL_MS = 24 * 3_600_000;
+export const DEFAULT_CONSOLIDATE_WEEKLY_INTERVAL_MS = 7 * 24 * 3_600_000;
 
 export const MANAGER_HEALTH_PATH = "/api/local/litemem-manager/health";
 export const MANAGER_DOCTOR_PATH = "/api/local/litemem-manager/doctor";
@@ -22,11 +30,17 @@ export const MANAGER_SEARCH_PATH = "/api/local/litemem-manager/search";
 export const MANAGER_MEMORY_PATH = "/api/local/litemem-manager/memory";
 export const MANAGER_MEMORY_RESTORE_PATH = "/api/local/litemem-manager/memory/restore";
 export const MANAGER_REVISIONS_PATH = "/api/local/litemem-manager/revisions";
+export const MANAGER_REVISIONS_RECENT_PATH = "/api/local/litemem-manager/revisions/recent";
+export const MANAGER_CONSOLIDATOR_PATH = "/api/local/litemem-manager/consolidator";
 
 const ALLOWED_KINDS = new Set(["preference", "experience", "fact", "skill"]);
 const ALLOWED_STATUSES = new Set(["active", "superseded", "deleted", "all"]);
 const ALLOWED_SORTS = new Set(["updated_at", "recall_count", "last_recalled_at", "created_at"]);
 const ALLOWED_ORIGINS = new Set(["user", "agent"]);
+const ALLOWED_REVISION_ACTIONS = new Set(["create", "update", "supersede", "delete"]);
+const ALLOWED_REVISION_SOURCES = new Set(["all", "consolidator", "session", "manager"]);
+const VALID_CONSOLIDATOR_STATUSES = new Set(["completed", "noop_clean", "skipped", "error"]);
+const VALID_CONSOLIDATOR_TRIGGERS = new Set(["auto_threshold", "auto_weekly", "manual"]);
 
 const CREATE_ALLOWED_KEYS = new Set([
   "kind",
@@ -73,8 +87,12 @@ const SEARCH_ALLOWED_KEYS = new Set([
 
 const MAX_WRITE_BODY_BYTES = 256 * 1024;
 const MAX_READ_BODY_BYTES = 64 * 1024;
+export const MAX_CONSOLIDATOR_STATE_BYTES = 2 * 1024 * 1024;
+const MAX_CONSOLIDATOR_HISTORY_ITEMS = 50;
 const MAX_QUERY_STRING_CHARS = 512;
+const MAX_SOURCE_SESSION_CHARS = 256;
 const STRICT_MEMORY_ID_RE = /^[A-Za-z0-9_.:-]+$/u;
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/u;
 const BASE10_UINT_RE = /^\d+$/u;
 const MAX_SAFE_INT32 = 2_147_483_647;
 
@@ -129,16 +147,54 @@ export interface DshManagerContextLike {
   };
 }
 
+export interface ManagerConsolidatorRunSummary {
+  readonly status: "completed" | "noop_clean" | "skipped" | "error";
+  readonly trigger: "auto_threshold" | "auto_weekly" | "manual";
+  readonly sourceSession: string;
+  readonly startedAt: number;
+  readonly finishedAt: number;
+  readonly clustersPresented: number;
+  readonly createdIds: string[];
+  readonly updatedIds: string[];
+  readonly supersededIds: string[];
+  readonly deletedIds: string[];
+  readonly writesUsed: number;
+  readonly deletesUsed: number;
+  readonly guardrailRejections: number;
+  readonly toolCallsExecuted: number;
+  readonly summary: string;
+  readonly error?: string;
+}
+
+export interface ManagerConsolidatorResponse {
+  readonly ok: true;
+  readonly state_path: string | null;
+  readonly exists: boolean;
+  readonly malformed: boolean;
+  readonly auto_enabled: boolean;
+  readonly last_run_at: number;
+  readonly last_doctor_at: number;
+  readonly writes_since_last_run: number;
+  readonly last_summary: ManagerConsolidatorRunSummary | null;
+  readonly history: ManagerConsolidatorRunSummary[];
+  readonly write_threshold: number;
+  readonly min_interval_ms: number;
+  readonly weekly_interval_ms: number;
+  readonly now: number;
+}
+
 export interface LiteMemManagerConfig {
   readonly baseUrl: string;
   readonly timeoutMs: number;
   readonly fetchImpl: typeof globalThis.fetch;
+  readonly consolidatorStatePath: string | null;
 }
 
 export interface PartialLiteMemManagerConfig {
   baseUrl?: string;
   timeoutMs?: number;
   fetchImpl?: typeof globalThis.fetch;
+  consolidatorStatePath?: string | null;
 }
 
 function jsonResponse(
@@ -194,6 +250,300 @@ export function normalizeUpstreamBaseUrl(raw: string): string {
   return `${parsed.origin}${normalizedPath}`;
 }
 
+export function resolveManagerConsolidatorStatePath(
+  inputPath: string | null | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (inputPath !== undefined) {
+    if (inputPath === null) return null;
+    const trimmed = inputPath.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  const envPath = env["LITEMEM_CONSOLIDATOR_STATE_PATH"];
+  if (envPath !== undefined) {
+    const trimmed = envPath.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  const xdgDataHome = env["XDG_DATA_HOME"]?.trim();
+  const dataRoot =
+    xdgDataHome && xdgDataHome.length > 0
+      ? xdgDataHome
+      : path.join(os.homedir(), ".local", "share");
+  return path.join(dataRoot, "litemem", "consolidator-state.json");
+}
+
+function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
+  if (typeof raw !== "string") return fallback;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return fallback;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
+  return Math.floor(parsed);
+}
+
+function parseBooleanEnv(raw: string | undefined, fallback: boolean): boolean {
+  if (typeof raw !== "string") return fallback;
+  const lower = raw.trim().toLowerCase();
+  if (lower === "1" || lower === "true" || lower === "yes" || lower === "on") return true;
+  if (lower === "0" || lower === "false" || lower === "no" || lower === "off") return false;
+  return fallback;
+}
+
+function toStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((v): v is string => typeof v === "string");
+}
+
+function toNonNegativeInt(raw: unknown): number {
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
+}
+
+function sanitizeConsolidatorRunSummary(raw: unknown): ManagerConsolidatorRunSummary | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj["status"] !== "string" || !VALID_CONSOLIDATOR_STATUSES.has(obj["status"])) {
+    return null;
+  }
+  if (typeof obj["trigger"] !== "string" || !VALID_CONSOLIDATOR_TRIGGERS.has(obj["trigger"])) {
+    return null;
+  }
+  if (typeof obj["sourceSession"] !== "string" || obj["sourceSession"].length === 0) {
+    return null;
+  }
+  if (typeof obj["startedAt"] !== "number" || !Number.isFinite(obj["startedAt"])) {
+    return null;
+  }
+  if (typeof obj["finishedAt"] !== "number" || !Number.isFinite(obj["finishedAt"])) {
+    return null;
+  }
+  if (typeof obj["summary"] !== "string") {
+    return null;
+  }
+  return {
+    status: obj["status"] as ManagerConsolidatorRunSummary["status"],
+    trigger: obj["trigger"] as ManagerConsolidatorRunSummary["trigger"],
+    sourceSession: obj["sourceSession"],
+    startedAt: obj["startedAt"],
+    finishedAt: obj["finishedAt"],
+    clustersPresented: toNonNegativeInt(obj["clustersPresented"]),
+    createdIds: toStringArray(obj["createdIds"]),
+    updatedIds: toStringArray(obj["updatedIds"]),
+    supersededIds: toStringArray(obj["supersededIds"]),
+    deletedIds: toStringArray(obj["deletedIds"]),
+    writesUsed: toNonNegativeInt(obj["writesUsed"]),
+    deletesUsed: toNonNegativeInt(obj["deletesUsed"]),
+    guardrailRejections: toNonNegativeInt(obj["guardrailRejections"]),
+    toolCallsExecuted: toNonNegativeInt(obj["toolCallsExecuted"]),
+    summary: obj["summary"],
+    ...(typeof obj["error"] === "string" ? { error: obj["error"] } : {}),
+  };
+}
+
+type BoundedFileReadResult =
+  | { readonly kind: "missing" }
+  | { readonly kind: "oversized" }
+  | { readonly kind: "ok"; readonly text: string };
+
+/**
+ * Read a UTF-8 text file via a single opened FileHandle (`open` -> `fh.stat()` ->
+ * bounded `fh.read()` loop capped at `maxBytes + 1`) to eliminate TOCTOU races
+ * across atomic renames and strictly bound memory consumption.
+ */
+export async function readBoundedTextFile(
+  filePath: string,
+  maxBytes: number = MAX_CONSOLIDATOR_STATE_BYTES,
+): Promise<BoundedFileReadResult> {
+  const safeMax = Math.max(0, Math.floor(maxBytes));
+  let fh: fs.promises.FileHandle;
+  try {
+    fh = await fs.promises.open(filePath, "r");
+  } catch {
+    return { kind: "missing" };
+  }
+
+  try {
+    const stat = await fh.stat();
+    if (!stat.isFile()) {
+      return { kind: "missing" };
+    }
+    if (stat.size > safeMax) {
+      return { kind: "oversized" };
+    }
+
+    const readCap = safeMax + 1;
+    const chunkSize = Math.min(64 * 1024, readCap);
+    const chunks: Buffer[] = [];
+    let totalRead = 0;
+
+    while (totalRead < readCap) {
+      const toRead = Math.min(chunkSize, readCap - totalRead);
+      const buf = Buffer.allocUnsafe(toRead);
+      const { bytesRead } = await fh.read(buf, 0, toRead, null);
+      if (bytesRead <= 0) break;
+      totalRead += bytesRead;
+      if (totalRead > safeMax) {
+        return { kind: "oversized" };
+      }
+      chunks.push(bytesRead === toRead ? buf : buf.subarray(0, bytesRead));
+    }
+
+    return {
+      kind: "ok",
+      text: Buffer.concat(chunks, totalRead).toString("utf8"),
+    };
+  } catch {
+    return { kind: "missing" };
+  } finally {
+    await fh.close().catch(() => {});
+  }
+}
+
+export async function readConsolidatorStateResponse(
+  filePath: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+  nowMs: number = Date.now(),
+): Promise<ManagerConsolidatorResponse> {
+  const auto_enabled = parseBooleanEnv(env["LITEMEM_AUTO_CONSOLIDATION"], true);
+  const write_threshold = parsePositiveIntEnv(
+    env["LITEMEM_CONSOLIDATE_WRITE_THRESHOLD"],
+    DEFAULT_CONSOLIDATE_WRITE_THRESHOLD,
+  );
+  const min_interval_ms = parsePositiveIntEnv(
+    env["LITEMEM_CONSOLIDATE_MIN_INTERVAL_MS"],
+    DEFAULT_CONSOLIDATE_MIN_INTERVAL_MS,
+  );
+  const weekly_interval_ms = parsePositiveIntEnv(
+    env["LITEMEM_CONSOLIDATE_WEEKLY_INTERVAL_MS"],
+    DEFAULT_CONSOLIDATE_WEEKLY_INTERVAL_MS,
+  );
+
+  const base = {
+    ok: true as const,
+    state_path: filePath,
+    auto_enabled,
+    write_threshold,
+    min_interval_ms,
+    weekly_interval_ms,
+    now: nowMs,
+  };
+
+  if (!filePath) {
+    return {
+      ...base,
+      exists: false,
+      malformed: false,
+      last_run_at: 0,
+      last_doctor_at: 0,
+      writes_since_last_run: 0,
+      last_summary: null,
+      history: [],
+    };
+  }
+
+  const fileRes = await readBoundedTextFile(filePath, MAX_CONSOLIDATOR_STATE_BYTES);
+  if (fileRes.kind === "missing") {
+    return {
+      ...base,
+      exists: false,
+      malformed: false,
+      last_run_at: 0,
+      last_doctor_at: 0,
+      writes_since_last_run: 0,
+      last_summary: null,
+      history: [],
+    };
+  }
+  if (fileRes.kind === "oversized") {
+    return {
+      ...base,
+      exists: true,
+      malformed: true,
+      last_run_at: 0,
+      last_doctor_at: 0,
+      writes_since_last_run: 0,
+      last_summary: null,
+      history: [],
+    };
+  }
+
+  const rawText = fileRes.text.trim();
+
+  if (rawText.length === 0) {
+    return {
+      ...base,
+      exists: true,
+      malformed: false,
+      last_run_at: 0,
+      last_doctor_at: 0,
+      writes_since_last_run: 0,
+      last_summary: null,
+      history: [],
+    };
+  }
+
+  let parsedUnknown: unknown;
+  try {
+    parsedUnknown = JSON.parse(rawText);
+  } catch {
+    return {
+      ...base,
+      exists: true,
+      malformed: true,
+      last_run_at: 0,
+      last_doctor_at: 0,
+      writes_since_last_run: 0,
+      last_summary: null,
+      history: [],
+    };
+  }
+
+  if (!parsedUnknown || typeof parsedUnknown !== "object" || Array.isArray(parsedUnknown)) {
+    return {
+      ...base,
+      exists: true,
+      malformed: true,
+      last_run_at: 0,
+      last_doctor_at: 0,
+      writes_since_last_run: 0,
+      last_summary: null,
+      history: [],
+    };
+  }
+
+  const parsed = parsedUnknown as Record<string, unknown>;
+  const rawLastSummary = sanitizeConsolidatorRunSummary(parsed["lastSummary"]);
+  const history: ManagerConsolidatorRunSummary[] = Array.isArray(parsed["history"])
+    ? parsed["history"]
+        .map((entry) => sanitizeConsolidatorRunSummary(entry))
+        .filter((entry): entry is ManagerConsolidatorRunSummary => entry !== null)
+        .slice(0, MAX_CONSOLIDATOR_HISTORY_ITEMS)
+    : rawLastSummary
+      ? [rawLastSummary]
+      : [];
+  const last_summary = rawLastSummary ?? (history.length > 0 ? history[0]! : null);
+
+  return {
+    ...base,
+    exists: true,
+    malformed: false,
+    last_run_at:
+      typeof parsed["lastRunAt"] === "number" &&
+      Number.isFinite(parsed["lastRunAt"]) &&
+      parsed["lastRunAt"] >= 0
+        ? parsed["lastRunAt"]
+        : 0,
+    last_doctor_at:
+      typeof parsed["lastDoctorAt"] === "number" &&
+      Number.isFinite(parsed["lastDoctorAt"]) &&
+      parsed["lastDoctorAt"] >= 0
+        ? parsed["lastDoctorAt"]
+        : 0,
+    writes_since_last_run: toNonNegativeInt(parsed["writesSinceLastRun"]),
+    last_summary,
+    history,
+  };
+}
+
 export function resolveManagerConfig(
   input: PartialLiteMemManagerConfig = {},
 ): LiteMemManagerConfig {
@@ -211,8 +561,9 @@ export function resolveManagerConfig(
       : DEFAULT_UPSTREAM_TIMEOUT_MS;
 
   const fetchImpl = input.fetchImpl ?? globalThis.fetch;
+  const consolidatorStatePath = resolveManagerConsolidatorStatePath(input.consolidatorStatePath);
 
-  return { baseUrl, timeoutMs, fetchImpl };
+  return { baseUrl, timeoutMs, fetchImpl, consolidatorStatePath };
 }
 
 /**
@@ -314,6 +665,40 @@ function validateOptionalExpectedUpdatedAt(value: unknown): Response | null {
     });
   }
   return null;
+}
+
+function resolveManualSourceSession(
+  body: Record<string, unknown>,
+): { ok: true; value: string } | { ok: false; response: Response } {
+  const raw = body["source_session"];
+  if (raw === undefined) {
+    return { ok: true, value: DEFAULT_MANAGER_SOURCE_SESSION };
+  }
+  if (typeof raw !== "string") {
+    return {
+      ok: false,
+      response: jsonResponse(400, {
+        ok: false,
+        error: "VALIDATION_ERROR",
+        message: 'Field "source_session" must be a string',
+      }),
+    };
+  }
+  if (raw.length > MAX_SOURCE_SESSION_CHARS || CONTROL_CHARS_RE.test(raw)) {
+    return {
+      ok: false,
+      response: jsonResponse(400, {
+        ok: false,
+        error: "VALIDATION_ERROR",
+        message: `Field "source_session" must be a safe string of at most ${MAX_SOURCE_SESSION_CHARS} characters`,
+      }),
+    };
+  }
+  const trimmed = raw.trim();
+  return {
+    ok: true,
+    value: trimmed.length > 0 ? trimmed : DEFAULT_MANAGER_SOURCE_SESSION,
+  };
 }
 
 function resolveMemoryIdFromQueryAndBody(
@@ -450,6 +835,18 @@ export class LiteMemManagerHost {
           methods: ["GET"],
           requestBody: "buffered",
           fetch: (req) => this.handleRevisions(req),
+        },
+        {
+          path: MANAGER_REVISIONS_RECENT_PATH,
+          methods: ["GET"],
+          requestBody: "buffered",
+          fetch: (req) => this.handleRecentRevisions(req),
+        },
+        {
+          path: MANAGER_CONSOLIDATOR_PATH,
+          methods: ["GET"],
+          requestBody: "buffered",
+          fetch: (req) => this.handleConsolidator(req),
         },
       ];
 
@@ -806,8 +1203,16 @@ export class LiteMemManagerHost {
       });
     }
 
+    const sourceSessionRes = resolveManualSourceSession(body);
+    if (!sourceSessionRes.ok) return sourceSessionRes.response;
+
+    const forwardBody: Record<string, unknown> = {
+      ...body,
+      source_session: sourceSessionRes.value,
+    };
+
     return this.proxyUpstream("POST", "/v1/memories", {
-      body,
+      body: forwardBody,
       signal: request.signal,
     });
   }
@@ -941,7 +1346,13 @@ export class LiteMemManagerHost {
       const casErr = validateOptionalExpectedUpdatedAt(body["expected_updated_at"]);
       if (casErr) return casErr;
 
-      const forwardBody: Record<string, unknown> = { ...body };
+      const sourceSessionRes = resolveManualSourceSession(body);
+      if (!sourceSessionRes.ok) return sourceSessionRes.response;
+
+      const forwardBody: Record<string, unknown> = {
+        ...body,
+        source_session: sourceSessionRes.value,
+      };
       delete forwardBody["id"];
       return this.proxyUpstream("PATCH", `/v1/memories/${encodeURIComponent(resolved.id)}`, {
         body: forwardBody,
@@ -971,7 +1382,13 @@ export class LiteMemManagerHost {
     const casErr = validateOptionalExpectedUpdatedAt(body["expected_updated_at"]);
     if (casErr) return casErr;
 
-    const forwardBody: Record<string, unknown> = { ...body };
+    const sourceSessionRes = resolveManualSourceSession(body);
+    if (!sourceSessionRes.ok) return sourceSessionRes.response;
+
+    const forwardBody: Record<string, unknown> = {
+      ...body,
+      source_session: sourceSessionRes.value,
+    };
     delete forwardBody["id"];
     return this.proxyUpstream("DELETE", `/v1/memories/${encodeURIComponent(resolved.id)}`, {
       body: forwardBody,
@@ -1007,7 +1424,13 @@ export class LiteMemManagerHost {
     const casErr = validateOptionalExpectedUpdatedAt(body["expected_updated_at"]);
     if (casErr) return casErr;
 
-    const forwardBody: Record<string, unknown> = { ...body };
+    const sourceSessionRes = resolveManualSourceSession(body);
+    if (!sourceSessionRes.ok) return sourceSessionRes.response;
+
+    const forwardBody: Record<string, unknown> = {
+      ...body,
+      source_session: sourceSessionRes.value,
+    };
     delete forwardBody["id"];
     return this.proxyUpstream("POST", `/v1/memories/${encodeURIComponent(resolved.id)}/restore`, {
       body: forwardBody,
@@ -1049,6 +1472,98 @@ export class LiteMemManagerHost {
     return this.proxyUpstream("GET", `/v1/revisions?${qs.toString()}`, {
       signal: request.signal,
     });
+  }
+
+  private async handleRecentRevisions(request: Request): Promise<Response> {
+    const method = (request.method || "GET").toUpperCase();
+    if (method !== "GET") {
+      return methodNotAllowedResponse("GET");
+    }
+
+    const url = new URL(request.url, "http://localhost");
+    const qs = new URLSearchParams();
+
+    const rawAction = url.searchParams.get("action");
+    if (rawAction !== null && rawAction.trim().length > 0) {
+      const trimmed = rawAction.trim();
+      if (!ALLOWED_REVISION_ACTIONS.has(trimmed)) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: `Invalid action "${trimmed}"`,
+        });
+      }
+      qs.set("action", trimmed);
+    }
+
+    const rawSource = url.searchParams.get("source");
+    if (rawSource !== null && rawSource.trim().length > 0) {
+      const trimmed = rawSource.trim();
+      if (!ALLOWED_REVISION_SOURCES.has(trimmed)) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: `Invalid source "${trimmed}"`,
+        });
+      }
+      qs.set("source", trimmed);
+    }
+
+    const rawSourceSession = url.searchParams.get("source_session");
+    if (rawSourceSession !== null) {
+      if (rawSourceSession.length > MAX_SOURCE_SESSION_CHARS || CONTROL_CHARS_RE.test(rawSourceSession)) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: `source_session must be a safe string of at most ${MAX_SOURCE_SESSION_CHARS} characters`,
+        });
+      }
+      const trimmed = rawSourceSession.trim();
+      if (trimmed.length > 0) {
+        qs.set("source_session", trimmed);
+      }
+    }
+
+    const rawLimit = url.searchParams.get("limit");
+    if (rawLimit !== null && rawLimit.trim().length > 0) {
+      const parsed = parseBoundedBase10Int(rawLimit, 1);
+      if (parsed === null) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: "limit must be a positive base-10 integer within 32-bit bounds",
+        });
+      }
+      qs.set("limit", String(Math.min(200, parsed)));
+    }
+
+    const rawOffset = url.searchParams.get("offset");
+    if (rawOffset !== null && rawOffset.trim().length > 0) {
+      const parsed = parseBoundedBase10Int(rawOffset, 0);
+      if (parsed === null) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: "offset must be a non-negative base-10 integer within 32-bit bounds",
+        });
+      }
+      qs.set("offset", String(parsed));
+    }
+
+    const querySuffix = qs.toString() ? `?${qs.toString()}` : "";
+    return this.proxyUpstream("GET", `/v1/revisions/recent${querySuffix}`, {
+      signal: request.signal,
+    });
+  }
+
+  private async handleConsolidator(request: Request): Promise<Response> {
+    const method = (request.method || "GET").toUpperCase();
+    if (method !== "GET") {
+      return methodNotAllowedResponse("GET");
+    }
+
+    const payload = await readConsolidatorStateResponse(this.config.consolidatorStatePath);
+    return jsonResponse(200, payload);
   }
 }
 

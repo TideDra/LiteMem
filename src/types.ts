@@ -27,6 +27,19 @@ export const MEMORY_LIST_SORTS: readonly MemoryListSort[] = [
   "last_recalled_at",
   "created_at",
 ] as const;
+export const REVISION_ACTIONS: readonly RevisionAction[] = [
+  "create",
+  "update",
+  "supersede",
+  "delete",
+] as const;
+export type RecentRevisionSourceFilter = "all" | "consolidator" | "session" | "manager";
+export const RECENT_REVISION_SOURCES: readonly RecentRevisionSourceFilter[] = [
+  "all",
+  "consolidator",
+  "session",
+  "manager",
+] as const;
 
 export interface MemoryRecord {
   id: string;
@@ -91,6 +104,29 @@ export interface MemoryRevisionItem {
 export interface ListMemoryRevisionsResponse {
   memory_id: string;
   items: MemoryRevisionItem[];
+}
+
+export interface RecentRevisionItem extends MemoryRevisionItem {
+  memory_title: string | null;
+  memory_kind: MemoryKind | null;
+  memory_scope: string | null;
+  memory_status: MemoryStatus | null;
+  memory_pinned: boolean | null;
+}
+
+export interface ListRecentRevisionsParams {
+  action?: RevisionAction;
+  source?: RecentRevisionSourceFilter;
+  source_session?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ListRecentRevisionsResult {
+  items: RecentRevisionItem[];
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface SearchParams {

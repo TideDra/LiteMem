@@ -34,9 +34,13 @@
         memory: "/api/local/litemem-manager/memory",
         restore: "/api/local/litemem-manager/memory/restore",
         revisions: "/api/local/litemem-manager/revisions",
+        recentRevisions: "/api/local/litemem-manager/revisions/recent",
+        consolidator: "/api/local/litemem-manager/consolidator",
       };
 
       const KINDS = ["preference", "experience", "fact", "skill"];
+      const LOG_ACTIONS = ["create", "update", "supersede", "delete"];
+      const LOG_SOURCES = ["all", "session", "consolidator", "manager"];
 
       const DICT = {
         zh: {
@@ -52,6 +56,7 @@
           tabActive: "全部记忆",
           tabTrash: "回收站与归档",
           tabDoctor: "健康体检",
+          tabLogs: "运行日志",
           searchModeKeyword: "关键词筛选",
           searchModeSemantic: "语义混合检索",
           searchPlaceholderKeyword: "筛选标题、正文、关键词、适用场景…",
@@ -166,6 +171,56 @@
           validationTitleContent: "标题和正文内容不能为空。",
           bm25Badge: "BM25",
           semanticScoreBadge: (pct) => `${pct}%`,
+          // Activity Logs & Consolidator status
+          logsSectionConsolidator: "体检与自动整理状态 & 运行日志",
+          logsSectionWrites: "近期记忆写入日志",
+          doctorConsolidatorBannerTitle: "最近一次自动体检 / 整理状态",
+          viewActivityLogsBtn: "查看运行日志 →",
+          lastDoctorLabel: "最近体检时间",
+          lastRunLabel: "最近自动整理",
+          autoTriggerLabel: "自动触发进度",
+          latestRunStatusLabel: "最近一次运行状态",
+          neverRan: "从未运行",
+          autoActiveBadge: "自动整理已启用",
+          autoDisabledBadge: "自动整理已关闭",
+          writesProgressText: (cur, max) => `写入计数 ${cur} / ${max}`,
+          cooldownActive: (h) => `24h 冷却中 · 约 ${h}h 后就绪`,
+          cooldownReady: "冷却就绪",
+          weeklyRemaining: (d) => `7天兜底 · 约 ${d}天后`,
+          weeklyDue: "已达 7 天每周体检周期",
+          runStatusCompleted: "成功",
+          runStatusNoopClean: "无需整理 (0 LLM)",
+          runStatusError: "异常/超时",
+          runStatusSkipped: "跳过",
+          runStatusNone: "尚未运行",
+          triggerThreshold: "写入阈值",
+          triggerWeekly: "每周体检",
+          triggerManual: "手动",
+          consolidatorHistoryEmpty: "暂无自动体检或整理运行记录。",
+          consolidatorMalformedWarn: "状态文件格式异常或过大，已按空记录安全展示。",
+          metricClusters: (n) => `审阅簇 ${n}`,
+          metricTools: (n) => `工具调用 ${n}`,
+          metricWrites: (n) => `写入 ${n}`,
+          metricDeletes: (n) => `删除 ${n}`,
+          metricGuardrails: (n) => `护栏拦截 ${n}`,
+          filterRunWritesBtn: "查看本次写入明细",
+          chipCreated: "创建",
+          chipUpdated: "更新",
+          chipSuperseded: "替代",
+          chipDeleted: "删除",
+          logActionAll: "全部",
+          logSourceAll: "全部来源",
+          logSourceSession: "会话提取",
+          logSourceConsolidator: "自动整理",
+          logSourceManager: "面板手动",
+          logSourceUnknown: "未知来源",
+          logSessionFilterPrefix: "会话筛选",
+          logClearSessionFilter: "清除会话筛选",
+          logsWritesEmpty: "当前筛选条件下暂无写入日志。",
+          justNow: "刚刚",
+          minutesAgo: (m) => `${m} 分钟前`,
+          hoursAgo: (h) => `${h} 小时前`,
+          daysAgo: (d) => `${d} 天前`,
         },
         en: {
           sidebarLabel: "Memory",
@@ -180,6 +235,7 @@
           tabActive: "Memories",
           tabTrash: "Trash & Archive",
           tabDoctor: "Doctor",
+          tabLogs: "Activity Logs",
           searchModeKeyword: "Keyword Filter",
           searchModeSemantic: "Semantic Hybrid",
           searchPlaceholderKeyword: "Filter title, content, keywords, applies_when…",
@@ -294,6 +350,56 @@
           validationTitleContent: "Title and content are required.",
           bm25Badge: "BM25",
           semanticScoreBadge: (pct) => `${pct}%`,
+          // Activity Logs & Consolidator status
+          logsSectionConsolidator: "Health-Check & Consolidation Logs",
+          logsSectionWrites: "Recent Memory Writes",
+          doctorConsolidatorBannerTitle: "Latest Auto Health-Check & Consolidation",
+          viewActivityLogsBtn: "View Activity Logs →",
+          lastDoctorLabel: "Last Doctor Check",
+          lastRunLabel: "Last Consolidation Run",
+          autoTriggerLabel: "Auto-Trigger Progress",
+          latestRunStatusLabel: "Latest Run Status",
+          neverRan: "Never run",
+          autoActiveBadge: "Auto-consolidation active",
+          autoDisabledBadge: "Auto-consolidation off",
+          writesProgressText: (cur, max) => `Writes ${cur} / ${max}`,
+          cooldownActive: (h) => `24h cooldown · ~${h}h left`,
+          cooldownReady: "Cooldown ready",
+          weeklyRemaining: (d) => `7d weekly · ~${d}d left`,
+          weeklyDue: "7d weekly check due",
+          runStatusCompleted: "Completed",
+          runStatusNoopClean: "Clean (0 LLM)",
+          runStatusError: "Error / Timeout",
+          runStatusSkipped: "Skipped",
+          runStatusNone: "Not yet run",
+          triggerThreshold: "Write threshold",
+          triggerWeekly: "Weekly check",
+          triggerManual: "Manual",
+          consolidatorHistoryEmpty: "No health-check or consolidation runs recorded yet.",
+          consolidatorMalformedWarn: "State file is malformed or oversized; showing safe empty defaults.",
+          metricClusters: (n) => `Clusters ${n}`,
+          metricTools: (n) => `Tool calls ${n}`,
+          metricWrites: (n) => `Writes ${n}`,
+          metricDeletes: (n) => `Deletes ${n}`,
+          metricGuardrails: (n) => `Guardrail rejects ${n}`,
+          filterRunWritesBtn: "Filter writes",
+          chipCreated: "Created",
+          chipUpdated: "Updated",
+          chipSuperseded: "Superseded",
+          chipDeleted: "Deleted",
+          logActionAll: "All",
+          logSourceAll: "All sources",
+          logSourceSession: "Session",
+          logSourceConsolidator: "Consolidator",
+          logSourceManager: "Web Manager",
+          logSourceUnknown: "Unknown",
+          logSessionFilterPrefix: "Session",
+          logClearSessionFilter: "Clear session filter",
+          logsWritesEmpty: "No memory write logs match the current filters.",
+          justNow: "just now",
+          minutesAgo: (m) => `${m}m ago`,
+          hoursAgo: (h) => `${h}h ago`,
+          daysAgo: (d) => `${d}d ago`,
         },
       };
 
@@ -425,6 +531,85 @@
             return msg.revActionDelete;
           default:
             return String(action || "");
+        }
+      }
+
+      function formatRelativeAge(ms, nowMs, msg) {
+        if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) {
+          return msg.neverRan;
+        }
+        const refNow = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+        const diff = Math.max(0, refNow - ms);
+        if (diff < 60_000) return msg.justNow;
+        if (diff < 3_600_000) return msg.minutesAgo(Math.floor(diff / 60_000));
+        if (diff < 86_400_000) return msg.hoursAgo(Math.floor(diff / 3_600_000));
+        return msg.daysAgo(Math.floor(diff / 86_400_000));
+      }
+
+      function formatDuration(startedAt, finishedAt) {
+        if (
+          typeof startedAt !== "number" ||
+          typeof finishedAt !== "number" ||
+          !Number.isFinite(startedAt) ||
+          !Number.isFinite(finishedAt)
+        ) {
+          return "—";
+        }
+        const diff = Math.max(0, finishedAt - startedAt);
+        if (diff < 1000) return `${Math.round(diff)}ms`;
+        return `${(diff / 1000).toFixed(1)}s`;
+      }
+
+      function classifyRevisionSource(sourceSession) {
+        if (typeof sourceSession !== "string" || sourceSession.trim().length === 0) {
+          return "unknown";
+        }
+        const s = sourceSession.trim();
+        if (s.startsWith("litemem-consolidator-")) return "consolidator";
+        if (s.startsWith("web-manager")) return "manager";
+        return "session";
+      }
+
+      function formatSourceLabel(sourceKey, msg) {
+        switch (sourceKey) {
+          case "all":
+            return msg.logSourceAll;
+          case "consolidator":
+            return msg.logSourceConsolidator;
+          case "manager":
+            return msg.logSourceManager;
+          case "session":
+            return msg.logSourceSession;
+          default:
+            return msg.logSourceUnknown;
+        }
+      }
+
+      function getRunStatusMeta(status, msg) {
+        switch (status) {
+          case "completed":
+            return { label: msg.runStatusCompleted, cls: "lmm-pill-ok" };
+          case "noop_clean":
+            return { label: msg.runStatusNoopClean, cls: "lmm-pill-ok" };
+          case "error":
+            return { label: msg.runStatusError, cls: "lmm-pill-danger" };
+          case "skipped":
+            return { label: msg.runStatusSkipped, cls: "lmm-pill-warn" };
+          default:
+            return { label: msg.runStatusNone, cls: "" };
+        }
+      }
+
+      function formatRunTrigger(trigger, msg) {
+        switch (trigger) {
+          case "auto_threshold":
+            return msg.triggerThreshold;
+          case "auto_weekly":
+            return msg.triggerWeekly;
+          case "manual":
+            return msg.triggerManual;
+          default:
+            return String(trigger || "");
         }
       }
 
@@ -1036,6 +1221,148 @@
   color: var(--dsw-alias-label-tertiary, #6e7781);
   font-size: 13px;
 }
+.lmm-dot-danger {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ef4444;
+  display: inline-block;
+}
+.lmm-logs-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px clamp(16px, 3vw, 32px) 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.lmm-logs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lmm-logs-overview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 10px;
+}
+.lmm-overview-card {
+  padding: 12px 14px;
+  border-radius: var(--dsw-radius-md, 8px);
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.25));
+  background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.04));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lmm-overview-value {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--dsw-alias-label-primary, #1f2328);
+  font-variant-numeric: tabular-nums;
+}
+.lmm-progress-track-wide {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.25));
+  overflow: hidden;
+}
+.lmm-run-card {
+  padding: 12px 14px;
+  border-radius: var(--dsw-radius-md, 8px);
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.26));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lmm-run-error-box {
+  padding: 7px 10px;
+  border-radius: var(--dsw-radius-sm, 6px);
+  border: 0.5px solid rgba(239, 68, 68, 0.5);
+  background: rgba(239, 68, 68, 0.1);
+  color: #b91c1c;
+  font-size: 12px;
+  word-break: break-word;
+}
+.lmm-chip-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lmm-id-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.34));
+  background: var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.08));
+  color: var(--dsw-alias-brand-primary, #2563eb);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  cursor: pointer;
+}
+.lmm-id-chip:hover {
+  background: rgba(37, 99, 235, 0.12);
+  border-color: var(--dsw-alias-brand-primary, #2563eb);
+}
+.lmm-logs-filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--dsw-radius-md, 8px);
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.24));
+  background: var(--dsw-alias-bg-layer-1, rgba(127, 127, 127, 0.03));
+}
+.lmm-write-row {
+  padding: 10px 12px;
+  border-radius: var(--dsw-radius-md, 8px);
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.24));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+.lmm-link-title {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  color: var(--dsw-alias-brand-primary, #2563eb);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.lmm-link-title:hover {
+  text-decoration: underline;
+}
+.lmm-badge-action-create { border-color: rgba(34, 197, 94, 0.45); color: #15803d; background: rgba(34, 197, 94, 0.1); }
+.lmm-badge-action-update { border-color: rgba(59, 130, 246, 0.45); color: #1d4ed8; background: rgba(59, 130, 246, 0.1); }
+.lmm-badge-action-supersede { border-color: rgba(245, 158, 11, 0.5); color: #b45309; background: rgba(245, 158, 11, 0.12); }
+.lmm-badge-action-delete { border-color: rgba(239, 68, 68, 0.45); color: #b91c1c; background: rgba(239, 68, 68, 0.1); }
+.lmm-badge-source-consolidator { border-color: rgba(168, 85, 247, 0.45); color: #7e22ce; background: rgba(168, 85, 247, 0.1); }
+.lmm-badge-source-manager { border-color: rgba(14, 165, 233, 0.45); color: #0369a1; background: rgba(14, 165, 233, 0.1); }
+.lmm-badge-source-session { border-color: rgba(16, 185, 129, 0.45); color: #047857; background: rgba(16, 185, 129, 0.1); }
+.lmm-doctor-consolidator-banner {
+  padding: 12px 14px;
+  border-radius: var(--dsw-radius-md, 8px);
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.3));
+  background: var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.05));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lmm-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
 `;
 
       function installStyles() {
@@ -1131,14 +1458,26 @@
         const lang = useLang();
         const msg = getMessages(lang);
 
-        // Top-level view: "active" | "trash" | "doctor"
+        // Top-level view: "active" | "trash" | "doctor" | "logs"
         const [view, setView] = React.useState("active");
         const [trashStatus, setTrashStatus] = React.useState("deleted");
 
-        // Health & Doctor state
+        // Health, Doctor & Consolidator state
         const [health, setHealth] = React.useState(null);
         const [doctor, setDoctor] = React.useState(null);
         const [doctorLoading, setDoctorLoading] = React.useState(false);
+        const [consolidator, setConsolidator] = React.useState(null);
+        const [consolidatorLoading, setConsolidatorLoading] = React.useState(false);
+
+        // Activity Logs (Recent Memory Writes) state
+        const [logActionFilter, setLogActionFilter] = React.useState("");
+        const [logSourceFilter, setLogSourceFilter] = React.useState("all");
+        const [logSourceSessionFilter, setLogSourceSessionFilter] = React.useState("");
+        const [logOffset, setLogOffset] = React.useState(0);
+        const [recentWrites, setRecentWrites] = React.useState([]);
+        const [recentWritesTotal, setRecentWritesTotal] = React.useState(0);
+        const [recentWritesLoading, setRecentWritesLoading] = React.useState(false);
+        const [expandedWriteRevs, setExpandedWriteRevs] = React.useState({});
 
         // Filter / Search / Pagination state
         const [searchMode, setSearchMode] = React.useState("keyword"); // "keyword" | "semantic"
@@ -1193,14 +1532,51 @@
         const listReqSeqRef = React.useRef(0);
         const detailReqSeqRef = React.useRef(0);
         const revReqSeqRef = React.useRef(0);
+        const healthDoctorReqSeqRef = React.useRef(0);
+        const consolidatorReqSeqRef = React.useRef(0);
+        const recentWritesReqSeqRef = React.useRef(0);
+
+        const invalidateTabRequests = React.useCallback(() => {
+          listReqSeqRef.current++;
+          healthDoctorReqSeqRef.current++;
+          consolidatorReqSeqRef.current++;
+          recentWritesReqSeqRef.current++;
+          setListLoading(false);
+          setDoctorLoading(false);
+          setConsolidatorLoading(false);
+          setRecentWritesLoading(false);
+          setErrorMsg(null);
+          setNotice(null);
+        }, []);
+
+        const loadConsolidator = React.useCallback(async () => {
+          const seq = ++consolidatorReqSeqRef.current;
+          setConsolidatorLoading(true);
+          try {
+            const cRes = await apiFetch(ENDPOINTS.consolidator);
+            if (seq !== consolidatorReqSeqRef.current) return;
+            if (cRes.ok && cRes.data) {
+              setConsolidator(cRes.data);
+            }
+          } catch {
+            // Non-fatal: consolidator status is supplementary
+          } finally {
+            if (seq === consolidatorReqSeqRef.current) {
+              setConsolidatorLoading(false);
+            }
+          }
+        }, []);
 
         const loadHealthAndDoctor = React.useCallback(async () => {
+          const seq = ++healthDoctorReqSeqRef.current;
           setDoctorLoading(true);
+          const consolidatorPromise = loadConsolidator();
           try {
             const [hRes, dRes] = await Promise.all([
               apiFetch(ENDPOINTS.health),
               apiFetch(ENDPOINTS.doctor),
             ]);
+            if (seq !== healthDoctorReqSeqRef.current) return;
             if (hRes.ok && hRes.data) {
               setHealth(hRes.data);
             } else {
@@ -1210,11 +1586,63 @@
               setDoctor(dRes.data);
             }
           } catch {
-            setErrorMsg(msg.serviceOffline);
+            if (seq === healthDoctorReqSeqRef.current) {
+              setErrorMsg(msg.serviceOffline);
+            }
           } finally {
-            setDoctorLoading(false);
+            if (seq === healthDoctorReqSeqRef.current) {
+              setDoctorLoading(false);
+            }
           }
-        }, [msg.serviceOffline]);
+          await consolidatorPromise;
+        }, [loadConsolidator, msg.serviceOffline]);
+
+        const loadRecentWrites = React.useCallback(async () => {
+          if (view !== "logs") {
+            recentWritesReqSeqRef.current++;
+            setRecentWritesLoading(false);
+            return;
+          }
+          const seq = ++recentWritesReqSeqRef.current;
+          setRecentWritesLoading(true);
+          setErrorMsg(null);
+          try {
+            const qs = new URLSearchParams();
+            if (logActionFilter) qs.set("action", logActionFilter);
+            if (logSourceFilter && logSourceFilter !== "all") qs.set("source", logSourceFilter);
+            if (logSourceSessionFilter.trim().length > 0) {
+              qs.set("source_session", logSourceSessionFilter.trim());
+            }
+            qs.set("limit", String(PAGE_SIZE));
+            qs.set("offset", String(logOffset));
+
+            const res = await apiFetch(`${ENDPOINTS.recentRevisions}?${qs.toString()}`);
+            if (seq !== recentWritesReqSeqRef.current) return;
+            if (res.ok && res.data) {
+              setRecentWrites(Array.isArray(res.data.items) ? res.data.items : []);
+              setRecentWritesTotal(typeof res.data.total === "number" ? res.data.total : 0);
+            } else {
+              setRecentWrites([]);
+              setRecentWritesTotal(0);
+              setErrorMsg((res.data && res.data.message) || msg.serviceOffline);
+            }
+          } catch {
+            if (seq === recentWritesReqSeqRef.current) {
+              setRecentWrites([]);
+              setRecentWritesTotal(0);
+              setErrorMsg(msg.serviceOffline);
+            }
+          } finally {
+            if (seq === recentWritesReqSeqRef.current) setRecentWritesLoading(false);
+          }
+        }, [
+          view,
+          logActionFilter,
+          logSourceFilter,
+          logSourceSessionFilter,
+          logOffset,
+          msg.serviceOffline,
+        ]);
 
         const loadRevisions = React.useCallback(async (memoryId) => {
           if (!memoryId) {
@@ -1296,7 +1724,11 @@
         );
 
         const loadList = React.useCallback(async () => {
-          if (view === "doctor") return;
+          if (view === "doctor" || view === "logs") {
+            listReqSeqRef.current++;
+            setListLoading(false);
+            return;
+          }
           const seq = ++listReqSeqRef.current;
           setListLoading(true);
           setErrorMsg(null);
@@ -1378,19 +1810,39 @@
           void loadList();
         }, [loadList]);
 
+        React.useEffect(() => {
+          void loadRecentWrites();
+        }, [loadRecentWrites]);
+
         const handleRefreshAll = React.useCallback(() => {
           setNotice(null);
           setErrorMsg(null);
           void loadHealthAndDoctor();
           void loadList();
+          if (view === "logs") {
+            void loadRecentWrites();
+          }
           if (selectedId && panelMode === "view") {
             void loadLiveDetail(selectedId);
           }
-        }, [loadHealthAndDoctor, loadList, loadLiveDetail, selectedId, panelMode]);
+        }, [
+          view,
+          loadHealthAndDoctor,
+          loadList,
+          loadRecentWrites,
+          loadLiveDetail,
+          selectedId,
+          panelMode,
+        ]);
 
         const openMemoryById = React.useCallback(
           (id, fallbackRecord, targetView, options) => {
-            if (targetView) setView(targetView);
+            if (targetView && targetView !== view) {
+              invalidateTabRequests();
+              setView(targetView);
+            } else if (targetView) {
+              setView(targetView);
+            }
             setSelectedId(id);
             setPanelMode("view");
             setSimilarCandidates(null);
@@ -1398,10 +1850,13 @@
             setErrorMsg(null);
             void loadLiveDetail(id, fallbackRecord, options);
           },
-          [loadLiveDetail],
+          [view, invalidateTabRequests, loadLiveDetail],
         );
 
         const openCreateForm = React.useCallback(() => {
+          if (view !== "active") {
+            invalidateTabRequests();
+          }
           setView("active");
           setPanelMode("create");
           setForm(makeEmptyForm(scopeFilter || "global"));
@@ -1410,7 +1865,7 @@
           setConfirmDeleteId(null);
           setNotice(null);
           setErrorMsg(null);
-        }, [scopeFilter]);
+        }, [view, invalidateTabRequests, scopeFilter]);
 
         const openEditForm = React.useCallback(async () => {
           if (
@@ -1856,6 +2311,7 @@
                   "data-testid": "lmm-tab-active",
                   className: `lmm-nav-tab ${view === "active" ? "lmm-nav-tab-active" : ""}`,
                   onClick: () => {
+                    invalidateTabRequests();
                     setView("active");
                     setOffset(0);
                     setSearchInput("");
@@ -1877,6 +2333,7 @@
                   "data-testid": "lmm-tab-trash",
                   className: `lmm-nav-tab ${view === "trash" ? "lmm-nav-tab-active" : ""}`,
                   onClick: () => {
+                    invalidateTabRequests();
                     setView("trash");
                     setOffset(0);
                     setSearchInput("");
@@ -1900,6 +2357,7 @@
                   "data-testid": "lmm-tab-doctor",
                   className: `lmm-nav-tab ${view === "doctor" ? "lmm-nav-tab-active" : ""}`,
                   onClick: () => {
+                    invalidateTabRequests();
                     setView("doctor");
                     void loadHealthAndDoctor();
                   },
@@ -1907,6 +2365,25 @@
                 msg.tabDoctor,
                 doctor && doctor.needs_consolidation
                   ? h("span", { className: "lmm-dot-warn", "aria-hidden": "true" })
+                  : null,
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  role: "tab",
+                  "aria-selected": view === "logs",
+                  "data-testid": "lmm-tab-logs",
+                  className: `lmm-nav-tab ${view === "logs" ? "lmm-nav-tab-active" : ""}`,
+                  onClick: () => {
+                    invalidateTabRequests();
+                    setView("logs");
+                    void loadConsolidator();
+                  },
+                },
+                msg.tabLogs,
+                consolidator && consolidator.last_summary && consolidator.last_summary.status === "error"
+                  ? h("span", { className: "lmm-dot-danger", "aria-hidden": "true" })
                   : null,
               ),
             ),
@@ -2782,6 +3259,110 @@
             ),
           );
 
+        const openMemoryByStatus = React.useCallback(
+          (memoryId, memoryStatus) => {
+            if (memoryStatus === "deleted") {
+              setTrashStatus("deleted");
+              openMemoryById(memoryId, null, "trash");
+            } else if (memoryStatus === "superseded") {
+              setTrashStatus("superseded");
+              openMemoryById(memoryId, null, "trash");
+            } else {
+              openMemoryById(memoryId, null, "active");
+            }
+          },
+          [openMemoryById],
+        );
+
+        const renderDoctorConsolidatorBanner = () => {
+          const c = consolidator;
+          const nowMs = c && typeof c.now === "number" ? c.now : Date.now();
+          const latest = c ? c.last_summary : null;
+          const statusMeta = getRunStatusMeta(latest ? latest.status : null, msg);
+          const writesCur = c ? Number(c.writes_since_last_run || 0) : 0;
+          const writesMax = c ? Math.max(1, Number(c.write_threshold || 20)) : 20;
+          const progressPct = Math.min(100, Math.round((writesCur / writesMax) * 100));
+          return h(
+            "div",
+            {
+              className: "lmm-doctor-consolidator-banner",
+              "data-testid": "lmm-doctor-consolidator-banner",
+            },
+            h(
+              "div",
+              { className: "lmm-doctor-row" },
+              h(
+                "div",
+                { className: "lmm-badges" },
+                h("strong", null, msg.doctorConsolidatorBannerTitle),
+                h("span", { className: `lmm-pill ${statusMeta.cls}` }, statusMeta.label),
+                c
+                  ? h(
+                      "span",
+                      { className: `lmm-pill ${c.auto_enabled ? "lmm-pill-ok" : "lmm-pill-warn"}` },
+                      c.auto_enabled ? msg.autoActiveBadge : msg.autoDisabledBadge,
+                    )
+                  : null,
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "lmm-btn",
+                  "data-testid": "lmm-doctor-to-logs-btn",
+                  onClick: () => {
+                    invalidateTabRequests();
+                    setView("logs");
+                    void loadConsolidator();
+                  },
+                },
+                msg.viewActivityLogsBtn,
+              ),
+            ),
+            h(
+              "div",
+              { className: "lmm-health-bar" },
+              h(
+                "span",
+                null,
+                `${msg.lastDoctorLabel}: ${
+                  c && c.last_doctor_at > 0
+                    ? `${formatTimestamp(c.last_doctor_at, lang)} (${formatRelativeAge(c.last_doctor_at, nowMs, msg)})`
+                    : msg.neverRan
+                }`,
+              ),
+              h(
+                "span",
+                null,
+                `${msg.lastRunLabel}: ${
+                  c && c.last_run_at > 0
+                    ? `${formatTimestamp(c.last_run_at, lang)} (${formatRelativeAge(c.last_run_at, nowMs, msg)})`
+                    : msg.neverRan
+                }`,
+              ),
+              h(
+                "div",
+                { className: "lmm-budget" },
+                h("span", null, msg.writesProgressText(writesCur, writesMax)),
+                h(
+                  "div",
+                  { className: "lmm-budget-track" },
+                  h("div", {
+                    className:
+                      writesCur >= writesMax ? "lmm-budget-fill lmm-budget-fill-warn" : "lmm-budget-fill",
+                    style: { width: `${progressPct}%` },
+                  }),
+                ),
+              ),
+            ),
+            latest && latest.error
+              ? h("div", { className: "lmm-run-error-box" }, latest.error)
+              : latest && latest.summary
+                ? h("div", { className: "lmm-subtitle" }, latest.summary)
+                : null,
+          );
+        };
+
         const renderDoctorView = () => {
           if (doctorLoading && !doctor) {
             return h("div", { className: "lmm-empty" }, msg.loading);
@@ -2793,6 +3374,7 @@
           return h(
             "div",
             { className: "lmm-doctor-scroll", "data-testid": "lmm-doctor-view" },
+            renderDoctorConsolidatorBanner(),
             h(
               "div",
               { className: "lmm-doctor-row" },
@@ -2952,6 +3534,535 @@
           );
         };
 
+        const renderLogsView = () => {
+          const c = consolidator;
+          const nowMs = c && typeof c.now === "number" ? c.now : Date.now();
+          const lastRunAt = c ? Number(c.last_run_at || 0) : 0;
+          const lastDoctorAt = c ? Number(c.last_doctor_at || 0) : 0;
+          const writesCur = c ? Number(c.writes_since_last_run || 0) : 0;
+          const writesMax = c ? Math.max(1, Number(c.write_threshold || 20)) : 20;
+          const minIntervalMs = c ? Math.max(1, Number(c.min_interval_ms || 86_400_000)) : 86_400_000;
+          const weeklyIntervalMs = c
+            ? Math.max(1, Number(c.weekly_interval_ms || 604_800_000))
+            : 604_800_000;
+          const progressPct = Math.min(100, Math.round((writesCur / writesMax) * 100));
+          const latest = c ? c.last_summary : null;
+          const latestStatusMeta = getRunStatusMeta(latest ? latest.status : null, msg);
+          const history = c && Array.isArray(c.history) ? c.history : [];
+
+          const cooldownRemainingMs = lastRunAt > 0 ? Math.max(0, lastRunAt + minIntervalMs - nowMs) : 0;
+          const cooldownText =
+            cooldownRemainingMs > 0
+              ? msg.cooldownActive(Math.max(1, Math.ceil(cooldownRemainingMs / 3_600_000)))
+              : msg.cooldownReady;
+          const weeklyRemainingMs =
+            lastDoctorAt > 0 ? Math.max(0, lastDoctorAt + weeklyIntervalMs - nowMs) : 0;
+          const weeklyText =
+            lastDoctorAt > 0 && weeklyRemainingMs > 0
+              ? msg.weeklyRemaining(Math.max(1, Math.ceil(weeklyRemainingMs / 86_400_000)))
+              : msg.weeklyDue;
+
+          const logTotalPages = Math.max(1, Math.ceil(recentWritesTotal / PAGE_SIZE));
+          const logCurrentPage = Math.floor(logOffset / PAGE_SIZE) + 1;
+
+          const renderIdChips = (ids, prefixLabel, statusHint) => {
+            if (!Array.isArray(ids) || ids.length === 0) return null;
+            return h(
+              "div",
+              { className: "lmm-chip-group" },
+              h("span", { className: "lmm-subtitle" }, `${prefixLabel}:`),
+              ...ids.map((memId) =>
+                h(
+                  "button",
+                  {
+                    key: `${prefixLabel}-${memId}`,
+                    type: "button",
+                    className: "lmm-id-chip",
+                    "data-testid": `lmm-run-chip-${memId}`,
+                    onClick: () => openMemoryByStatus(memId, statusHint),
+                  },
+                  memId,
+                ),
+              ),
+            );
+          };
+
+          return h(
+            "div",
+            { className: "lmm-logs-scroll", "data-testid": "lmm-logs-view" },
+            // Section 1: Health-Check & Consolidation Status & History
+            h(
+              "section",
+              { className: "lmm-logs-section", "data-testid": "lmm-consolidator-section" },
+              h(
+                "div",
+                { className: "lmm-doctor-row" },
+                h("h2", { className: "lmm-section-title" }, msg.logsSectionConsolidator),
+                c
+                  ? h(
+                      "span",
+                      { className: `lmm-pill ${c.auto_enabled ? "lmm-pill-ok" : "lmm-pill-warn"}` },
+                      c.auto_enabled ? msg.autoActiveBadge : msg.autoDisabledBadge,
+                    )
+                  : null,
+              ),
+              c && c.malformed
+                ? h(
+                    "div",
+                    { className: "lmm-banner lmm-banner-warn", style: { margin: 0 } },
+                    msg.consolidatorMalformedWarn,
+                  )
+                : null,
+              h(
+                "div",
+                { className: "lmm-logs-overview-grid", "data-testid": "lmm-consolidator-overview" },
+                h(
+                  "div",
+                  { className: "lmm-overview-card" },
+                  h("div", { className: "lmm-meta-label" }, msg.lastDoctorLabel),
+                  h(
+                    "div",
+                    { className: "lmm-overview-value" },
+                    lastDoctorAt > 0 ? formatRelativeAge(lastDoctorAt, nowMs, msg) : msg.neverRan,
+                  ),
+                  lastDoctorAt > 0
+                    ? h("div", { className: "lmm-subtitle" }, formatTimestamp(lastDoctorAt, lang))
+                    : null,
+                ),
+                h(
+                  "div",
+                  { className: "lmm-overview-card" },
+                  h("div", { className: "lmm-meta-label" }, msg.lastRunLabel),
+                  h(
+                    "div",
+                    { className: "lmm-overview-value" },
+                    lastRunAt > 0 ? formatRelativeAge(lastRunAt, nowMs, msg) : msg.neverRan,
+                  ),
+                  lastRunAt > 0
+                    ? h("div", { className: "lmm-subtitle" }, formatTimestamp(lastRunAt, lang))
+                    : null,
+                ),
+                h(
+                  "div",
+                  { className: "lmm-overview-card" },
+                  h("div", { className: "lmm-meta-label" }, msg.autoTriggerLabel),
+                  h(
+                    "div",
+                    { className: "lmm-overview-value" },
+                    msg.writesProgressText(writesCur, writesMax),
+                  ),
+                  h(
+                    "div",
+                    { className: "lmm-progress-track-wide" },
+                    h("div", {
+                      className:
+                        writesCur >= writesMax ? "lmm-budget-fill lmm-budget-fill-warn" : "lmm-budget-fill",
+                      style: { width: `${progressPct}%` },
+                    }),
+                  ),
+                  h(
+                    "div",
+                    { className: "lmm-badges" },
+                    h("span", { className: "lmm-badge" }, cooldownText),
+                    h("span", { className: "lmm-badge" }, weeklyText),
+                  ),
+                ),
+                h(
+                  "div",
+                  { className: "lmm-overview-card" },
+                  h("div", { className: "lmm-meta-label" }, msg.latestRunStatusLabel),
+                  h(
+                    "div",
+                    null,
+                    h("span", { className: `lmm-pill ${latestStatusMeta.cls}` }, latestStatusMeta.label),
+                  ),
+                  latest && latest.summary
+                    ? h("div", { className: "lmm-subtitle" }, latest.summary)
+                    : null,
+                ),
+              ),
+              consolidatorLoading && !c
+                ? h("div", { className: "lmm-empty" }, msg.loading)
+                : history.length === 0
+                  ? h(
+                      "div",
+                      { className: "lmm-subtitle", "data-testid": "lmm-consolidator-history" },
+                      msg.consolidatorHistoryEmpty,
+                    )
+                  : h(
+                      "div",
+                      {
+                        className: "lmm-logs-section",
+                        "data-testid": "lmm-consolidator-history",
+                      },
+                      ...history.map((run, idx) => {
+                        const runStatusMeta = getRunStatusMeta(run.status, msg);
+                        return h(
+                          "div",
+                          {
+                            key: `${run.sourceSession}-${run.startedAt}-${idx}`,
+                            className: "lmm-run-card",
+                            "data-testid": `lmm-run-card-${idx}`,
+                          },
+                          h(
+                            "div",
+                            { className: "lmm-doctor-row" },
+                            h(
+                              "div",
+                              { className: "lmm-badges" },
+                              h("span", { className: `lmm-pill ${runStatusMeta.cls}` }, runStatusMeta.label),
+                              h("span", { className: "lmm-badge" }, formatRunTrigger(run.trigger, msg)),
+                              h("span", { className: "lmm-badge lmm-mono" }, run.sourceSession),
+                              h(
+                                "span",
+                                { className: "lmm-subtitle" },
+                                `${formatTimestamp(run.startedAt, lang)} → ${formatTimestamp(run.finishedAt, lang)} (${formatDuration(run.startedAt, run.finishedAt)})`,
+                              ),
+                            ),
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                className: "lmm-btn",
+                                "data-testid": `lmm-run-filter-${idx}`,
+                                onClick: () => {
+                                  setLogActionFilter("");
+                                  setLogSourceFilter("all");
+                                  setLogSourceSessionFilter(run.sourceSession);
+                                  setLogOffset(0);
+                                },
+                              },
+                              msg.filterRunWritesBtn,
+                            ),
+                          ),
+                          h(
+                            "div",
+                            { className: "lmm-badges" },
+                            h("span", { className: "lmm-badge" }, msg.metricClusters(run.clustersPresented || 0)),
+                            h("span", { className: "lmm-badge" }, msg.metricTools(run.toolCallsExecuted || 0)),
+                            h("span", { className: "lmm-badge" }, msg.metricWrites(run.writesUsed || 0)),
+                            h("span", { className: "lmm-badge" }, msg.metricDeletes(run.deletesUsed || 0)),
+                            h(
+                              "span",
+                              {
+                                className: `lmm-badge ${Number(run.guardrailRejections || 0) > 0 ? "lmm-badge-pin" : ""}`,
+                              },
+                              msg.metricGuardrails(run.guardrailRejections || 0),
+                            ),
+                          ),
+                          run.summary ? h("div", null, run.summary) : null,
+                          run.error
+                            ? h(
+                                "div",
+                                {
+                                  className: "lmm-run-error-box",
+                                  "data-testid": `lmm-run-error-${idx}`,
+                                },
+                                run.error,
+                              )
+                            : null,
+                          renderIdChips(run.createdIds, msg.chipCreated, "active"),
+                          renderIdChips(run.updatedIds, msg.chipUpdated, "active"),
+                          renderIdChips(run.supersededIds, msg.chipSuperseded, "superseded"),
+                          renderIdChips(run.deletedIds, msg.chipDeleted, "deleted"),
+                        );
+                      }),
+                    ),
+            ),
+            // Section 2: Recent Memory Writes
+            h(
+              "section",
+              { className: "lmm-logs-section", "data-testid": "lmm-recent-writes-section" },
+              h("h2", { className: "lmm-section-title" }, msg.logsSectionWrites),
+              h(
+                "div",
+                { className: "lmm-logs-filter-bar", "data-testid": "lmm-logs-filter-bar" },
+                h(
+                  "div",
+                  { className: "lmm-filter-row" },
+                  h(
+                    "div",
+                    { className: "lmm-kind-tabs" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        "data-testid": "lmm-log-action-all",
+                        className: `lmm-kind-tab ${logActionFilter === "" ? "lmm-kind-tab-active" : ""}`,
+                        onClick: () => {
+                          setLogActionFilter("");
+                          setLogOffset(0);
+                        },
+                      },
+                      msg.logActionAll,
+                    ),
+                    ...LOG_ACTIONS.map((act) =>
+                      h(
+                        "button",
+                        {
+                          key: act,
+                          type: "button",
+                          "data-testid": `lmm-log-action-${act}`,
+                          className: `lmm-kind-tab ${logActionFilter === act ? "lmm-kind-tab-active" : ""}`,
+                          onClick: () => {
+                            setLogActionFilter(act);
+                            setLogOffset(0);
+                          },
+                        },
+                        formatRevAction(act, msg),
+                      ),
+                    ),
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "lmm-btn",
+                      "data-testid": "lmm-logs-refresh",
+                      onClick: () => {
+                        void loadConsolidator();
+                        void loadRecentWrites();
+                      },
+                    },
+                    msg.refresh,
+                  ),
+                ),
+                h(
+                  "div",
+                  { className: "lmm-filter-row" },
+                  h(
+                    "div",
+                    { className: "lmm-kind-tabs" },
+                    ...LOG_SOURCES.map((src) =>
+                      h(
+                        "button",
+                        {
+                          key: src,
+                          type: "button",
+                          "data-testid": `lmm-log-source-${src}`,
+                          className: `lmm-kind-tab ${logSourceFilter === src ? "lmm-kind-tab-active" : ""}`,
+                          onClick: () => {
+                            setLogSourceFilter(src);
+                            setLogOffset(0);
+                          },
+                        },
+                        formatSourceLabel(src, msg),
+                      ),
+                    ),
+                  ),
+                  logSourceSessionFilter
+                    ? h(
+                        "div",
+                        { className: "lmm-badges", "data-testid": "lmm-log-session-pill" },
+                        h(
+                          "span",
+                          { className: "lmm-pill lmm-mono" },
+                          `${msg.logSessionFilterPrefix}: ${logSourceSessionFilter}`,
+                        ),
+                        h(
+                          "button",
+                          {
+                            type: "button",
+                            className: "lmm-btn",
+                            "data-testid": "lmm-log-session-clear",
+                            title: msg.logClearSessionFilter,
+                            onClick: () => {
+                              setLogSourceSessionFilter("");
+                              setLogOffset(0);
+                            },
+                          },
+                          "×",
+                        ),
+                      )
+                    : null,
+                ),
+              ),
+              h(
+                "div",
+                { className: "lmm-logs-section", "data-testid": "lmm-recent-writes-list" },
+                recentWritesLoading
+                  ? h("div", { className: "lmm-empty" }, msg.loading)
+                  : recentWrites.length === 0
+                    ? h("div", { className: "lmm-empty" }, msg.logsWritesEmpty)
+                    : recentWrites.map((item) => {
+                        const srcKey = classifyRevisionSource(item.source_session);
+                        const isSnapOpen = Boolean(expandedWriteRevs[item.rev_id]);
+                        return h(
+                          "div",
+                          {
+                            key: item.rev_id,
+                            className: "lmm-write-row",
+                            "data-testid": `lmm-write-row-${item.rev_id}`,
+                          },
+                          h(
+                            "div",
+                            { className: "lmm-rev-head" },
+                            h(
+                              "div",
+                              { className: "lmm-badges" },
+                              h("span", { className: "lmm-badge" }, `#${item.rev_id}`),
+                              h(
+                                "span",
+                                { className: `lmm-badge lmm-badge-action-${item.action}` },
+                                formatRevAction(item.action, msg),
+                              ),
+                              h(
+                                "span",
+                                {
+                                  className: `lmm-badge ${
+                                    srcKey !== "unknown" ? `lmm-badge-source-${srcKey}` : ""
+                                  }`,
+                                },
+                                formatSourceLabel(srcKey, msg),
+                              ),
+                              item.source_session
+                                ? h(
+                                    "button",
+                                    {
+                                      type: "button",
+                                      className: "lmm-id-chip",
+                                      title: item.source_session,
+                                      onClick: () => {
+                                        setLogSourceSessionFilter(item.source_session);
+                                        setLogOffset(0);
+                                      },
+                                    },
+                                    item.source_session,
+                                  )
+                                : null,
+                            ),
+                            h(
+                              "span",
+                              { className: "lmm-subtitle" },
+                              formatTimestamp(item.created_at, lang),
+                            ),
+                          ),
+                          h(
+                            "div",
+                            { className: "lmm-doctor-row" },
+                            h(
+                              "div",
+                              { className: "lmm-badges" },
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "lmm-link-title",
+                                  "data-testid": `lmm-write-jump-${item.rev_id}`,
+                                  onClick: () =>
+                                    openMemoryByStatus(item.memory_id, item.memory_status),
+                                },
+                                item.memory_title || item.memory_id,
+                              ),
+                              item.memory_pinned
+                                ? h("span", { className: "lmm-badge lmm-badge-pin" }, msg.pinnedBadge)
+                                : null,
+                              item.memory_kind
+                                ? h(
+                                    "span",
+                                    { className: `lmm-badge lmm-badge-kind-${item.memory_kind}` },
+                                    formatKindLabel(item.memory_kind, msg),
+                                  )
+                                : null,
+                              item.memory_scope
+                                ? h(
+                                    "span",
+                                    { className: "lmm-badge", title: item.memory_scope },
+                                    formatScopeShort(item.memory_scope, msg),
+                                  )
+                                : null,
+                              item.memory_status
+                                ? h(
+                                    "span",
+                                    { className: "lmm-badge" },
+                                    item.memory_status === "active"
+                                      ? msg.statusActive
+                                      : item.memory_status === "deleted"
+                                        ? msg.statusDeleted
+                                        : msg.statusSuperseded,
+                                  )
+                                : null,
+                            ),
+                          ),
+                          item.reason ? h("div", null, item.reason) : null,
+                          item.prev_snapshot
+                            ? h(
+                                "div",
+                                null,
+                                h(
+                                  "button",
+                                  {
+                                    type: "button",
+                                    className: "lmm-btn",
+                                    "data-testid": `lmm-write-snap-toggle-${item.rev_id}`,
+                                    onClick: () =>
+                                      setExpandedWriteRevs((prev) => ({
+                                        ...prev,
+                                        [item.rev_id]: !prev[item.rev_id],
+                                      })),
+                                  },
+                                  isSnapOpen ? msg.revisionsHideSnapshot : msg.revisionsShowSnapshot,
+                                ),
+                                isSnapOpen
+                                  ? h(
+                                      "pre",
+                                      {
+                                        className: "lmm-snapshot-pre",
+                                        "data-testid": `lmm-write-snap-${item.rev_id}`,
+                                      },
+                                      JSON.stringify(
+                                        {
+                                          title: item.prev_snapshot.title,
+                                          status: item.prev_snapshot.status,
+                                          pinned: item.prev_snapshot.pinned,
+                                          scope: item.prev_snapshot.scope,
+                                          content: item.prev_snapshot.content,
+                                        },
+                                        null,
+                                        2,
+                                      ),
+                                    )
+                                  : null,
+                              )
+                            : null,
+                        );
+                      }),
+              ),
+              h(
+                "div",
+                { className: "lmm-pagination", "data-testid": "lmm-writes-pagination" },
+                h("span", null, msg.pageSummary(logCurrentPage, logTotalPages, recentWritesTotal)),
+                h(
+                  "div",
+                  { className: "lmm-detail-actions" },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "lmm-btn",
+                      "data-testid": "lmm-writes-prev",
+                      disabled: logOffset <= 0 || recentWritesLoading,
+                      onClick: () => setLogOffset((o) => Math.max(0, o - PAGE_SIZE)),
+                    },
+                    msg.prevPage,
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "lmm-btn",
+                      "data-testid": "lmm-writes-next",
+                      disabled: logOffset + PAGE_SIZE >= recentWritesTotal || recentWritesLoading,
+                      onClick: () => setLogOffset((o) => o + PAGE_SIZE),
+                    },
+                    msg.nextPage,
+                  ),
+                ),
+              ),
+            ),
+          );
+        };
+
         return h(
           "div",
           { className: "lmm-page", "data-testid": "lmm-page" },
@@ -2974,7 +4085,9 @@
             : null,
           view === "doctor"
             ? renderDoctorView()
-            : h(
+            : view === "logs"
+              ? renderLogsView()
+              : h(
                 React.Fragment,
                 null,
                 renderToolbar(),
@@ -3172,6 +4285,9 @@
           formatSearchScoreBadge,
           formatScopeShort,
           formatTimestamp,
+          formatRelativeAge,
+          formatDuration,
+          classifyRevisionSource,
           formatKindLabel,
           formatRevAction,
         },

@@ -34,6 +34,7 @@ export {
   DEFAULT_CONSOLIDATE_TIMEOUT_MS,
   DEFAULT_CONSOLIDATE_WEEKLY_INTERVAL_MS,
   DEFAULT_CONSOLIDATE_WRITE_THRESHOLD,
+  DEFAULT_CONSOLIDATOR_HISTORY_LIMIT,
   formatConsolidatorSessionId,
   GlobalConsolidator,
   resolveDefaultConsolidatorStatePath,

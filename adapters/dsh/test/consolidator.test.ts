@@ -7,10 +7,12 @@ import { normalizeVector, type EmbeddingProvider } from "../../../src/embedding.
 import { startHttpServer, type StartedServer } from "../../../src/server.ts";
 import { MemoryStore } from "../../../src/store.ts";
 import {
+  DEFAULT_CONSOLIDATOR_HISTORY_LIMIT,
   formatConsolidatorSessionId,
   GlobalConsolidator,
   LiteMemClient,
   LiteMemDshAdapter,
+  type ConsolidatorRunSummary,
   type ConsolidatorState,
   type DshAgentLike,
   type DshContextLike,
@@ -1240,6 +1242,225 @@ describe("Autonomous Background Global Consolidator, Guardrails, and Usage-Hit W
       assert.equal(store.getById(memB.memory!.id)!.pinned, true);
       assert.equal(store.getById(staleFact.memory!.id)!.status, "active");
       assert.equal(store.getById(staleFact.memory!.id)!.pinned, true);
+    } finally {
+      await server.close();
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("9. Persists rolling newest-first run history across noop_clean, completed, skipped, and error runs, enforces 50-entry cap, and hydrates legacy v1 state", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-consolidator-history-"));
+    const dbPath = path.join(dir, "litemem.db");
+    const statePath = path.join(dir, "consolidator-state.json");
+    const store = new MemoryStore({
+      config: { dbPath },
+      embeddingProvider: new DeterministicTagEmbedding(),
+    });
+    const server = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const client = new LiteMemClient({ baseUrl: server.url });
+
+    try {
+      // Part A: Legacy v1 state file (lastSummary present, NO history array on disk)
+      const legacySummary: ConsolidatorRunSummary = {
+        status: "error",
+        trigger: "auto_weekly",
+        sourceSession: "litemem-consolidator-2026-12-20",
+        startedAt: Date.UTC(2026, 11, 20, 10, 0, 0),
+        finishedAt: Date.UTC(2026, 11, 20, 10, 1, 0),
+        clustersPresented: 5,
+        createdIds: [],
+        updatedIds: ["legacy-mem-1"],
+        supersededIds: [],
+        deletedIds: [],
+        writesUsed: 1,
+        deletesUsed: 0,
+        guardrailRejections: 0,
+        toolCallsExecuted: 10,
+        summary: "Consolidation ended with status=timeout: Sidecar LLM loop timed out after 60000ms",
+        error: "Sidecar LLM loop timed out after 60000ms",
+      };
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify(
+          {
+            version: 1,
+            lastRunAt: legacySummary.finishedAt,
+            lastDoctorAt: legacySummary.finishedAt,
+            writesSinceLastRun: 17,
+            lastSummary: legacySummary,
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      let currentNow = Date.UTC(2026, 11, 21, 8, 0, 0);
+      const makeConsolidator = (c: LiteMemClient = client): GlobalConsolidator =>
+        new GlobalConsolidator({
+          client: c,
+          statePath,
+          enableAutoConsolidation: true,
+          minIntervalMs: 24 * 3_600_000,
+          weeklyIntervalMs: 7 * 24 * 3_600_000,
+          writeThreshold: 20,
+          maxClustersPerRun: 5,
+          maxDeletesPerRun: 3,
+          maxWritesPerRun: 10,
+          now: () => currentNow,
+        });
+
+      const cLegacy = makeConsolidator();
+      const hydrated = cLegacy.getState();
+      assert.equal(hydrated.history?.length, 1);
+      assert.deepEqual(hydrated.history?.[0], legacySummary);
+      assert.deepEqual(hydrated.lastSummary, legacySummary);
+
+      // Mutating returned getState() history/arrays MUST NOT affect internal state
+      hydrated.history![0]!.updatedIds.push("mutated-id");
+      hydrated.history!.push(legacySummary);
+      hydrated.lastSummary!.updatedIds.push("mutated-last");
+      assert.equal(cLegacy.getState().history?.length, 1);
+      assert.deepEqual(cLegacy.getState().history?.[0]!.updatedIds, ["legacy-mem-1"]);
+      assert.deepEqual(cLegacy.getState().lastSummary?.updatedIds, ["legacy-mem-1"]);
+
+      // Part B: noop_clean run prepends onto hydrated legacy history
+      currentNow += 1_000;
+      const noopRes = await cLegacy.run({ trigger: "manual" });
+      assert.equal(noopRes.status, "noop_clean");
+
+      // Part C: seed near-duplicates -> missing LLM route records skipped run in history
+      const dup1 = await store.create({
+        kind: "experience",
+        scope: "global",
+        title: "History dup 1 [DUP_1]",
+        content: "Body dup 1 [DUP_1].",
+        force: true,
+      });
+      const dup2 = await store.create({
+        kind: "experience",
+        scope: "global",
+        title: "History dup 2 [DUP_2]",
+        content: "Body dup 2 [DUP_2].",
+        force: true,
+      });
+      currentNow += 1_000;
+      const noRouteRes = await cLegacy.run({ trigger: "manual" });
+      assert.equal(noRouteRes.status, "skipped");
+
+      // Part D: completed run merging dup1/dup2 prepends onto history
+      const host = new MockHost();
+      let round = 0;
+      host.llmHandler = () => {
+        round++;
+        if (round === 1) {
+          return makeToolCallTurn([
+            {
+              id: "call_hist_merge",
+              name: "memory_update",
+              args: {
+                id: dup1.memory!.id,
+                content: "Merged history dup [DUP_1].",
+                replaces: [dup2.memory!.id],
+                expected_updated_at: dup1.memory!.updated_at,
+                reason: "Merged in history test",
+              },
+            },
+          ]);
+        }
+        return makeStopTurn("Merged duplicates cleanly.");
+      };
+      currentNow += 1_000;
+      const completedRes = await cLegacy.run({
+        llm: host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "auto_threshold",
+      });
+      assert.equal(completedRes.status, "completed");
+
+      // Part E: error run (doctor HTTP failure) prepends onto history
+      const brokenClient = new LiteMemClient({
+        baseUrl: server.url,
+        fetchImpl: async () => {
+          throw new Error("Simulated daemon unreachable");
+        },
+      });
+      const cErr = makeConsolidator(brokenClient);
+      currentNow += 1_000;
+      const errRes = await cErr.run({ trigger: "auto_weekly" });
+      assert.equal(errRes.status, "error");
+
+      // Verify newest-first order in memory AND persisted on disk across restart
+      const cReloaded = makeConsolidator();
+      const reloadedState = cReloaded.getState();
+      assert.equal(reloadedState.history?.length, 5);
+      assert.deepEqual(
+        reloadedState.history?.map((h) => h.status),
+        ["error", "completed", "skipped", "noop_clean", "error"],
+      );
+      assert.equal(reloadedState.lastSummary?.status, "error");
+      assert.match(reloadedState.lastSummary?.error ?? "", /Simulated daemon unreachable/);
+      assert.deepEqual(reloadedState.history?.[1]?.updatedIds, [dup1.memory!.id]);
+      assert.deepEqual(reloadedState.history?.[1]?.supersededIds, [dup2.memory!.id]);
+      assert.deepEqual(reloadedState.history?.[4], legacySummary);
+
+      const onDisk = JSON.parse(fs.readFileSync(statePath, "utf8")) as ConsolidatorState;
+      assert.equal(onDisk.history?.length, 5);
+      assert.deepEqual(
+        onDisk.history?.map((h) => h.status),
+        ["error", "completed", "skipped", "noop_clean", "error"],
+      );
+
+      // Part F: Enforce DEFAULT_CONSOLIDATOR_HISTORY_LIMIT (50) cap
+      assert.equal(DEFAULT_CONSOLIDATOR_HISTORY_LIMIT, 50);
+      for (let i = 0; i < 52; i++) {
+        currentNow += 1_000;
+        const r = await cReloaded.run({ trigger: "manual" });
+        assert.equal(r.status, "noop_clean");
+      }
+      const cappedState = cReloaded.getState();
+      assert.equal(cappedState.history?.length, 50);
+      assert.equal(cappedState.history?.[0]?.finishedAt, currentNow);
+      assert.equal(cappedState.history?.[49]?.finishedAt, currentNow - 49 * 1_000);
+      assert.equal(cappedState.lastSummary?.finishedAt, currentNow);
+
+      const cappedDisk = JSON.parse(fs.readFileSync(statePath, "utf8")) as ConsolidatorState;
+      assert.equal(cappedDisk.history?.length, 50);
+
+      // Part G: Corrupt/oversized on-disk history is safely filtered and capped on read
+      const dirtyEntries: unknown[] = [
+        null,
+        "bad-entry",
+        { status: "unknown_status", trigger: "manual" },
+        ...Array.from({ length: 60 }, (_, idx) => ({
+          ...legacySummary,
+          startedAt: 1000 + idx,
+          finishedAt: 2000 + idx,
+          summary: `Entry #${idx}`,
+        })),
+      ];
+      fs.writeFileSync(
+        statePath,
+        JSON.stringify(
+          {
+            version: 1,
+            lastRunAt: 0,
+            lastDoctorAt: 0,
+            writesSinceLastRun: 0,
+            lastSummary: legacySummary,
+            history: dirtyEntries,
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+      const cClean = makeConsolidator();
+      const cleanedState = cClean.getState();
+      assert.equal(cleanedState.history?.length, 50);
+      assert.equal(cleanedState.history?.[0]?.summary, "Entry #0");
+      assert.equal(cleanedState.history?.[49]?.summary, "Entry #49");
     } finally {
       await server.close();
       store.close();

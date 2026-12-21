@@ -710,10 +710,13 @@ export interface ConsolidatorRunSummary {
   readonly error?: string;
 }
 
+export const DEFAULT_CONSOLIDATOR_HISTORY_LIMIT = 50;
+
 export interface ConsolidatorState {
   version: 1;
   lastRunAt: number;
   lastDoctorAt: number;
   writesSinceLastRun: number;
   lastSummary: ConsolidatorRunSummary | null;
+  history?: ConsolidatorRunSummary[];
 }

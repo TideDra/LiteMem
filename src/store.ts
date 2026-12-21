@@ -30,6 +30,8 @@ import {
   MEMORY_LIST_STATUSES,
   MEMORY_ORIGINS,
   MEMORY_STATUSES,
+  RECENT_REVISION_SOURCES,
+  REVISION_ACTIONS,
   type BootstrapParams,
   type BootstrapResponse,
   type CreateParams,
@@ -47,6 +49,8 @@ import {
   type ListMemoriesPageParams,
   type ListMemoriesPageResponse,
   type ListParams,
+  type ListRecentRevisionsParams,
+  type ListRecentRevisionsResult,
   type ListResponse,
   type LiteMemConfig,
   type MemoryKind,
@@ -59,6 +63,8 @@ import {
   type PartialLiteMemConfig,
   type RecallParams,
   type RecallResponse,
+  type RecentRevisionItem,
+  type RecentRevisionSourceFilter,
   type ReindexParams,
   type ReindexResponse,
   type RestoreParams,
@@ -197,6 +203,31 @@ function assertListSort(sort: unknown): MemoryListSort {
     );
   }
   return sort as MemoryListSort;
+}
+
+function assertRevisionAction(action: unknown): RevisionAction {
+  if (typeof action !== "string" || !(REVISION_ACTIONS as readonly string[]).includes(action)) {
+    throw new LiteMemError(
+      "VALIDATION_ERROR",
+      `Invalid action "${String(action)}". Expected one of: ${REVISION_ACTIONS.join(", ")}`,
+      400,
+    );
+  }
+  return action as RevisionAction;
+}
+
+function assertRecentRevisionSource(source: unknown): RecentRevisionSourceFilter {
+  if (
+    typeof source !== "string" ||
+    !(RECENT_REVISION_SOURCES as readonly string[]).includes(source)
+  ) {
+    throw new LiteMemError(
+      "VALIDATION_ERROR",
+      `Invalid source "${String(source)}". Expected one of: ${RECENT_REVISION_SOURCES.join(", ")}`,
+      400,
+    );
+  }
+  return source as RecentRevisionSourceFilter;
 }
 
 function escapeSqlLikePattern(raw: string): string {
@@ -906,6 +937,138 @@ export class MemoryStore {
       created_at: Number(r.created_at),
       prev_snapshot: parseRevisionSnapshot(r.prev_snapshot ?? null),
     }));
+  }
+
+  /**
+   * List recent revisions across the entire store ordered newest-first
+   * (`r.created_at DESC, r.rev_id DESC`), joined with current `memories` metadata,
+   * with optional action / source / source_session filters and limit/offset pagination.
+   */
+  listRecentRevisions(params: ListRecentRevisionsParams = {}): ListRecentRevisionsResult {
+    const action: RevisionAction | undefined =
+      params.action !== undefined ? assertRevisionAction(params.action) : undefined;
+    const source: RecentRevisionSourceFilter =
+      params.source !== undefined ? assertRecentRevisionSource(params.source) : "all";
+
+    let sourceSession: string | undefined;
+    if (params.source_session !== undefined) {
+      if (typeof params.source_session !== "string") {
+        throw new LiteMemError("VALIDATION_ERROR", "source_session must be a string", 400);
+      }
+      if (params.source_session.length > 256) {
+        throw new LiteMemError(
+          "VALIDATION_ERROR",
+          "source_session must be at most 256 characters",
+          400,
+        );
+      }
+      const trimmed = params.source_session.trim();
+      if (trimmed.length > 0) {
+        sourceSession = trimmed;
+      }
+    }
+
+    const MAX_SAFE_OFFSET = 2_147_483_647;
+    const limit =
+      typeof params.limit === "number" && Number.isFinite(params.limit)
+        ? Math.max(1, Math.min(200, Math.floor(params.limit)))
+        : 50;
+    const offset =
+      typeof params.offset === "number" && Number.isFinite(params.offset)
+        ? Math.max(0, Math.min(MAX_SAFE_OFFSET, Math.floor(params.offset)))
+        : 0;
+
+    const whereParts: string[] = [];
+    const sqlParams: SQLInputValue[] = [];
+
+    if (action !== undefined) {
+      whereParts.push("r.action = ?");
+      sqlParams.push(action);
+    }
+
+    if (sourceSession !== undefined) {
+      whereParts.push("r.source_session = ?");
+      sqlParams.push(sourceSession);
+    }
+
+    if (source === "consolidator") {
+      whereParts.push("r.source_session LIKE 'litemem-consolidator-%'");
+    } else if (source === "manager") {
+      whereParts.push("r.source_session LIKE 'web-manager%'");
+    } else if (source === "session") {
+      whereParts.push(
+        "(r.source_session IS NOT NULL AND r.source_session != '' AND r.source_session NOT LIKE 'litemem-consolidator-%' AND r.source_session NOT LIKE 'web-manager%')",
+      );
+    }
+
+    const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(" AND ")}` : "";
+
+    const countRow = this.db
+      .prepare(`SELECT COUNT(*) AS c FROM memory_revisions r ${whereClause}`)
+      .get(...sqlParams) as { c: number };
+
+    interface RawRecentRevisionRow {
+      rev_id: number;
+      memory_id: string;
+      action: RevisionAction;
+      prev_snapshot: string | null;
+      reason: string | null;
+      source_session: string | null;
+      created_at: number;
+      memory_title: string | null;
+      memory_kind: MemoryKind | null;
+      memory_scope: string | null;
+      memory_status: MemoryStatus | null;
+      memory_pinned: number | null;
+    }
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           r.rev_id AS rev_id,
+           r.memory_id AS memory_id,
+           r.action AS action,
+           r.prev_snapshot AS prev_snapshot,
+           r.reason AS reason,
+           r.source_session AS source_session,
+           r.created_at AS created_at,
+           m.title AS memory_title,
+           m.kind AS memory_kind,
+           m.scope AS memory_scope,
+           m.status AS memory_status,
+           m.pinned AS memory_pinned
+         FROM memory_revisions r
+         LEFT JOIN memories m ON m.id = r.memory_id
+         ${whereClause}
+         ORDER BY r.created_at DESC, r.rev_id DESC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(...sqlParams, limit, offset) as unknown as RawRecentRevisionRow[];
+
+    const items: RecentRevisionItem[] = rows.map((r) => ({
+      rev_id: Number(r.rev_id),
+      memory_id: r.memory_id,
+      action: r.action,
+      reason: r.reason ?? null,
+      source_session: r.source_session ?? null,
+      created_at: Number(r.created_at),
+      prev_snapshot: parseRevisionSnapshot(r.prev_snapshot ?? null),
+      memory_title: r.memory_title ?? null,
+      memory_kind: r.memory_kind ?? null,
+      memory_scope: r.memory_scope ?? null,
+      memory_status: r.memory_status ?? null,
+      memory_pinned:
+        r.memory_pinned === null || r.memory_pinned === undefined
+          ? null
+          : Boolean(r.memory_pinned),
+    }));
+
+    return {
+      items,
+      total: Number(countRow.c),
+      limit,
+      offset,
+    };
   }
 
   private async embedSafe(

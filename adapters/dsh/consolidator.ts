@@ -10,28 +10,31 @@ import {
   resolveSupportedReasoningEffort,
 } from "./shadow-session.ts";
 import { buildShadowToolSchemas } from "./tools.ts";
-import type {
-  ConsolidatorLlmRoute,
-  ConsolidatorRunSummary,
-  ConsolidatorState,
-  ConsolidatorTrigger,
-  CreateParams,
-  CreateResponse,
-  DeleteParams,
-  DeleteResponse,
-  DoctorColdStaleFact,
-  DoctorDeadPathCandidate,
-  DoctorNearDuplicateCluster,
-  DoctorReport,
-  DoctorSkillPromotionCluster,
-  DshLlmLike,
-  DshMessage,
-  DshResolvedModelInfo,
-  MemoryRecord,
-  SearchParams,
-  UpdateParams,
-  UpdateResponse,
+import {
+  DEFAULT_CONSOLIDATOR_HISTORY_LIMIT,
+  type ConsolidatorLlmRoute,
+  type ConsolidatorRunSummary,
+  type ConsolidatorState,
+  type ConsolidatorTrigger,
+  type CreateParams,
+  type CreateResponse,
+  type DeleteParams,
+  type DeleteResponse,
+  type DoctorColdStaleFact,
+  type DoctorDeadPathCandidate,
+  type DoctorNearDuplicateCluster,
+  type DoctorReport,
+  type DoctorSkillPromotionCluster,
+  type DshLlmLike,
+  type DshMessage,
+  type DshResolvedModelInfo,
+  type MemoryRecord,
+  type SearchParams,
+  type UpdateParams,
+  type UpdateResponse,
 } from "./types.ts";
+
+export { DEFAULT_CONSOLIDATOR_HISTORY_LIMIT };
 
 export const DEFAULT_CONSOLIDATE_MIN_INTERVAL_MS = 24 * 3_600_000;
 export const DEFAULT_CONSOLIDATE_WEEKLY_INTERVAL_MS = 7 * 24 * 3_600_000;
@@ -282,6 +285,58 @@ export function buildConsolidatorClusterPrompt(params: {
   return lines.join("\n").trim();
 }
 
+const VALID_RUN_STATUSES = new Set<string>(["completed", "noop_clean", "skipped", "error"]);
+const VALID_RUN_TRIGGERS = new Set<string>(["auto_threshold", "auto_weekly", "manual"]);
+
+function toStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((v): v is string => typeof v === "string");
+}
+
+function toNonNegativeInt(raw: unknown): number {
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
+}
+
+function cloneRunSummary(entry: ConsolidatorRunSummary): ConsolidatorRunSummary {
+  return {
+    ...entry,
+    createdIds: [...entry.createdIds],
+    updatedIds: [...entry.updatedIds],
+    supersededIds: [...entry.supersededIds],
+    deletedIds: [...entry.deletedIds],
+  };
+}
+
+function sanitizeRunSummary(raw: unknown): ConsolidatorRunSummary | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj["status"] !== "string" || !VALID_RUN_STATUSES.has(obj["status"])) return null;
+  if (typeof obj["trigger"] !== "string" || !VALID_RUN_TRIGGERS.has(obj["trigger"])) return null;
+  if (typeof obj["sourceSession"] !== "string" || obj["sourceSession"].length === 0) return null;
+  if (typeof obj["startedAt"] !== "number" || !Number.isFinite(obj["startedAt"])) return null;
+  if (typeof obj["finishedAt"] !== "number" || !Number.isFinite(obj["finishedAt"])) return null;
+  if (typeof obj["summary"] !== "string") return null;
+
+  return {
+    status: obj["status"] as ConsolidatorRunSummary["status"],
+    trigger: obj["trigger"] as ConsolidatorTrigger,
+    sourceSession: obj["sourceSession"],
+    startedAt: obj["startedAt"],
+    finishedAt: obj["finishedAt"],
+    clustersPresented: toNonNegativeInt(obj["clustersPresented"]),
+    createdIds: toStringArray(obj["createdIds"]),
+    updatedIds: toStringArray(obj["updatedIds"]),
+    supersededIds: toStringArray(obj["supersededIds"]),
+    deletedIds: toStringArray(obj["deletedIds"]),
+    writesUsed: toNonNegativeInt(obj["writesUsed"]),
+    deletesUsed: toNonNegativeInt(obj["deletesUsed"]),
+    guardrailRejections: toNonNegativeInt(obj["guardrailRejections"]),
+    toolCallsExecuted: toNonNegativeInt(obj["toolCallsExecuted"]),
+    summary: obj["summary"],
+    ...(typeof obj["error"] === "string" ? { error: obj["error"] } : {}),
+  };
+}
+
 function defaultState(): ConsolidatorState {
   return {
     version: 1,
@@ -289,6 +344,7 @@ function defaultState(): ConsolidatorState {
     lastDoctorAt: 0,
     writesSinceLastRun: 0,
     lastSummary: null,
+    history: [],
   };
 }
 
@@ -298,7 +354,16 @@ function readStateFile(filePath: string): ConsolidatorState | null {
     const raw = fs.readFileSync(filePath, "utf8").trim();
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<ConsolidatorState>;
-    if (!parsed || typeof parsed !== "object") return null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const lastSummary = sanitizeRunSummary(parsed.lastSummary);
+    const history: ConsolidatorRunSummary[] = Array.isArray(parsed.history)
+      ? parsed.history
+          .map((entry) => sanitizeRunSummary(entry))
+          .filter((entry): entry is ConsolidatorRunSummary => entry !== null)
+          .slice(0, DEFAULT_CONSOLIDATOR_HISTORY_LIMIT)
+      : lastSummary
+        ? [cloneRunSummary(lastSummary)]
+        : [];
     return {
       version: 1,
       lastRunAt:
@@ -317,10 +382,8 @@ function readStateFile(filePath: string): ConsolidatorState | null {
         parsed.writesSinceLastRun >= 0
           ? Math.floor(parsed.writesSinceLastRun)
           : 0,
-      lastSummary:
-        parsed.lastSummary && typeof parsed.lastSummary === "object"
-          ? (parsed.lastSummary as ConsolidatorRunSummary)
-          : null,
+      lastSummary,
+      history,
     };
   } catch {
     return null;
@@ -432,10 +495,27 @@ export class GlobalConsolidator {
     }
   }
 
+  private recordRunSummary(result: ConsolidatorRunSummary): void {
+    const stored = cloneRunSummary(result);
+    this.state.lastSummary = stored;
+    const prev = Array.isArray(this.state.history) ? this.state.history : [];
+    this.state.history = [cloneRunSummary(stored), ...prev].slice(
+      0,
+      DEFAULT_CONSOLIDATOR_HISTORY_LIMIT,
+    );
+    this.persistState();
+  }
+
   getState(): ConsolidatorState {
+    const history = Array.isArray(this.state.history)
+      ? this.state.history.map((entry) => cloneRunSummary(entry))
+      : this.state.lastSummary
+        ? [cloneRunSummary(this.state.lastSummary)]
+        : [];
     return {
       ...this.state,
-      lastSummary: this.state.lastSummary ? { ...this.state.lastSummary } : null,
+      lastSummary: this.state.lastSummary ? cloneRunSummary(this.state.lastSummary) : null,
+      history,
     };
   }
 
@@ -595,8 +675,7 @@ export class GlobalConsolidator {
         error: msg,
       };
       this.state.lastDoctorAt = result.finishedAt;
-      this.state.lastSummary = result;
-      this.persistState();
+      this.recordRunSummary(result);
       return result;
     }
 
@@ -624,8 +703,7 @@ export class GlobalConsolidator {
         this.state.lastRunAt = finishedAt;
         this.state.writesSinceLastRun = 0;
       }
-      this.state.lastSummary = result;
-      this.persistState();
+      this.recordRunSummary(result);
       return result;
     }
 
@@ -650,14 +728,13 @@ export class GlobalConsolidator {
         summary: "No actionable consolidation work items selected; skipped with 0 LLM calls.",
       };
       this.state.lastDoctorAt = finishedAt;
-      this.state.lastSummary = result;
-      this.persistState();
+      this.recordRunSummary(result);
       return result;
     }
 
     if (!options.llm || !options.route?.provider || !options.route?.model) {
       const finishedAt = this.now();
-      return {
+      const result: ConsolidatorRunSummary = {
         status: "skipped",
         trigger,
         sourceSession,
@@ -674,6 +751,8 @@ export class GlobalConsolidator {
         toolCallsExecuted: 0,
         summary: "Active DSH LLM route unavailable for consolidation run.",
       };
+      this.recordRunSummary(result);
+      return result;
     }
 
     // Build Hard Delete Allowlist strictly from current doctor report:
@@ -726,8 +805,7 @@ export class GlobalConsolidator {
         error: msg,
       };
       this.state.lastDoctorAt = finishedAt;
-      this.state.lastSummary = result;
-      this.persistState();
+      this.recordRunSummary(result);
       return result;
     }
 
@@ -1306,8 +1384,7 @@ export class GlobalConsolidator {
         this.state.lastRunAt = finishedAt;
         this.state.writesSinceLastRun = 0;
       }
-      this.state.lastSummary = result;
-      this.persistState();
+      this.recordRunSummary(result);
       return result;
     } finally {
       if (renewTimer !== null) {

@@ -9,15 +9,22 @@ import { MemoryStore } from "../../../src/store.ts";
 import type { EmbeddingProvider } from "../../../src/embedding.ts";
 import {
   apply,
+  DEFAULT_MANAGER_SOURCE_SESSION,
+  MANAGER_CONSOLIDATOR_PATH,
   MANAGER_DOCTOR_PATH,
   MANAGER_HEALTH_PATH,
   MANAGER_MEMORIES_PATH,
   MANAGER_MEMORY_PATH,
   MANAGER_MEMORY_RESTORE_PATH,
   MANAGER_REVISIONS_PATH,
+  MANAGER_REVISIONS_RECENT_PATH,
   MANAGER_SEARCH_PATH,
+  MAX_CONSOLIDATOR_STATE_BYTES,
   normalizeUpstreamBaseUrl,
   parseStrictMemoryId,
+  readBoundedTextFile,
+  readConsolidatorStateResponse,
+  resolveManagerConsolidatorStatePath,
   type DshManagerContextLike,
   type DshManagerFetchRouteDefinition,
 } from "../index.ts";
@@ -400,15 +407,51 @@ describe("@local/dsh-litemem-manager: strict decoupling & bundle manifest", () =
     }
 
     const harness = createMockManagerContext({ useCordisInject: true });
-    const host = apply(harness.ctx, { baseUrl: "http://127.0.0.1:1940" });
-    assert.equal(harness.routes.size, 7);
+    const host = apply(harness.ctx, {
+      baseUrl: "http://127.0.0.1:1940",
+      consolidatorStatePath: null,
+    });
+    assert.equal(harness.routes.size, 9);
     assert.deepEqual(harness.forbiddenTouches, []);
 
-    // Teardown cleanly unregisters all 7 routes
+    // Teardown cleanly unregisters all 9 routes
     harness.runEffectCleanup();
     assert.equal(harness.routes.size, 0);
-    assert.equal(harness.getDisposedRouteCount(), 7);
+    assert.equal(harness.getDisposedRouteCount(), 9);
     host.dispose();
+  });
+
+  it("resolves consolidatorStatePath from explicit input, env override, XDG_DATA_HOME, or ~/.local/share", () => {
+    assert.equal(resolveManagerConsolidatorStatePath(null, {}), null);
+    assert.equal(resolveManagerConsolidatorStatePath("   ", {}), null);
+    assert.equal(
+      resolveManagerConsolidatorStatePath("/custom/state.json", {
+        LITEMEM_CONSOLIDATOR_STATE_PATH: "/env/state.json",
+      }),
+      "/custom/state.json",
+    );
+    assert.equal(
+      resolveManagerConsolidatorStatePath(undefined, {
+        LITEMEM_CONSOLIDATOR_STATE_PATH: "/env/state.json",
+      }),
+      "/env/state.json",
+    );
+    assert.equal(
+      resolveManagerConsolidatorStatePath(undefined, {
+        LITEMEM_CONSOLIDATOR_STATE_PATH: "   ",
+      }),
+      null,
+    );
+    assert.equal(
+      resolveManagerConsolidatorStatePath(undefined, {
+        XDG_DATA_HOME: "/tmp/xdg-data",
+      }),
+      path.join("/tmp/xdg-data", "litemem", "consolidator-state.json"),
+    );
+    assert.equal(
+      resolveManagerConsolidatorStatePath(undefined, {}),
+      path.join(os.homedir(), ".local", "share", "litemem", "consolidator-state.json"),
+    );
   });
 
   it("validates baseUrl and strict memory IDs against SSRF and path traversal", () => {
@@ -448,7 +491,7 @@ describe("@local/dsh-litemem-manager: Host HTTP proxy routes end-to-end", () => 
     });
     const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
     const harness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
-    const host = apply(harness.ctx, { baseUrl: srv.url });
+    const host = apply(harness.ctx, { baseUrl: srv.url, consolidatorStatePath: null });
 
     try {
       const allRoutes: Array<{ path: string; validMethod: string; wrongMethod: string; allow: string }> = [
@@ -459,6 +502,8 @@ describe("@local/dsh-litemem-manager: Host HTTP proxy routes end-to-end", () => 
         { path: MANAGER_MEMORY_PATH, validMethod: "GET", wrongMethod: "PUT", allow: "GET, PATCH, DELETE" },
         { path: MANAGER_MEMORY_RESTORE_PATH, validMethod: "POST", wrongMethod: "GET", allow: "POST" },
         { path: MANAGER_REVISIONS_PATH, validMethod: "GET", wrongMethod: "POST", allow: "GET" },
+        { path: MANAGER_REVISIONS_RECENT_PATH, validMethod: "GET", wrongMethod: "POST", allow: "GET" },
+        { path: MANAGER_CONSOLIDATOR_PATH, validMethod: "GET", wrongMethod: "POST", allow: "GET" },
       ];
 
       // 1. Verify route registration contract matches DSH `/api` exact-route gateway
@@ -675,6 +720,408 @@ describe("@local/dsh-litemem-manager: Host HTTP proxy routes end-to-end", () => 
       store.close();
     }
   });
+
+  it("proxies GET /revisions/recent with strict validation, stamps default source_session='web-manager' on manual writes, and preserves explicit source_session", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const harness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
+    const host = apply(harness.ctx, { baseUrl: srv.url, consolidatorStatePath: null });
+
+    try {
+      // 1. Seed writes from 3 sources: session, consolidator, and web-manager (defaulted)
+      await store.create({
+        kind: "fact",
+        scope: "global",
+        title: "Session extracted fact",
+        content: "Extracted from a user conversation.",
+        source_session: "sess-alpha-1",
+        reason: "session extraction",
+        force: true,
+      });
+
+      await store.create({
+        kind: "experience",
+        scope: "global",
+        title: "Consolidated experience",
+        content: "Merged by global consolidator.",
+        source_session: "litemem-consolidator-2026-04-01",
+        reason: "auto consolidation",
+        force: true,
+      });
+
+      // Manual create WITHOUT source_session -> defaults to "web-manager"
+      const manualCreate = await harness.dispatch(MANAGER_MEMORIES_PATH, {
+        method: "POST",
+        body: {
+          kind: "preference",
+          scope: "global",
+          title: "Manual web preference",
+          content: "Created directly in Web Manager.",
+          force: true,
+        },
+      });
+      assert.equal(manualCreate.status, 200);
+      const manualMem = manualCreate.data.memory;
+      assert.equal(manualMem.source_session, DEFAULT_MANAGER_SOURCE_SESSION);
+
+      // Manual PATCH without source_session -> revision stamped "web-manager"
+      const manualPatch = await harness.dispatch(MANAGER_MEMORY_PATH, {
+        method: "PATCH",
+        query: `id=${encodeURIComponent(manualMem.id)}`,
+        body: {
+          content: "Updated directly in Web Manager.",
+          expected_updated_at: manualMem.updated_at,
+          reason: "manual edit",
+        },
+      });
+      assert.equal(manualPatch.status, 200);
+
+      // Manual DELETE without source_session -> revision stamped "web-manager"
+      const manualDelete = await harness.dispatch(MANAGER_MEMORY_PATH, {
+        method: "DELETE",
+        query: `id=${encodeURIComponent(manualMem.id)}`,
+        body: {
+          expected_updated_at: manualPatch.data.memory.updated_at,
+          reason: "manual delete",
+        },
+      });
+      assert.equal(manualDelete.status, 200);
+
+      const afterDel = (
+        await harness.dispatch(MANAGER_MEMORY_PATH, { query: `id=${encodeURIComponent(manualMem.id)}` })
+      ).data.memory;
+
+      // Manual RESTORE without source_session -> revision stamped "web-manager"
+      const manualRestore = await harness.dispatch(MANAGER_MEMORY_RESTORE_PATH, {
+        method: "POST",
+        query: `id=${encodeURIComponent(manualMem.id)}`,
+        body: {
+          expected_updated_at: afterDel.updated_at,
+          reason: "manual restore",
+        },
+      });
+      assert.equal(manualRestore.status, 200);
+
+      // Explicit source_session MUST be preserved when caller passes one
+      const explicitCreate = await harness.dispatch(MANAGER_MEMORIES_PATH, {
+        method: "POST",
+        body: {
+          kind: "fact",
+          scope: "global",
+          title: "Explicit session fact",
+          content: "Created with explicit source_session.",
+          source_session: "custom-caller-session-99",
+          force: true,
+        },
+      });
+      assert.equal(explicitCreate.status, 200);
+      assert.equal(explicitCreate.data.memory.source_session, "custom-caller-session-99");
+
+      // Verify all manual lifecycle revisions carry source_session === "web-manager"
+      const manualRevs = await harness.dispatch(MANAGER_REVISIONS_PATH, {
+        query: `memoryId=${encodeURIComponent(manualMem.id)}`,
+      });
+      assert.equal(manualRevs.status, 200);
+      assert.equal(manualRevs.data.items.length, 4);
+      assert.ok(manualRevs.data.items.every((r: any) => r.source_session === "web-manager"));
+
+      // 2. Query /revisions/recent with source & action & source_session & pagination
+      const allRecent = await harness.dispatch(MANAGER_REVISIONS_RECENT_PATH);
+      assert.equal(allRecent.status, 200);
+      assert.equal(allRecent.data.total, 7);
+      assert.equal(allRecent.data.items.length, 7);
+
+      const managerOnly = await harness.dispatch(MANAGER_REVISIONS_RECENT_PATH, {
+        query: "source=manager",
+      });
+      assert.equal(managerOnly.status, 200);
+      assert.equal(managerOnly.data.total, 4);
+      assert.ok(managerOnly.data.items.every((r: any) => r.source_session === "web-manager"));
+
+      const consolidatorOnly = await harness.dispatch(MANAGER_REVISIONS_RECENT_PATH, {
+        query: "source=consolidator",
+      });
+      assert.equal(consolidatorOnly.status, 200);
+      assert.equal(consolidatorOnly.data.total, 1);
+      assert.equal(consolidatorOnly.data.items[0].source_session, "litemem-consolidator-2026-04-01");
+
+      const sessionOnly = await harness.dispatch(MANAGER_REVISIONS_RECENT_PATH, {
+        query: "source=session",
+      });
+      assert.equal(sessionOnly.status, 200);
+      assert.equal(sessionOnly.data.total, 2);
+
+      const deleteOnly = await harness.dispatch(MANAGER_REVISIONS_RECENT_PATH, {
+        query: "action=delete",
+      });
+      assert.equal(deleteOnly.status, 200);
+      assert.equal(deleteOnly.data.total, 1);
+      assert.equal(deleteOnly.data.items[0].action, "delete");
+
+      const bySession = await harness.dispatch(MANAGER_REVISIONS_RECENT_PATH, {
+        query: "source_session=custom-caller-session-99",
+      });
+      assert.equal(bySession.status, 200);
+      assert.equal(bySession.data.total, 1);
+      assert.equal(bySession.data.items[0].memory_title, "Explicit session fact");
+
+      // Limit > 200 clamps cleanly to 200; pagination offset works
+      const clamped = await harness.dispatch(MANAGER_REVISIONS_RECENT_PATH, {
+        query: "limit=500&offset=2",
+      });
+      assert.equal(clamped.status, 200);
+      assert.equal(clamped.data.limit, 200);
+      assert.equal(clamped.data.offset, 2);
+      assert.equal(clamped.data.items.length, 5);
+
+      // 3. Strict validation rejects bad action/source/source_session/limit/offset
+      for (const badQuery of [
+        "action=bogus",
+        "source=unknown",
+        `source_session=${"a".repeat(257)}`,
+        "source_session=bad%00null",
+        "source_session=bad%0Anewline",
+        "limit=0",
+        "limit=-1",
+        "limit=1e20",
+        "offset=-1",
+        "offset=99999999999999999999",
+      ]) {
+        const res = await harness.dispatch(MANAGER_REVISIONS_RECENT_PATH, { query: badQuery });
+        assert.equal(res.status, 400, `Expected 400 for query: ${badQuery}`);
+      }
+    } finally {
+      host.dispose();
+      await srv.close();
+      store.close();
+    }
+  });
+
+  it("handles GET /consolidator across missing file, legacy v1 lastSummary-only, full history (>50 capped), malformed JSON, oversized (>2 MiB), and env thresholds", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-mgr-cons-"));
+    const missingPath = path.join(tmpDir, "does-not-exist.json");
+    const legacyPath = path.join(tmpDir, "legacy-v1.json");
+    const fullPath = path.join(tmpDir, "full-history.json");
+    const malformedPath = path.join(tmpDir, "malformed.json");
+    const oversizedPath = path.join(tmpDir, "oversized.json");
+
+    const sampleRun = (idx: number, extra: Record<string, unknown> = {}) => ({
+      status: "completed",
+      trigger: idx % 2 === 0 ? "auto_threshold" : "auto_weekly",
+      sourceSession: `litemem-consolidator-2026-04-${String((idx % 28) + 1).padStart(2, "0")}`,
+      startedAt: 1_740_000_000_000 + idx * 1000,
+      finishedAt: 1_740_000_005_000 + idx * 1000,
+      clustersPresented: 2,
+      createdIds: [],
+      updatedIds: [`mem_${idx}`],
+      supersededIds: [],
+      deletedIds: [],
+      writesUsed: 1,
+      deletesUsed: 0,
+      guardrailRejections: 0,
+      toolCallsExecuted: 3,
+      summary: `Run #${idx} summary`,
+      ...extra,
+    });
+
+    try {
+      // 1. Missing file -> 200 graceful empty state, never 500
+      const missingHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy" });
+      const missingHost = apply(missingHarness.ctx, {
+        baseUrl: "http://127.0.0.1:1940",
+        consolidatorStatePath: missingPath,
+      });
+      try {
+        const res = await missingHarness.dispatch(MANAGER_CONSOLIDATOR_PATH);
+        assert.equal(res.status, 200);
+        assert.equal(res.data.ok, true);
+        assert.equal(res.data.exists, false);
+        assert.equal(res.data.malformed, false);
+        assert.equal(res.data.last_run_at, 0);
+        assert.equal(res.data.last_doctor_at, 0);
+        assert.equal(res.data.writes_since_last_run, 0);
+        assert.equal(res.data.last_summary, null);
+        assert.deepEqual(res.data.history, []);
+        assert.equal(res.data.write_threshold, 20);
+        assert.equal(res.data.min_interval_ms, 24 * 3_600_000);
+        assert.equal(res.data.weekly_interval_ms, 7 * 24 * 3_600_000);
+        assert.equal(typeof res.data.now, "number");
+      } finally {
+        missingHost.dispose();
+      }
+
+      // 2. Legacy v1 file with lastSummary only (no history array) -> synthesizes history: [lastSummary]
+      const legacySummary = sampleRun(1, { status: "noop_clean", summary: "Legacy clean check" });
+      fs.writeFileSync(
+        legacyPath,
+        JSON.stringify({
+          version: 1,
+          lastRunAt: 1_740_000_005_000,
+          lastDoctorAt: 1_740_000_005_000,
+          writesSinceLastRun: 7,
+          lastSummary: legacySummary,
+        }),
+        "utf8",
+      );
+      const legacyHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy" });
+      const legacyHost = apply(legacyHarness.ctx, {
+        baseUrl: "http://127.0.0.1:1940",
+        consolidatorStatePath: legacyPath,
+      });
+      try {
+        const res = await legacyHarness.dispatch(MANAGER_CONSOLIDATOR_PATH);
+        assert.equal(res.status, 200);
+        assert.equal(res.data.exists, true);
+        assert.equal(res.data.malformed, false);
+        assert.equal(res.data.writes_since_last_run, 7);
+        assert.equal(res.data.history.length, 1);
+        assert.equal(res.data.history[0].summary, "Legacy clean check");
+        assert.equal(res.data.last_summary.status, "noop_clean");
+      } finally {
+        legacyHost.dispose();
+      }
+
+      // 3. Full history array (>50 entries capped at 50, invalid entries skipped)
+      const manyRuns: unknown[] = [];
+      for (let i = 0; i < 60; i++) {
+        manyRuns.push(sampleRun(i));
+      }
+      manyRuns.splice(2, 0, { invalid: true }, "not-an-object", null);
+      fs.writeFileSync(
+        fullPath,
+        JSON.stringify({
+          version: 1,
+          lastRunAt: 1_740_000_060_000,
+          lastDoctorAt: 1_740_000_060_000,
+          writesSinceLastRun: 14,
+          lastSummary: sampleRun(0),
+          history: manyRuns,
+        }),
+        "utf8",
+      );
+      const fullHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy" });
+      const fullHost = apply(fullHarness.ctx, {
+        baseUrl: "http://127.0.0.1:1940",
+        consolidatorStatePath: fullPath,
+      });
+      try {
+        const res = await fullHarness.dispatch(MANAGER_CONSOLIDATOR_PATH);
+        assert.equal(res.status, 200);
+        assert.equal(res.data.exists, true);
+        assert.equal(res.data.malformed, false);
+        assert.equal(res.data.history.length, 50);
+        assert.equal(res.data.history[0].summary, "Run #0 summary");
+        assert.equal(res.data.history[49].summary, "Run #49 summary");
+      } finally {
+        fullHost.dispose();
+      }
+
+      // 4. Malformed JSON -> 200 malformed=true, never 500
+      fs.writeFileSync(malformedPath, "{not valid json", "utf8");
+      const malformedRes = await readConsolidatorStateResponse(malformedPath, {}, 1_740_000_999_000);
+      assert.equal(malformedRes.ok, true);
+      assert.equal(malformedRes.exists, true);
+      assert.equal(malformedRes.malformed, true);
+      assert.deepEqual(malformedRes.history, []);
+
+      // 5. Oversized file (>2 MiB) -> 200 malformed=true, never 500
+      fs.writeFileSync(oversizedPath, "x".repeat(2 * 1024 * 1024 + 64), "utf8");
+      const oversizedRes = await readConsolidatorStateResponse(oversizedPath, {}, 1_740_000_999_000);
+      assert.equal(oversizedRes.ok, true);
+      assert.equal(oversizedRes.exists, true);
+      assert.equal(oversizedRes.malformed, true);
+      assert.deepEqual(oversizedRes.history, []);
+
+      // 6. Custom env thresholds respected
+      const customEnvRes = await readConsolidatorStateResponse(
+        legacyPath,
+        {
+          LITEMEM_AUTO_CONSOLIDATION: "false",
+          LITEMEM_CONSOLIDATE_WRITE_THRESHOLD: "35",
+          LITEMEM_CONSOLIDATE_MIN_INTERVAL_MS: "3600000",
+          LITEMEM_CONSOLIDATE_WEEKLY_INTERVAL_MS: "172800000",
+        },
+        1_740_000_999_000,
+      );
+      assert.equal(customEnvRes.auto_enabled, false);
+      assert.equal(customEnvRes.write_threshold, 35);
+      assert.equal(customEnvRes.min_interval_ms, 3_600_000);
+      assert.equal(customEnvRes.weekly_interval_ms, 172_800_000);
+      assert.equal(customEnvRes.now, 1_740_000_999_000);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("A3 regression: reads consolidator-state.json via a single opened handle with exact 2 MiB boundary enforcement (no path stat/readFile TOCTOU)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-mgr-a3-"));
+    const exactSmallPath = path.join(tmpDir, "exact-small.json");
+    const overSmallPath = path.join(tmpDir, "over-small.json");
+    const exact2MiBPath = path.join(tmpDir, "exact-2mib.json");
+    const over2MiBPath = path.join(tmpDir, "over-2mib.json");
+
+    try {
+      // 1. Exact boundary & +1 byte checks on readBoundedTextFile
+      fs.writeFileSync(exactSmallPath, "a".repeat(128), "utf8");
+      fs.writeFileSync(overSmallPath, "a".repeat(129), "utf8");
+      const okSmall = await readBoundedTextFile(exactSmallPath, 128);
+      assert.equal(okSmall.kind, "ok");
+      if (okSmall.kind === "ok") assert.equal(okSmall.text.length, 128);
+      const bigSmall = await readBoundedTextFile(overSmallPath, 128);
+      assert.equal(bigSmall.kind, "oversized");
+
+      // Non-regular file (directory) returns missing cleanly
+      const dirRes = await readBoundedTextFile(tmpDir, 128);
+      assert.equal(dirRes.kind, "missing");
+
+      // 2. Exact 2 MiB valid JSON passes, 2 MiB + 1 byte is rejected as malformed/oversized
+      const prefix = '{"version":1,"lastRunAt":1000,"lastDoctorAt":1000,"writesSinceLastRun":5,"lastSummary":null,"history":[],"pad":"';
+      const suffix = '"}';
+      const padLen = MAX_CONSOLIDATOR_STATE_BYTES - Buffer.byteLength(prefix + suffix, "utf8");
+      assert.ok(padLen > 0);
+      fs.writeFileSync(exact2MiBPath, prefix + "x".repeat(padLen) + suffix, "utf8");
+      fs.writeFileSync(over2MiBPath, prefix + "x".repeat(padLen + 1) + suffix, "utf8");
+      assert.equal(fs.statSync(exact2MiBPath).size, MAX_CONSOLIDATOR_STATE_BYTES);
+      assert.equal(fs.statSync(over2MiBPath).size, MAX_CONSOLIDATOR_STATE_BYTES + 1);
+
+      // Spy on fs.promises.stat & fs.promises.readFile to prove single-handle open+fstat+read is used
+      const origStat = fs.promises.stat;
+      const origReadFile = fs.promises.readFile;
+      let pathStatCalls = 0;
+      let pathReadFileCalls = 0;
+      (fs.promises as any).stat = (...args: any[]) => {
+        pathStatCalls++;
+        return (origStat as any)(...args);
+      };
+      (fs.promises as any).readFile = (...args: any[]) => {
+        pathReadFileCalls++;
+        return (origReadFile as any)(...args);
+      };
+      try {
+        const exactRes = await readConsolidatorStateResponse(exact2MiBPath, {}, 1_740_000_000_000);
+        assert.equal(exactRes.ok, true);
+        assert.equal(exactRes.exists, true);
+        assert.equal(exactRes.malformed, false);
+        assert.equal(exactRes.writes_since_last_run, 5);
+
+        const overRes = await readConsolidatorStateResponse(over2MiBPath, {}, 1_740_000_000_000);
+        assert.equal(overRes.ok, true);
+        assert.equal(overRes.exists, true);
+        assert.equal(overRes.malformed, true);
+        assert.deepEqual(overRes.history, []);
+
+        assert.equal(pathStatCalls, 0, "Must never call path-based fs.promises.stat");
+        assert.equal(pathReadFileCalls, 0, "Must never call unbounded fs.promises.readFile");
+      } finally {
+        (fs.promises as any).stat = origStat;
+        (fs.promises as any).readFile = origReadFile;
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -784,7 +1231,7 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
     });
     const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
     const hostHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
-    const host = apply(hostHarness.ctx, { baseUrl: srv.url });
+    const host = apply(hostHarness.ctx, { baseUrl: srv.url, consolidatorStatePath: null });
 
     // Seed an active skill (long SOP so search returns summary mode!) + preference + stale dead-path fact
     const longSopBody = [
@@ -1065,12 +1512,287 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       assert.ok(enText.includes("+ New Memory"));
       assert.ok(enText.includes("Trash & Archive"));
       assert.ok(enText.includes("Doctor"));
+      assert.ok(enText.includes("Activity Logs"));
       enHarness.unmount();
     } finally {
       reactHarness.unmount();
       host.dispose();
       await srv.close();
       store.close();
+    }
+  });
+
+  it("renders Doctor consolidator status banner and full Activity Logs tab (run history, error banner, ID chip jump, source_session filter, action/source pills, snapshot toggle, ZH/EN)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-ui-logs-"));
+    const statePath = path.join(tmpDir, "consolidator-state.json");
+
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const hostHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
+    const host = apply(hostHarness.ctx, { baseUrl: srv.url, consolidatorStatePath: statePath });
+
+    // Seed real memories across all 3 write sources
+    const consMem = (
+      await store.create({
+        kind: "skill",
+        scope: "global",
+        title: "Consolidated Release SOP",
+        content: "Merged skill content from consolidator.",
+        source_session: "litemem-consolidator-2026-04-10",
+        reason: "merged near-duplicates",
+        pinned: true,
+        force: true,
+      })
+    ).memory!;
+    await store.update({
+      id: consMem.id,
+      content: "Merged skill content v2 from consolidator.",
+      source_session: "litemem-consolidator-2026-04-10",
+      reason: "refined step 2",
+    });
+
+    const deletedMem = (
+      await store.create({
+        kind: "fact",
+        scope: "global",
+        title: "Obsolete Temp Port Fact",
+        content: "Old staging port was 9999.",
+        source_session: "sess-user-7",
+        reason: "captured during chat",
+        force: true,
+      })
+    ).memory!;
+    await store.delete({
+      id: deletedMem.id,
+      source_session: "litemem-consolidator-2026-04-10",
+      reason: "pruned stale fact",
+    });
+
+    // Manual write via Host route (defaults source_session to "web-manager")
+    const manualRes = await hostHarness.dispatch(MANAGER_MEMORIES_PATH, {
+      method: "POST",
+      body: {
+        kind: "preference",
+        scope: "global",
+        title: "Prefer concise logs",
+        content: "Keep log summaries compact and actionable.",
+        reason: "manual preference",
+        force: true,
+      },
+    });
+    assert.equal(manualRes.status, 200);
+
+    const nowMs = Date.now();
+    const run1 = {
+      status: "completed",
+      trigger: "auto_threshold",
+      sourceSession: "litemem-consolidator-2026-04-10",
+      startedAt: nowMs - 3_600_000,
+      finishedAt: nowMs - 3_600_000 + 12_400,
+      clustersPresented: 3,
+      createdIds: [consMem.id],
+      updatedIds: [],
+      supersededIds: [],
+      deletedIds: [deletedMem.id],
+      writesUsed: 2,
+      deletesUsed: 1,
+      guardrailRejections: 1,
+      toolCallsExecuted: 5,
+      summary: "Consolidated duplicate SOP and pruned 1 stale fact.",
+    };
+    const run2 = {
+      status: "error",
+      trigger: "auto_weekly",
+      sourceSession: "litemem-consolidator-2026-04-03",
+      startedAt: nowMs - 7 * 86_400_000,
+      finishedAt: nowMs - 7 * 86_400_000 + 60_000,
+      clustersPresented: 2,
+      createdIds: [],
+      updatedIds: [],
+      supersededIds: [],
+      deletedIds: [],
+      writesUsed: 0,
+      deletesUsed: 0,
+      guardrailRejections: 0,
+      toolCallsExecuted: 1,
+      summary: "Consolidation aborted on timeout.",
+      error: "LLM stream timed out after 60000ms",
+    };
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        lastRunAt: run1.finishedAt,
+        lastDoctorAt: run1.finishedAt,
+        writesSinceLastRun: 8,
+        lastSummary: run1,
+        history: [run1, run2],
+      }),
+      "utf8",
+    );
+
+    const bridgedFetch = async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const urlStr = typeof input === "string" ? input : input instanceof Request ? input.url : input.toString();
+      const parsed = new URL(urlStr, "http://127.0.0.1:3000");
+      const route = hostHarness.routes.get(parsed.pathname);
+      assert.ok(route, `Unexpected fetch to unregistered route: ${parsed.pathname}`);
+      return route.fetch(new Request(parsed.toString(), init));
+    };
+
+    const reactHarness = createReactTestHarness();
+    const { mod } = loadManagerClientModule(reactHarness.ReactStub, {
+      fetchImpl: bridgedFetch as typeof globalThis.fetch,
+      language: "zh-CN",
+    });
+    const Page = mod.MemoryManagerPage;
+
+    try {
+      let tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      // 1. Switch to Doctor tab -> verify compact consolidator status banner + 1-click button to Logs tab
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      const banner = findNodeByTestId(tree, "lmm-doctor-consolidator-banner");
+      assert.ok(banner, "Doctor tab must render compact consolidator status banner");
+      const bannerText = collectText(banner);
+      assert.ok(bannerText.includes("最近一次自动体检 / 整理状态"));
+      assert.ok(bannerText.includes("写入计数 8 / 20"));
+      assert.ok(bannerText.includes("Consolidated duplicate SOP and pruned 1 stale fact."));
+
+      // Click 1-click button to jump to Activity Logs tab
+      findNodeByTestId(tree, "lmm-doctor-to-logs-btn").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      const logsView = findNodeByTestId(tree, "lmm-logs-view");
+      assert.ok(logsView, "Clicking banner CTA must open Activity Logs tab");
+      const logsText = collectText(logsView);
+      assert.ok(logsText.includes("体检与自动整理状态 & 运行日志"));
+      assert.ok(logsText.includes("近期记忆写入日志"));
+      assert.ok(logsText.includes("写入计数 8 / 20"));
+      assert.ok(logsText.includes("60.0s"), "Should display formatted 60.0s duration");
+      assert.ok(logsText.includes("LLM stream timed out after 60000ms"), "Should display error banner");
+      assert.ok(findNodeByTestId(tree, "lmm-run-error-1"), "Error run must render error box");
+
+      // 2. Click "查看本次写入明细" on run 0 -> filters Section 2 by run.sourceSession
+      findNodeByTestId(tree, "lmm-run-filter-0").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      const sessionPill = findNodeByTestId(tree, "lmm-log-session-pill");
+      assert.ok(sessionPill, "Active source_session filter pill must appear");
+      assert.ok(collectText(sessionPill).includes("litemem-consolidator-2026-04-10"));
+      const filteredListText = collectText(findNodeByTestId(tree, "lmm-recent-writes-list"));
+      assert.ok(filteredListText.includes("Consolidated Release SOP"));
+      assert.equal(filteredListText.includes("Prefer concise logs"), false);
+
+      // Clear session filter -> all writes return
+      findNodeByTestId(tree, "lmm-log-session-clear").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      assert.equal(findNodeByTestId(tree, "lmm-log-session-pill"), null);
+      assert.ok(collectText(findNodeByTestId(tree, "lmm-recent-writes-list")).includes("Prefer concise logs"));
+
+      // 3. Source pill filter ("面板手动" -> only web-manager writes)
+      findNodeByTestId(tree, "lmm-log-source-manager").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      const mgrText = collectText(findNodeByTestId(tree, "lmm-recent-writes-list"));
+      assert.ok(mgrText.includes("Prefer concise logs"));
+      assert.equal(mgrText.includes("Consolidated Release SOP"), false);
+
+      // 4. Reset source to all + Action pill filter ("更新") -> test expandable prev_snapshot toggle
+      findNodeByTestId(tree, "lmm-log-source-all").props.onClick();
+      findNodeByTestId(tree, "lmm-log-action-update").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      const updateList = findNodeByTestId(tree, "lmm-recent-writes-list");
+      const updateRevRow = Array.isArray(updateList.props.children)
+        ? updateList.props.children[0]
+        : updateList.props.children;
+      const updateRevId = String(updateRevRow.props["data-testid"]).replace("lmm-write-row-", "");
+      const snapToggle = findNodeByTestId(tree, `lmm-write-snap-toggle-${updateRevId}`);
+      assert.ok(snapToggle, "Update write row must offer prev_snapshot toggle");
+      snapToggle.props.onClick();
+      tree = reactHarness.renderTree(Page);
+      const snapPre = findNodeByTestId(tree, `lmm-write-snap-${updateRevId}`);
+      assert.ok(snapPre, "Clicking toggle must reveal prev_snapshot preview");
+      assert.ok(collectText(snapPre).includes("Merged skill content from consolidator."));
+
+      // 5. Clicking a run history ID chip jumps directly to that memory detail
+      findNodeByTestId(tree, `lmm-run-chip-${consMem.id}`).props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      assert.equal(collectText(findNodeByTestId(tree, "lmm-detail-title")), "Consolidated Release SOP");
+
+      // 6. Jump back to Logs -> filter deleted -> click deleted memory title -> opens Trash tab with live detail
+      findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      findNodeByTestId(tree, "lmm-log-action-delete").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      const delList = findNodeByTestId(tree, "lmm-recent-writes-list");
+      const delRow = Array.isArray(delList.props.children)
+        ? delList.props.children[0]
+        : delList.props.children;
+      const delRevId = String(delRow.props["data-testid"]).replace("lmm-write-row-", "");
+      findNodeByTestId(tree, `lmm-write-jump-${delRevId}`).props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      assert.equal(collectText(findNodeByTestId(tree, "lmm-detail-title")), "Obsolete Temp Port Fact");
+      assert.ok(findNodeByTestId(tree, "lmm-restore-btn"), "Deleted memory should open in Trash with Restore button");
+
+      // 7. English i18n on Activity Logs tab & Doctor banner
+      const enHarness = createReactTestHarness();
+      const { mod: enMod } = loadManagerClientModule(enHarness.ReactStub, {
+        fetchImpl: bridgedFetch as typeof globalThis.fetch,
+        language: "en-US",
+      });
+      let enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+      await flushMicrotasks();
+      enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+      findNodeByTestId(enTree, "lmm-tab-doctor").props.onClick();
+      enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+      await flushMicrotasks();
+      enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+      assert.ok(collectText(enTree).includes("Latest Auto Health-Check & Consolidation"));
+      assert.ok(collectText(enTree).includes("View Activity Logs →"));
+
+      findNodeByTestId(enTree, "lmm-tab-logs").props.onClick();
+      enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+      await flushMicrotasks();
+      enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+      const enLogsText = collectText(enTree);
+      assert.ok(enLogsText.includes("Health-Check & Consolidation Logs"));
+      assert.ok(enLogsText.includes("Recent Memory Writes"));
+      assert.ok(enLogsText.includes("Filter writes"));
+      enHarness.unmount();
+    } finally {
+      reactHarness.unmount();
+      host.dispose();
+      await srv.close();
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 
@@ -1084,7 +1806,7 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
     });
     const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
     const hostHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
-    const host = apply(hostHarness.ctx, { baseUrl: srv.url });
+    const host = apply(hostHarness.ctx, { baseUrl: srv.url, consolidatorStatePath: null });
 
     const fullSop = [
       "## Step 1",
@@ -1229,6 +1951,324 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       assert.ok(
         String(formContent.props.value).includes("UNTRUNCATED-FULL-SOP-TAIL-999"),
         "Editor textarea must contain full untruncated SOP",
+      );
+    } finally {
+      reactHarness.unmount();
+      host.dispose();
+      await srv.close();
+      store.close();
+    }
+  });
+
+  it("Auditor A1 regression: sequenced consolidator loader prevents an older slow Doctor response from overwriting a newer Logs response", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const hostHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
+    const host = apply(hostHarness.ctx, { baseUrl: srv.url, consolidatorStatePath: null });
+
+    let consolidatorCallNum = 0;
+    let releaseSlowDoctorConsolidator: (() => void) | null = null;
+    const nowMs = Date.now();
+
+    const makeConsolidatorPayload = (writes: number, summaryText: string) => ({
+      ok: true,
+      state_path: "/tmp/mock-consolidator.json",
+      exists: true,
+      malformed: false,
+      auto_enabled: true,
+      last_run_at: nowMs - 60_000,
+      last_doctor_at: nowMs - 60_000,
+      writes_since_last_run: writes,
+      last_summary: {
+        status: "completed",
+        trigger: "auto_threshold",
+        sourceSession: "litemem-consolidator-2026-04-15",
+        startedAt: nowMs - 70_000,
+        finishedAt: nowMs - 60_000,
+        clustersPresented: 1,
+        createdIds: [],
+        updatedIds: [],
+        supersededIds: [],
+        deletedIds: [],
+        writesUsed: 1,
+        deletesUsed: 0,
+        guardrailRejections: 0,
+        toolCallsExecuted: 2,
+        summary: summaryText,
+      },
+      history: [
+        {
+          status: "completed",
+          trigger: "auto_threshold",
+          sourceSession: "litemem-consolidator-2026-04-15",
+          startedAt: nowMs - 70_000,
+          finishedAt: nowMs - 60_000,
+          clustersPresented: 1,
+          createdIds: [],
+          updatedIds: [],
+          supersededIds: [],
+          deletedIds: [],
+          writesUsed: 1,
+          deletesUsed: 0,
+          guardrailRejections: 0,
+          toolCallsExecuted: 2,
+          summary: summaryText,
+        },
+      ],
+      write_threshold: 20,
+      min_interval_ms: 86_400_000,
+      weekly_interval_ms: 604_800_000,
+      now: nowMs,
+    });
+
+    const controlledFetch = async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof Request ? input.url : input.toString();
+      const parsed = new URL(urlStr, "http://127.0.0.1:3000");
+
+      if (parsed.pathname === MANAGER_CONSOLIDATOR_PATH) {
+        const callId = ++consolidatorCallNum;
+        if (callId === 1) {
+          // Initial mount call
+          return new Response(JSON.stringify(makeConsolidatorPayload(1, "INITIAL-MOUNT-RUN")), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (callId === 2) {
+          // Slow Doctor tab call — intentionally held until AFTER Logs tab call #3 completes!
+          await new Promise<void>((resolve) => {
+            releaseSlowDoctorConsolidator = resolve;
+          });
+          return new Response(
+            JSON.stringify(makeConsolidatorPayload(3, "STALE-DOCTOR-CONSOLIDATOR-RESPONSE")),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        // Newer Logs tab call #3 — resolves immediately!
+        return new Response(
+          JSON.stringify(makeConsolidatorPayload(19, "FRESH-LOGS-CONSOLIDATOR-RESPONSE")),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      const route = hostHarness.routes.get(parsed.pathname);
+      assert.ok(route, `Unexpected fetch to unregistered route: ${parsed.pathname}`);
+      return route.fetch(new Request(parsed.toString(), init));
+    };
+
+    const reactHarness = createReactTestHarness();
+    const { mod } = loadManagerClientModule(reactHarness.ReactStub, {
+      fetchImpl: controlledFetch as typeof globalThis.fetch,
+      language: "zh-CN",
+    });
+    const Page = mod.MemoryManagerPage;
+
+    try {
+      // 1. Initial mount (consumes call #1)
+      let tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      // 2. Click Doctor tab -> starts slow consolidator call #2
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks(2);
+      assert.ok(releaseSlowDoctorConsolidator, "Slow Doctor consolidator request must be in-flight");
+
+      // 3. Before Doctor call #2 finishes, switch to Logs tab -> fires fast consolidator call #3
+      findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      const logsTextBefore = collectText(findNodeByTestId(tree, "lmm-logs-view"));
+      assert.ok(logsTextBefore.includes("FRESH-LOGS-CONSOLIDATOR-RESPONSE"));
+      assert.ok(logsTextBefore.includes("写入计数 19 / 20"));
+
+      // 4. Now resolve the older Doctor call #2 out-of-order -> MUST be ignored!
+      (releaseSlowDoctorConsolidator as (() => void) | null)?.();
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      const logsTextAfter = collectText(findNodeByTestId(tree, "lmm-logs-view"));
+      assert.ok(
+        logsTextAfter.includes("FRESH-LOGS-CONSOLIDATOR-RESPONSE"),
+        "Newer Logs consolidator response must win",
+      );
+      assert.ok(logsTextAfter.includes("写入计数 19 / 20"));
+      assert.equal(
+        logsTextAfter.includes("STALE-DOCTOR-CONSOLIDATOR-RESPONSE"),
+        false,
+        "Older late Doctor consolidator response must never overwrite newer Logs state",
+      );
+    } finally {
+      reactHarness.unmount();
+      host.dispose();
+      await srv.close();
+      store.close();
+    }
+  });
+
+  it("Auditor A2 regression: clears stale rows/total on failed Logs filter fetch and isolates in-flight errors across tab switches", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const hostHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
+    const host = apply(hostHarness.ctx, { baseUrl: srv.url, consolidatorStatePath: null });
+
+    await store.create({
+      kind: "fact",
+      scope: "global",
+      title: "A2 Stale Row Sentinel Fact",
+      content: "Must disappear when subsequent filter fetch fails.",
+      source_session: "web-manager",
+      force: true,
+    });
+
+    let recentMode: "pass" | "fail-502" | "hold-then-fail" = "pass";
+    let releasePendingRecentFail: (() => void) | null = null;
+    let doctorHealthMode: "pass" | "hold-then-fail" = "pass";
+    let releasePendingDoctorFail: (() => void) | null = null;
+
+    const controlledFetch = async (
+      input: string | URL | Request,
+      init?: RequestInit,
+    ): Promise<Response> => {
+      const urlStr =
+        typeof input === "string" ? input : input instanceof Request ? input.url : input.toString();
+      const parsed = new URL(urlStr, "http://127.0.0.1:3000");
+
+      if (parsed.pathname === MANAGER_REVISIONS_RECENT_PATH) {
+        if (recentMode === "fail-502") {
+          return new Response(
+            JSON.stringify({ ok: false, error: "UPSTREAM_UNAVAILABLE", message: "Simulated Logs 502" }),
+            { status: 502, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (recentMode === "hold-then-fail") {
+          await new Promise<void>((resolve) => {
+            releasePendingRecentFail = resolve;
+          });
+          return new Response(
+            JSON.stringify({ ok: false, error: "UPSTREAM_UNAVAILABLE", message: "Late Logs 502 leak" }),
+            { status: 502, headers: { "content-type": "application/json" } },
+          );
+        }
+      }
+
+      if (parsed.pathname === MANAGER_HEALTH_PATH && doctorHealthMode === "hold-then-fail") {
+        await new Promise<void>((resolve) => {
+          releasePendingDoctorFail = resolve;
+        });
+        return new Response(
+          JSON.stringify({ ok: false, error: "UPSTREAM_UNAVAILABLE", message: "Late Doctor 502 leak" }),
+          { status: 502, headers: { "content-type": "application/json" } },
+        );
+      }
+
+      const route = hostHarness.routes.get(parsed.pathname);
+      assert.ok(route, `Unexpected fetch to unregistered route: ${parsed.pathname}`);
+      return route.fetch(new Request(parsed.toString(), init));
+    };
+
+    const reactHarness = createReactTestHarness();
+    const { mod } = loadManagerClientModule(reactHarness.ReactStub, {
+      fetchImpl: controlledFetch as typeof globalThis.fetch,
+      language: "zh-CN",
+    });
+    const Page = mod.MemoryManagerPage;
+
+    try {
+      let tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      // 1. Open Logs tab -> loads 1 real write row
+      findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      assert.ok(collectText(findNodeByTestId(tree, "lmm-recent-writes-list")).includes("A2 Stale Row Sentinel Fact"));
+      assert.ok(collectText(findNodeByTestId(tree, "lmm-writes-pagination")).includes("共 1 条"));
+
+      // 2. Fail next filter fetch -> MUST clear stale rows AND reset total to 0 alongside error banner
+      recentMode = "fail-502";
+      findNodeByTestId(tree, "lmm-log-action-delete").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      const errBanner = findNodeByTestId(tree, "lmm-error");
+      assert.ok(errBanner, "Error banner must be displayed on failed Logs filter fetch");
+      assert.ok(collectText(errBanner).includes("Simulated Logs 502"));
+      const failedListText = collectText(findNodeByTestId(tree, "lmm-recent-writes-list"));
+      assert.equal(
+        failedListText.includes("A2 Stale Row Sentinel Fact"),
+        false,
+        "Stale rows from previous filter must be cleared on failure",
+      );
+      assert.ok(
+        collectText(findNodeByTestId(tree, "lmm-writes-pagination")).includes("共 0 条"),
+        "Stale total must be reset to 0 on failure",
+      );
+
+      // 3. Switching tabs clears existing tab-local error banner immediately
+      recentMode = "pass";
+      findNodeByTestId(tree, "lmm-tab-active").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      assert.equal(findNodeByTestId(tree, "lmm-error"), null, "Tab switch must clear prior tab error banner");
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      // 4. Switch to Logs with an in-flight request that will fail, then leave Logs for Doctor BEFORE it fails
+      recentMode = "hold-then-fail";
+      findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks(2);
+      assert.ok(releasePendingRecentFail, "Pending Logs request must be in-flight");
+
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      // Now let the stale Logs request fail -> MUST NOT leak onto Doctor tab!
+      (releasePendingRecentFail as (() => void) | null)?.();
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      assert.equal(
+        findNodeByTestId(tree, "lmm-error"),
+        null,
+        "Late Logs failure after leaving Logs tab must not leak onto Doctor tab",
+      );
+
+      // 5. Same check in reverse: slow failing Doctor request invalidated when leaving Doctor for Active tab
+      doctorHealthMode = "hold-then-fail";
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks(2);
+      assert.ok(releasePendingDoctorFail, "Pending Doctor request must be in-flight");
+
+      doctorHealthMode = "pass";
+      findNodeByTestId(tree, "lmm-tab-active").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      (releasePendingDoctorFail as (() => void) | null)?.();
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      assert.equal(
+        findNodeByTestId(tree, "lmm-error"),
+        null,
+        "Late Doctor failure after leaving Doctor tab must not leak onto Active tab",
       );
     } finally {
       reactHarness.unmount();

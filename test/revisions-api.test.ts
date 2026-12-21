@@ -443,3 +443,326 @@ describe("GET /v1/revisions?memory_id=... & MemoryStore.listRevisionsByMemory", 
     }
   });
 });
+
+describe("GET /v1/revisions/recent & MemoryStore.listRecentRevisions", () => {
+  it("lists newest-first revisions with joined memory metadata, action/source/source_session filters, pagination, and strict validation", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+
+    try {
+      // Seed revisions across session, consolidator, manager (exact + prefix), and empty source_session
+      // 1. Session create (pinned preference)
+      const cSess1 = await store.create({
+        kind: "preference",
+        scope: "global",
+        title: "Pinned rule",
+        content: "Always write tests.",
+        pinned: true,
+        source_session: "sess-user-1",
+        reason: "user preference",
+      });
+      const mSess1 = cSess1.memory!;
+
+      // 2. Session create (fact to be superseded by consolidator)
+      const cSess2 = await store.create({
+        kind: "fact",
+        scope: "repo:/work/app",
+        title: "Duplicate fact",
+        content: "Port is 3000.",
+        pinned: false,
+        source_session: "sess-user-2",
+        reason: "session note",
+      });
+      const mSess2 = cSess2.memory!;
+
+      // 3. Consolidator update + supersede
+      const uCons = await store.update({
+        id: mSess1.id,
+        title: "Pinned rule (consolidated)",
+        content: "Always write unit and integration tests.",
+        replaces: [mSess2.id],
+        source_session: "litemem-consolidator-2026-05-01",
+        reason: "merged duplicate",
+      });
+
+      // 4. Web manager create (exact 'web-manager')
+      const cMgr = await store.create({
+        kind: "skill",
+        scope: "global",
+        title: "Manager SOP",
+        content: "# SOP\nRun verify.",
+        pinned: false,
+        source_session: "web-manager",
+        reason: "created in web UI",
+      });
+      const mMgr = cMgr.memory!;
+
+      // 5. Web manager delete (prefixed 'web-manager-ui')
+      const dMgr = await store.delete({
+        id: mMgr.id,
+        source_session: "web-manager-ui",
+        reason: "removed in web UI",
+      });
+
+      // 6. Revision with empty source_session (default)
+      const cAnon = await store.create({
+        kind: "experience",
+        scope: "global",
+        title: "Anonymous experience",
+        content: "No session attached.",
+        source_session: "",
+      });
+      const mAnon = cAnon.memory!;
+
+      // 7. Orphan revision (memory_id not present in memories table -> joined metadata should be null)
+      const orphanTs = Date.now() + 10_000;
+      const orphanInsert = store.db
+        .prepare(
+          `INSERT INTO memory_revisions (memory_id, action, prev_snapshot, reason, source_session, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run("mem_orphan_deleted_hard", "delete", JSON.stringify({ title: "Old orphan" }), "hard purge", "sess-user-1", orphanTs);
+      const orphanRevId = Number(orphanInsert.lastInsertRowid);
+
+      // Total revisions = 8:
+      // rev 1: create mSess1 (sess-user-1)
+      // rev 2: create mSess2 (sess-user-2)
+      // rev 3: update mSess1 (litemem-consolidator-2026-05-01)
+      // rev 4: supersede mSess2 (litemem-consolidator-2026-05-01)
+      // rev 5: create mMgr (web-manager)
+      // rev 6: delete mMgr (web-manager-ui)
+      // rev 7: create mAnon ("")
+      // rev 8: delete mem_orphan_deleted_hard (sess-user-1, newest timestamp)
+
+      const allRes = await fetch(`${srv.url}/v1/revisions/recent`);
+      assert.equal(allRes.status, 200);
+      const allBody = (await allRes.json()) as {
+        items: Array<{
+          rev_id: number;
+          memory_id: string;
+          action: string;
+          reason: string | null;
+          source_session: string | null;
+          created_at: number;
+          prev_snapshot: Record<string, unknown> | null;
+          memory_title: string | null;
+          memory_kind: string | null;
+          memory_scope: string | null;
+          memory_status: string | null;
+          memory_pinned: boolean | null;
+        }>;
+        total: number;
+        limit: number;
+        offset: number;
+      };
+      assert.equal(allBody.total, 8);
+      assert.equal(allBody.limit, 50);
+      assert.equal(allBody.offset, 0);
+      assert.equal(allBody.items.length, 8);
+
+      // Strictly newest-first: created_at DESC, rev_id DESC
+      for (let i = 1; i < allBody.items.length; i++) {
+        const prev = allBody.items[i - 1]!;
+        const curr = allBody.items[i]!;
+        assert.ok(
+          prev.created_at > curr.created_at ||
+            (prev.created_at === curr.created_at && prev.rev_id > curr.rev_id),
+        );
+      }
+
+      // Check orphan joined metadata (all null) & parsed prev_snapshot
+      assert.equal(allBody.items[0]!.rev_id, orphanRevId);
+      assert.equal(allBody.items[0]!.memory_id, "mem_orphan_deleted_hard");
+      assert.equal(allBody.items[0]!.memory_title, null);
+      assert.equal(allBody.items[0]!.memory_kind, null);
+      assert.equal(allBody.items[0]!.memory_scope, null);
+      assert.equal(allBody.items[0]!.memory_status, null);
+      assert.equal(allBody.items[0]!.memory_pinned, null);
+      assert.equal(allBody.items[0]!.prev_snapshot?.["title"], "Old orphan");
+
+      // Check joined metadata on live active pinned memory (mSess1)
+      const consUpdateItem = allBody.items.find((r) => r.rev_id === uCons.revision_id)!;
+      assert.ok(consUpdateItem);
+      assert.equal(consUpdateItem.action, "update");
+      assert.equal(consUpdateItem.source_session, "litemem-consolidator-2026-05-01");
+      assert.equal(consUpdateItem.memory_title, "Pinned rule (consolidated)");
+      assert.equal(consUpdateItem.memory_kind, "preference");
+      assert.equal(consUpdateItem.memory_scope, "global");
+      assert.equal(consUpdateItem.memory_status, "active");
+      assert.equal(consUpdateItem.memory_pinned, true);
+      assert.equal(consUpdateItem.prev_snapshot?.["title"], "Pinned rule");
+
+      // Check joined metadata on superseded memory (mSess2)
+      const consSupItem = allBody.items.find((r) => r.action === "supersede")!;
+      assert.ok(consSupItem);
+      assert.equal(consSupItem.memory_id, mSess2.id);
+      assert.equal(consSupItem.memory_title, "Duplicate fact");
+      assert.equal(consSupItem.memory_kind, "fact");
+      assert.equal(consSupItem.memory_scope, "repo:/work/app");
+      assert.equal(consSupItem.memory_status, "superseded");
+      assert.equal(consSupItem.memory_pinned, false);
+
+      // Check joined metadata on deleted memory (mMgr)
+      const mgrDelItem = allBody.items.find((r) => r.rev_id === dMgr.revision_id)!;
+      assert.ok(mgrDelItem);
+      assert.equal(mgrDelItem.memory_title, "Manager SOP");
+      assert.equal(mgrDelItem.memory_kind, "skill");
+      assert.equal(mgrDelItem.memory_status, "deleted");
+      assert.equal(mgrDelItem.memory_pinned, false);
+
+      // Check create revision has null prev_snapshot
+      const anonItem = allBody.items.find((r) => r.memory_id === mAnon.id)!;
+      assert.equal(anonItem.prev_snapshot, null);
+
+      // Filter: source=consolidator
+      const consRes = await fetch(`${srv.url}/v1/revisions/recent?source=consolidator`);
+      assert.equal(consRes.status, 200);
+      const consBody = (await consRes.json()) as typeof allBody;
+      assert.equal(consBody.total, 2);
+      assert.deepEqual(
+        consBody.items.map((r) => r.action),
+        ["supersede", "update"],
+      );
+
+      // Filter: source=manager (matches 'web-manager' and 'web-manager-ui')
+      const mgrRes = await fetch(`${srv.url}/v1/revisions/recent?source=manager`);
+      assert.equal(mgrRes.status, 200);
+      const mgrBody = (await mgrRes.json()) as typeof allBody;
+      assert.equal(mgrBody.total, 2);
+      assert.deepEqual(
+        mgrBody.items.map((r) => r.action),
+        ["delete", "create"],
+      );
+
+      // Filter: source=session (excludes consolidator, manager, and empty/null source_session)
+      const sessRes = await fetch(`${srv.url}/v1/revisions/recent?source=session`);
+      assert.equal(sessRes.status, 200);
+      const sessBody = (await sessRes.json()) as typeof allBody;
+      assert.equal(sessBody.total, 3);
+      assert.deepEqual(
+        sessBody.items.map((r) => r.source_session),
+        ["sess-user-1", "sess-user-2", "sess-user-1"],
+      );
+
+      // Filter: source=all explicitly
+      const explicitAll = store.listRecentRevisions({ source: "all" });
+      assert.equal(explicitAll.total, 8);
+
+      // Filter: action=create
+      const createsRes = await fetch(`${srv.url}/v1/revisions/recent?action=create`);
+      assert.equal(createsRes.status, 200);
+      const createsBody = (await createsRes.json()) as typeof allBody;
+      assert.equal(createsBody.total, 4);
+      assert.ok(createsBody.items.every((r) => r.action === "create"));
+
+      // Filter: action=delete
+      const deletesRes = await fetch(`${srv.url}/v1/revisions/recent?action=delete`);
+      assert.equal(deletesRes.status, 200);
+      const deletesBody = (await deletesRes.json()) as typeof allBody;
+      assert.equal(deletesBody.total, 2);
+
+      // Filter: source_session exact match + composed with action
+      const exactSessRes = await fetch(`${srv.url}/v1/revisions/recent?source_session=sess-user-1`);
+      assert.equal(exactSessRes.status, 200);
+      const exactSessBody = (await exactSessRes.json()) as typeof allBody;
+      assert.equal(exactSessBody.total, 2);
+      assert.deepEqual(
+        exactSessBody.items.map((r) => r.action),
+        ["delete", "create"],
+      );
+
+      const composedRes = await fetch(
+        `${srv.url}/v1/revisions/recent?source_session=sess-user-1&action=create`,
+      );
+      assert.equal(composedRes.status, 200);
+      const composedBody = (await composedRes.json()) as typeof allBody;
+      assert.equal(composedBody.total, 1);
+      assert.equal(composedBody.items[0]!.memory_id, mSess1.id);
+
+      // Pagination: limit & offset with accurate total
+      const page1Res = await fetch(`${srv.url}/v1/revisions/recent?limit=3&offset=0`);
+      assert.equal(page1Res.status, 200);
+      const page1 = (await page1Res.json()) as typeof allBody;
+      assert.equal(page1.total, 8);
+      assert.equal(page1.limit, 3);
+      assert.equal(page1.offset, 0);
+      assert.equal(page1.items.length, 3);
+
+      const page2Res = await fetch(`${srv.url}/v1/revisions/recent?limit=3&offset=3`);
+      assert.equal(page2Res.status, 200);
+      const page2 = (await page2Res.json()) as typeof allBody;
+      assert.equal(page2.total, 8);
+      assert.equal(page2.limit, 3);
+      assert.equal(page2.offset, 3);
+      assert.equal(page2.items.length, 3);
+
+      const page3Res = await fetch(`${srv.url}/v1/revisions/recent?limit=3&offset=6`);
+      assert.equal(page3Res.status, 200);
+      const page3 = (await page3Res.json()) as typeof allBody;
+      assert.equal(page3.total, 8);
+      assert.equal(page3.items.length, 2);
+
+      // Combined paginated IDs equal full unfiltered order with zero overlap
+      assert.deepEqual(
+        [...page1.items, ...page2.items, ...page3.items].map((r) => r.rev_id),
+        allBody.items.map((r) => r.rev_id),
+      );
+
+      // Limit > 200 within 32-bit int bounds clamps cleanly to 200
+      const clampedRes = await fetch(`${srv.url}/v1/revisions/recent?limit=999`);
+      assert.equal(clampedRes.status, 200);
+      const clamped = (await clampedRes.json()) as typeof allBody;
+      assert.equal(clamped.limit, 200);
+      assert.equal(clamped.total, 8);
+
+      // Strict 400 VALIDATION_ERROR checks
+      const tooLongSession = "s".repeat(257);
+      for (const badQuery of [
+        "?action=invalid",
+        "?action=restore",
+        "?source=unknown",
+        `?source_session=${tooLongSession}`,
+        "?limit=0",
+        "?limit=-5",
+        "?limit=abc",
+        "?limit=1.5",
+        "?limit=2147483648",
+        "?offset=-1",
+        "?offset=abc",
+        "?offset=1.5",
+        "?offset=2147483648",
+      ]) {
+        const res = await fetch(`${srv.url}/v1/revisions/recent${badQuery}`);
+        assert.equal(res.status, 400, `Expected 400 for /v1/revisions/recent${badQuery}`);
+        const errBody = (await res.json()) as { error: string; message: string };
+        assert.equal(errBody.error, "VALIDATION_ERROR");
+      }
+
+      // Method 405 checks
+      for (const method of ["POST", "DELETE", "PATCH"]) {
+        const res = await fetch(`${srv.url}/v1/revisions/recent`, { method });
+        assert.equal(res.status, 405);
+        assert.equal(res.headers.get("allow"), "GET");
+      }
+
+      // Direct store validation throws LiteMemError 400 on invalid action/source/source_session
+      assert.throws(
+        () => store.listRecentRevisions({ action: "bogus" as any }),
+        (err: any) => err?.code === "VALIDATION_ERROR" && err?.statusCode === 400,
+      );
+      assert.throws(
+        () => store.listRecentRevisions({ source: "bogus" as any }),
+        (err: any) => err?.code === "VALIDATION_ERROR" && err?.statusCode === 400,
+      );
+      assert.throws(
+        () => store.listRecentRevisions({ source_session: tooLongSession }),
+        (err: any) => err?.code === "VALIDATION_ERROR" && err?.statusCode === 400,
+      );
+    } finally {
+      await srv.close();
+      store.close();
+    }
+  });
+});
