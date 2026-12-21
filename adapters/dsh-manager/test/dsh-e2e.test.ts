@@ -11,6 +11,8 @@ import { MemoryStore } from "../../../src/store.ts";
 import * as managerPlugin from "../index.ts";
 import {
   MANAGER_CONSOLIDATOR_PATH,
+  MANAGER_DOCTOR_COOLDOWNS_PATH,
+  MANAGER_DOCTOR_PATH,
   MANAGER_MEMORIES_PATH,
   MANAGER_REVISIONS_RECENT_PATH,
 } from "../index.ts";
@@ -224,11 +226,16 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       })
     ).memory!;
 
+    const missingE2ePath = path.join(
+      os.homedir(),
+      ".litemem-nonexistent-e2e-dead-path-99999",
+      "run.sh",
+    );
     await store.create({
       kind: "fact",
       scope: "global",
       title: "Real E2E Session Fact",
-      content: "Captured during DSH session.",
+      content: `Captured during DSH session. References ${missingE2ePath}.`,
       source_session: "dsh-sess-e2e-1",
       reason: "e2e session write",
       force: true,
@@ -257,6 +264,7 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
           deletesUsed: 0,
           guardrailRejections: 0,
           toolCallsExecuted: 4,
+          cooledCount: 2,
           summary: "Real E2E consolidation completed cleanly.",
         },
         history: [
@@ -275,6 +283,7 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
             deletesUsed: 0,
             guardrailRejections: 0,
             toolCallsExecuted: 4,
+            cooledCount: 2,
             summary: "Real E2E consolidation completed cleanly.",
           },
           {
@@ -356,6 +365,28 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       const unauthCons = await fetch(`${origin}${MANAGER_CONSOLIDATOR_PATH}`);
       assert.equal(unauthCons.status, 401, "Unauthenticated /consolidator must return 401");
 
+      const unauthPostCooldown = await fetch(`${origin}${MANAGER_DOCTOR_COOLDOWNS_PATH}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ fingerprint: "fp-unauth", category: "dead_path" }),
+      });
+      assert.equal(
+        unauthPostCooldown.status,
+        401,
+        "Unauthenticated POST /doctor/cooldowns must return 401",
+      );
+
+      const unauthDelCooldown = await fetch(`${origin}${MANAGER_DOCTOR_COOLDOWNS_PATH}`, {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ fingerprint: "fp-unauth" }),
+      });
+      assert.equal(
+        unauthDelCooldown.status,
+        401,
+        "Unauthenticated DELETE /doctor/cooldowns must return 401",
+      );
+
       // N2: Non-owner (guest) principal -> 403
       const guestRev = await fetch(`${origin}${MANAGER_REVISIONS_RECENT_PATH}`, {
         headers: { authorization: `Bearer ${GUEST_TOKEN}` },
@@ -366,6 +397,26 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
         headers: { authorization: `Bearer ${GUEST_TOKEN}` },
       });
       assert.equal(guestCons.status, 403, "Guest /consolidator must return 403");
+
+      const guestPostCooldown = await fetch(`${origin}${MANAGER_DOCTOR_COOLDOWNS_PATH}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${GUEST_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ fingerprint: "fp-guest", category: "dead_path" }),
+      });
+      assert.equal(guestPostCooldown.status, 403, "Guest POST /doctor/cooldowns must return 403");
+
+      const guestDelCooldown = await fetch(`${origin}${MANAGER_DOCTOR_COOLDOWNS_PATH}`, {
+        method: "DELETE",
+        headers: {
+          authorization: `Bearer ${GUEST_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ fingerprint: "fp-guest" }),
+      });
+      assert.equal(guestDelCooldown.status, 403, "Guest DELETE /doctor/cooldowns must return 403");
 
       // N3: Cross-site request (even with owner token) -> 403
       const crossSiteRev = await fetch(`${origin}${MANAGER_REVISIONS_RECENT_PATH}`, {
@@ -385,6 +436,38 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
         },
       });
       assert.equal(crossSiteCons.status, 403, "Cross-site /consolidator must return 403");
+
+      const crossSitePostCooldown = await fetch(`${origin}${MANAGER_DOCTOR_COOLDOWNS_PATH}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          "content-type": "application/json",
+          origin: "https://evil.example",
+          "sec-fetch-site": "cross-site",
+        },
+        body: JSON.stringify({ fingerprint: "fp-xsrf", category: "dead_path" }),
+      });
+      assert.equal(
+        crossSitePostCooldown.status,
+        403,
+        "Cross-site POST /doctor/cooldowns must return 403",
+      );
+
+      const crossSiteDelCooldown = await fetch(`${origin}${MANAGER_DOCTOR_COOLDOWNS_PATH}`, {
+        method: "DELETE",
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          "content-type": "application/json",
+          origin: "https://evil.example",
+          "sec-fetch-site": "cross-site",
+        },
+        body: JSON.stringify({ fingerprint: "fp-xsrf" }),
+      });
+      assert.equal(
+        crossSiteDelCooldown.status,
+        403,
+        "Cross-site DELETE /doctor/cooldowns must return 403",
+      );
 
       // -----------------------------------------------------------------------
       // POSITIVE PATHS (authenticated owner through real DSH 0.2.3-alpha.4 stack)
@@ -474,9 +557,75 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       assert.equal(consJson.write_threshold, 20);
       assert.equal(consJson.history.length, 2);
       assert.equal(consJson.history[0].status, "completed");
+      assert.equal(consJson.history[0].cooledCount, 2);
       assert.equal(consJson.history[0].summary, "Real E2E consolidation completed cleanly.");
       assert.equal(consJson.history[1].status, "error");
+      assert.equal(consJson.history[1].cooledCount, 0);
       assert.equal(consJson.history[1].error, "E2E simulated 60s timeout");
+
+      // P4: Owner Doctor review cooldown full lifecycle through REAL DSH WebServer:
+      // GET /doctor -> POST /doctor/cooldowns (200) -> GET /doctor (suppressed) -> DELETE /doctor/cooldowns (200) -> GET /doctor (restored)
+      const ownerHeaders = {
+        authorization: `Bearer ${OWNER_TOKEN}`,
+        origin,
+        "sec-fetch-site": "same-origin",
+      };
+
+      const doc1Res = await fetch(`${origin}${MANAGER_DOCTOR_PATH}`, { headers: ownerHeaders });
+      assert.equal(doc1Res.status, 200);
+      const doc1Json: any = await doc1Res.json();
+      assert.equal(doc1Json.suppressed_count, 0);
+      assert.equal(doc1Json.dead_path_candidates.length, 1);
+      const candidateFp: string = doc1Json.dead_path_candidates[0].fingerprint;
+      assert.ok(
+        candidateFp.length > 0 && candidateFp.length <= 80 && /^dead_path:[0-9a-f]{64}$/u.test(candidateFp),
+        `Real Doctor candidate must have a bounded SHA-256 fingerprint, got: ${candidateFp}`,
+      );
+
+      const postCdRes = await fetch(`${origin}${MANAGER_DOCTOR_COOLDOWNS_PATH}`, {
+        method: "POST",
+        headers: { ...ownerHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          fingerprint: candidateFp,
+          category: "dead_path",
+          source: "manual",
+          reason: "Real DSH E2E snooze",
+        }),
+      });
+      assert.equal(postCdRes.status, 200);
+      const postCdJson: any = await postCdRes.json();
+      assert.equal(postCdJson.recorded, 1);
+      assert.equal(postCdJson.items[0].fingerprint, candidateFp);
+      assert.equal(postCdJson.items[0].source, "manual");
+
+      const doc2Res = await fetch(`${origin}${MANAGER_DOCTOR_PATH}`, { headers: ownerHeaders });
+      assert.equal(doc2Res.status, 200);
+      const doc2Json: any = await doc2Res.json();
+      assert.ok(doc2Json.suppressed_count >= 1, "Cooldown must suppress candidate in GET /doctor");
+      assert.equal(doc2Json.dead_path_candidates.length, 0);
+      const suppressedEntry = doc2Json.suppressed_candidates.find(
+        (c: any) => c.fingerprint === candidateFp,
+      );
+      assert.ok(suppressedEntry, "Candidate must appear in suppressed_candidates");
+      assert.equal(suppressedEntry.source, "manual");
+      assert.equal(suppressedEntry.reason, "Real DSH E2E snooze");
+      assert.ok(suppressedEntry.titles.includes("Real E2E Session Fact"));
+
+      const delCdRes = await fetch(`${origin}${MANAGER_DOCTOR_COOLDOWNS_PATH}`, {
+        method: "DELETE",
+        headers: { ...ownerHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ fingerprint: candidateFp }),
+      });
+      assert.equal(delCdRes.status, 200);
+      const delCdJson: any = await delCdRes.json();
+      assert.equal(delCdJson.deleted, 1);
+
+      const doc3Res = await fetch(`${origin}${MANAGER_DOCTOR_PATH}`, { headers: ownerHeaders });
+      assert.equal(doc3Res.status, 200);
+      const doc3Json: any = await doc3Res.json();
+      assert.equal(doc3Json.suppressed_count, 0);
+      assert.equal(doc3Json.dead_path_candidates.length, 1);
+      assert.equal(doc3Json.dead_path_candidates[0].fingerprint, candidateFp);
 
       // -----------------------------------------------------------------------
       // CLIENT.JS SYNTAX + MODULE LOADER + LIVE HTTP REACT RENDER SMOKE CHECK
@@ -599,20 +748,36 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
         tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
         assert.ok(collectText(tree).includes("Real E2E Manual Preference"));
 
-        // Switch to Doctor tab -> verify live consolidator banner
+        // Switch to Doctor tab -> verify live consolidator banner + live Snooze 30d / Restore round-trip
         findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
         tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
         await waitTicks();
         tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
         assert.ok(collectText(tree).includes("Real E2E consolidation completed cleanly."));
+        const liveSnoozeBtn = findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0");
+        assert.ok(liveSnoozeBtn, "Live Doctor tab must render Snooze 30d button");
+        liveSnoozeBtn.props.onClick();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        await waitTicks();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        assert.equal(collectText(findNodeByTestId(tree, "lmm-doctor-cooled-pill")), "已冷却 1 项");
+        findNodeByTestId(tree, "lmm-doctor-cooled-toggle").props.onClick();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        findNodeByTestId(tree, "lmm-cooled-restore-0").props.onClick();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        await waitTicks();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        assert.equal(findNodeByTestId(tree, "lmm-doctor-cooled-pill"), null);
+        assert.ok(findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0"));
 
-        // Switch to Activity Logs tab -> verify live SQLite writes + real consolidator history
+        // Switch to Activity Logs tab -> verify live SQLite writes + real consolidator history + cooledCount badge
         findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
         tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
         await waitTicks();
         tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
         const liveLogsText = collectText(findNodeByTestId(tree, "lmm-logs-view"));
         assert.ok(liveLogsText.includes("Real E2E consolidation completed cleanly."));
+        assert.ok(liveLogsText.includes("冷却 2 组"));
         assert.ok(liveLogsText.includes("E2E simulated 60s timeout"));
         assert.ok(liveLogsText.includes("Real E2E Manual Preference"));
         assert.ok(liveLogsText.includes("Real E2E Consolidated Experience"));

@@ -18,6 +18,7 @@ import {
   type MemoryListStatusFilter,
   type RecallParams,
   type RecentRevisionSourceFilter,
+  type RecordDoctorCooldownInput,
   type RestoreParams,
   type RevisionAction,
   type SearchParams,
@@ -232,6 +233,101 @@ export function createHttpServer(
           staleFactDays !== undefined ? { stale_fact_days: staleFactDays } : {},
         );
         sendJson(res, 200, report);
+        return;
+      }
+
+      // 1a-ii. POST & DELETE /v1/doctor/cooldowns (self-invalidating review cooldowns)
+      if (pathname === "/v1/doctor/cooldowns") {
+        if (method !== "POST" && method !== "DELETE") {
+          res.writeHead(405, { allow: "POST, DELETE" });
+          res.end();
+          return;
+        }
+        const writeFence = validateAndRenewLeaseFromHeader(req);
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "BAD_REQUEST", message: "Expected JSON object body" });
+          return;
+        }
+        const body = parsed.value as Record<string, unknown>;
+
+        if (method === "POST") {
+          const hasItems = Object.prototype.hasOwnProperty.call(body, "items");
+          const hasFingerprint = Object.prototype.hasOwnProperty.call(body, "fingerprint");
+          if (hasItems && hasFingerprint) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: "Provide either { items: [...] } or a single cooldown object, not both",
+            });
+            return;
+          }
+          let items: RecordDoctorCooldownInput[];
+          if (hasItems) {
+            if (!Array.isArray(body["items"])) {
+              sendJson(res, 400, {
+                error: "VALIDATION_ERROR",
+                message: "items must be an array",
+              });
+              return;
+            }
+            items = body["items"] as RecordDoctorCooldownInput[];
+          } else if (hasFingerprint) {
+            items = [body as unknown as RecordDoctorCooldownInput];
+          } else {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: "Expected { items: [...] } or a single cooldown object with fingerprint",
+            });
+            return;
+          }
+          writeFence?.assertWriteAllowed?.();
+          const result = store.recordDoctorCooldowns(items);
+          sendJson(res, 200, result);
+          return;
+        }
+
+        const hasFingerprints = Object.prototype.hasOwnProperty.call(body, "fingerprints");
+        const hasFingerprint = Object.prototype.hasOwnProperty.call(body, "fingerprint");
+        if (hasFingerprints && hasFingerprint) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "Provide either fingerprint or fingerprints, not both",
+          });
+          return;
+        }
+        let fingerprints: string[];
+        if (hasFingerprints) {
+          if (!Array.isArray(body["fingerprints"])) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: "fingerprints must be an array",
+            });
+            return;
+          }
+          fingerprints = body["fingerprints"] as string[];
+        } else if (hasFingerprint) {
+          if (typeof body["fingerprint"] !== "string") {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: "fingerprint must be a string",
+            });
+            return;
+          }
+          fingerprints = [body["fingerprint"]];
+        } else {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "Expected { fingerprint: string } or { fingerprints: string[] }",
+          });
+          return;
+        }
+        writeFence?.assertWriteAllowed?.();
+        const result = store.deleteDoctorCooldowns(fingerprints);
+        sendJson(res, 200, result);
         return;
       }
 

@@ -3,9 +3,14 @@ import type {
   ContentMode,
   CreateParams,
   CreateResponse,
+  DeleteDoctorCooldownsParams,
+  DeleteDoctorCooldownsResponse,
   DeleteParams,
   DeleteResponse,
   DoctorColdStaleFact,
+  DoctorCooldownCategory,
+  DoctorCooldownRecord,
+  DoctorCooldownSource,
   DoctorDeadPathCandidate,
   DoctorMemoryBrief,
   DoctorNearDuplicateCluster,
@@ -13,12 +18,16 @@ import type {
   DoctorReport,
   DoctorSkillPromotionCluster,
   DoctorSummary,
+  DoctorSuppressedCandidate,
   GetMemoryResponse,
   HealthResponse,
   ListSessionRevisionsResponse,
   MemoryKind,
   MemoryRecord,
   RecallResponse,
+  RecordDoctorCooldownInput,
+  RecordDoctorCooldownsParams,
+  RecordDoctorCooldownsResponse,
   RestoreParams,
   RestoreResponse,
   SearchParams,
@@ -42,9 +51,14 @@ export type {
   ContentMode,
   CreateParams,
   CreateResponse,
+  DeleteDoctorCooldownsParams,
+  DeleteDoctorCooldownsResponse,
   DeleteParams,
   DeleteResponse,
   DoctorColdStaleFact,
+  DoctorCooldownCategory,
+  DoctorCooldownRecord,
+  DoctorCooldownSource,
   DoctorDeadPathCandidate,
   DoctorMemoryBrief,
   DoctorNearDuplicateCluster,
@@ -52,12 +66,16 @@ export type {
   DoctorReport,
   DoctorSkillPromotionCluster,
   DoctorSummary,
+  DoctorSuppressedCandidate,
   GetMemoryResponse,
   HealthResponse,
   ListSessionRevisionsResponse,
   MemoryKind,
   MemoryRecord,
   RecallResponse,
+  RecordDoctorCooldownInput,
+  RecordDoctorCooldownsParams,
+  RecordDoctorCooldownsResponse,
   RestoreParams,
   RestoreResponse,
   SearchParams,
@@ -554,6 +572,8 @@ export interface LiteMemDshConfig {
   consolidateMaxWritesPerRun: number;
   /** Wall-clock timeout for a GlobalConsolidator LLM run in ms (env: `LITEMEM_CONSOLIDATE_TIMEOUT_MS`, capped at 600000). Default: 180000 */
   consolidateTimeoutMs: number;
+  /** Review cooldown TTL in ms automatically recorded for intentionally skipped clusters after clean GlobalConsolidator runs (env: `LITEMEM_CONSOLIDATE_REVIEW_COOLDOWN_MS`, 0 disables, capped at 365d). Default: 30d */
+  consolidateReviewCooldownMs: number;
   /** Allow automatic background consolidation triggering inside Node test runner (for isolated scheduling tests). Default: false */
   allowAutoConsolidationInTests?: boolean;
   /** Clock function override (for deterministic tests). */
@@ -708,6 +728,7 @@ export interface ConsolidatorRunSummary {
   readonly deletesUsed: number;
   readonly guardrailRejections: number;
   readonly toolCallsExecuted: number;
+  readonly cooledCount?: number;
   readonly summary: string;
   readonly error?: string;
 }

@@ -12,10 +12,12 @@ import {
   DEFAULT_CONSOLIDATE_MAX_DELETES_PER_RUN,
   DEFAULT_CONSOLIDATE_MAX_WRITES_PER_RUN,
   DEFAULT_CONSOLIDATE_MIN_INTERVAL_MS,
+  DEFAULT_CONSOLIDATE_REVIEW_COOLDOWN_MS,
   DEFAULT_CONSOLIDATE_TIMEOUT_MS,
   DEFAULT_CONSOLIDATE_WEEKLY_INTERVAL_MS,
   DEFAULT_CONSOLIDATE_WRITE_THRESHOLD,
   GlobalConsolidator,
+  MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS,
   MAX_CONSOLIDATE_TIMEOUT_MS,
   resolveDefaultConsolidatorStatePath,
 } from "./consolidator.ts";
@@ -159,6 +161,7 @@ export const DEFAULT_LITEMEM_DSH_CONFIG: LiteMemDshConfig = {
   consolidateMaxDeletesPerRun: DEFAULT_CONSOLIDATE_MAX_DELETES_PER_RUN,
   consolidateMaxWritesPerRun: DEFAULT_CONSOLIDATE_MAX_WRITES_PER_RUN,
   consolidateTimeoutMs: DEFAULT_CONSOLIDATE_TIMEOUT_MS,
+  consolidateReviewCooldownMs: DEFAULT_CONSOLIDATE_REVIEW_COOLDOWN_MS,
   allowAutoConsolidationInTests: false,
   now: () => Date.now(),
 };
@@ -178,6 +181,17 @@ function parsePositiveIntOption(raw: string | number | undefined): number | unde
   if (typeof raw === "string" && raw.trim().length > 0) {
     const parsed = Number(raw.trim());
     return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : undefined;
+  }
+  return undefined;
+}
+
+function parseNonNegativeIntOption(raw: string | number | undefined): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : undefined;
+  }
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = Number(raw.trim());
+    return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : undefined;
   }
   return undefined;
 }
@@ -274,6 +288,9 @@ export function resolveAdapterConfig(
   const envConsolidateTimeoutMs = parsePositiveIntOption(
     env["LITEMEM_CONSOLIDATE_TIMEOUT_MS"],
   );
+  const envConsolidateReviewCooldownMs = parseNonNegativeIntOption(
+    env["LITEMEM_CONSOLIDATE_REVIEW_COOLDOWN_MS"],
+  );
   const resolvedSkillAssetsDir =
     input.skillAssetsDir !== undefined && input.skillAssetsDir.trim().length > 0
       ? input.skillAssetsDir.trim()
@@ -358,6 +375,12 @@ export function resolveAdapterConfig(
       envConsolidateTimeoutMs ??
       DEFAULT_LITEMEM_DSH_CONFIG.consolidateTimeoutMs,
   );
+  const resolvedConsolidateReviewCooldownMs = Math.min(
+    MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS,
+    parseNonNegativeIntOption(input.consolidateReviewCooldownMs) ??
+      envConsolidateReviewCooldownMs ??
+      DEFAULT_LITEMEM_DSH_CONFIG.consolidateReviewCooldownMs,
+  );
 
   const merged: LiteMemDshConfig = {
     ...DEFAULT_LITEMEM_DSH_CONFIG,
@@ -387,6 +410,7 @@ export function resolveAdapterConfig(
     consolidateMaxDeletesPerRun: resolvedConsolidateMaxDeletes,
     consolidateMaxWritesPerRun: resolvedConsolidateMaxWrites,
     consolidateTimeoutMs: resolvedConsolidateTimeoutMs,
+    consolidateReviewCooldownMs: resolvedConsolidateReviewCooldownMs,
     allowAutoConsolidationInTests: Boolean(input.allowAutoConsolidationInTests),
     // Always enforce Step 0 KV-Cache probe finding for Fork mode: never downgrade fork reasoning effort.
     forkReasoningPolicy: "inherit_main_effort",
@@ -710,6 +734,7 @@ export class LiteMemDshAdapter {
       maxDeletesPerRun: this.config.consolidateMaxDeletesPerRun,
       maxWritesPerRun: this.config.consolidateMaxWritesPerRun,
       timeoutMs: this.config.consolidateTimeoutMs,
+      reviewCooldownMs: this.config.consolidateReviewCooldownMs,
       writerLeaseTtlMs: this.config.writerLeaseTtlMs,
       writerLeaseWaitMs: this.config.writerLeaseWaitMs,
       now: this.config.now,

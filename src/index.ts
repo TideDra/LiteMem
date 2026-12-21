@@ -54,6 +54,12 @@ export {
   extractTokenSet,
   tokenizeForFts,
 } from "./tokenizer.ts";
+export {
+  DEFAULT_DOCTOR_COOLDOWN_TTL_MS,
+  DOCTOR_COOLDOWN_CATEGORIES,
+  DOCTOR_COOLDOWN_SOURCES,
+  MAX_DOCTOR_COOLDOWN_TTL_MS,
+} from "./types.ts";
 export type * from "./types.ts";
 export {
   dotProduct,

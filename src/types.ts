@@ -263,14 +263,79 @@ export interface DoctorMemoryBrief {
   created_at: number;
 }
 
+export type DoctorCooldownCategory =
+  | "near_duplicate"
+  | "skill_promotion"
+  | "dead_path"
+  | "cold_stale_fact";
+export type DoctorCooldownSource = "consolidator" | "manual";
+
+export const DOCTOR_COOLDOWN_CATEGORIES: readonly DoctorCooldownCategory[] = [
+  "near_duplicate",
+  "skill_promotion",
+  "dead_path",
+  "cold_stale_fact",
+] as const;
+
+export const DOCTOR_COOLDOWN_SOURCES: readonly DoctorCooldownSource[] = [
+  "consolidator",
+  "manual",
+] as const;
+
+export const DEFAULT_DOCTOR_COOLDOWN_TTL_MS = 30 * 24 * 3_600_000;
+export const MAX_DOCTOR_COOLDOWN_TTL_MS = 365 * 24 * 3_600_000;
+
+export interface DoctorCooldownRecord {
+  fingerprint: string;
+  category: DoctorCooldownCategory;
+  source: DoctorCooldownSource;
+  reason: string | null;
+  reviewed_at: number;
+  expires_at: number;
+}
+
+export interface DoctorSuppressedCandidate extends DoctorCooldownRecord {
+  member_ids: string[];
+  titles: string[];
+}
+
+export interface RecordDoctorCooldownInput {
+  fingerprint: string;
+  category: DoctorCooldownCategory;
+  source: DoctorCooldownSource;
+  reason?: string | null;
+  ttl_ms?: number;
+}
+
+export interface RecordDoctorCooldownsParams {
+  items: RecordDoctorCooldownInput[];
+}
+
+export interface RecordDoctorCooldownsResponse {
+  recorded: number;
+  items: DoctorCooldownRecord[];
+}
+
+export interface DeleteDoctorCooldownsParams {
+  fingerprint?: string;
+  fingerprints?: string[];
+}
+
+export interface DeleteDoctorCooldownsResponse {
+  deleted: number;
+}
+
 export interface DoctorNearDuplicateCluster {
+  fingerprint: string;
   kind: MemoryKind;
   scopes: string[];
   max_similarity: number;
   members: DoctorMemoryBrief[];
+  all_member_ids: string[];
 }
 
 export interface DoctorSkillPromotionCluster {
+  fingerprint: string;
   type: "promote_new" | "absorb_into_skill";
   scope: string;
   target_skill?: DoctorMemoryBrief;
@@ -281,11 +346,13 @@ export interface DoctorSkillPromotionCluster {
 }
 
 export interface DoctorDeadPathCandidate {
+  fingerprint: string;
   memory: DoctorMemoryBrief;
   missing_paths: string[];
 }
 
 export interface DoctorColdStaleFact {
+  fingerprint: string;
   memory: DoctorMemoryBrief;
   age_days: number;
   last_activity_at: number;
@@ -311,6 +378,8 @@ export interface DoctorReport {
   cold_stale_facts: DoctorColdStaleFact[];
   hot_memories: DoctorMemoryBrief[];
   cold_memories: DoctorMemoryBrief[];
+  suppressed_count: number;
+  suppressed_candidates: DoctorSuppressedCandidate[];
   needs_consolidation: boolean;
 }
 

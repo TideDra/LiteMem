@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,6 +26,10 @@ import {
   tokenizeForFts,
 } from "./tokenizer.ts";
 import {
+  DEFAULT_DOCTOR_COOLDOWN_TTL_MS,
+  DOCTOR_COOLDOWN_CATEGORIES,
+  DOCTOR_COOLDOWN_SOURCES,
+  MAX_DOCTOR_COOLDOWN_TTL_MS,
   MEMORY_KINDS,
   MEMORY_LIST_SORTS,
   MEMORY_LIST_STATUSES,
@@ -36,15 +41,20 @@ import {
   type BootstrapResponse,
   type CreateParams,
   type CreateResponse,
+  type DeleteDoctorCooldownsResponse,
   type DeleteParams,
   type DeleteResponse,
   type DoctorColdStaleFact,
+  type DoctorCooldownCategory,
+  type DoctorCooldownRecord,
+  type DoctorCooldownSource,
   type DoctorDeadPathCandidate,
   type DoctorMemoryBrief,
   type DoctorNearDuplicateCluster,
   type DoctorParams,
   type DoctorReport,
   type DoctorSkillPromotionCluster,
+  type DoctorSuppressedCandidate,
   type HealthResponse,
   type ListMemoriesPageParams,
   type ListMemoriesPageResponse,
@@ -65,6 +75,8 @@ import {
   type RecallResponse,
   type RecentRevisionItem,
   type RecentRevisionSourceFilter,
+  type RecordDoctorCooldownInput,
+  type RecordDoctorCooldownsResponse,
   type ReindexParams,
   type ReindexResponse,
   type RestoreParams,
@@ -125,6 +137,117 @@ interface RawMemoryRow {
   last_confirmed_at: number;
   recall_count?: number;
   last_recalled_at?: number;
+}
+
+interface RawDoctorCooldownRow {
+  fingerprint: string;
+  category: string;
+  source: string;
+  reason: string | null;
+  reviewed_at: number;
+  expires_at: number;
+}
+
+const MAX_DOCTOR_COOLDOWN_BATCH = 50;
+const MAX_DOCTOR_COOLDOWN_FINGERPRINT_CHARS = 512;
+const MAX_DOCTOR_COOLDOWN_REASON_CHARS = 500;
+
+function sha256Hex(payload: string): string {
+  return createHash("sha256").update(payload, "utf8").digest("hex");
+}
+
+function computeNearDuplicateFingerprint(
+  members: readonly { id: string; updated_at: number }[],
+): string {
+  const sortedMembers = members.map((m) => `${m.id}@${m.updated_at}`).sort();
+  const canonical = JSON.stringify({
+    v: 1,
+    category: "near_duplicate",
+    members: sortedMembers,
+  });
+  return `near_duplicate:${sha256Hex(canonical)}`;
+}
+
+function computeSkillPromotionFingerprint(
+  type: "promote_new" | "absorb_into_skill",
+  members: readonly { id: string; updated_at: number }[],
+  targetSkill?: { id: string; updated_at: number },
+): string {
+  const sortedMembers = members.map((m) => `${m.id}@${m.updated_at}`).sort();
+  const canonical = JSON.stringify({
+    v: 1,
+    category: "skill_promotion",
+    type,
+    target_skill: targetSkill ? `${targetSkill.id}@${targetSkill.updated_at}` : null,
+    members: sortedMembers,
+  });
+  return `skill_promotion:${sha256Hex(canonical)}`;
+}
+
+function computeDeadPathFingerprint(
+  memory: { id: string; updated_at: number },
+  missingPaths: readonly string[],
+): string {
+  const sortedPaths = [...missingPaths].sort();
+  const canonical = JSON.stringify({
+    v: 1,
+    category: "dead_path",
+    memory: `${memory.id}@${memory.updated_at}`,
+    missing_paths: sortedPaths,
+  });
+  return `dead_path:${sha256Hex(canonical)}`;
+}
+
+function computeColdStaleFactFingerprint(memory: { id: string; updated_at: number }): string {
+  const canonical = JSON.stringify({
+    v: 1,
+    category: "cold_stale_fact",
+    memory: `${memory.id}@${memory.updated_at}`,
+  });
+  return `cold_stale_fact:${sha256Hex(canonical)}`;
+}
+
+function assertDoctorCooldownCategory(category: unknown): DoctorCooldownCategory {
+  if (
+    typeof category !== "string" ||
+    !(DOCTOR_COOLDOWN_CATEGORIES as readonly string[]).includes(category)
+  ) {
+    throw new LiteMemError(
+      "VALIDATION_ERROR",
+      `Invalid cooldown category "${String(category)}". Expected one of: ${DOCTOR_COOLDOWN_CATEGORIES.join(", ")}`,
+      400,
+    );
+  }
+  return category as DoctorCooldownCategory;
+}
+
+function assertDoctorCooldownSource(source: unknown): DoctorCooldownSource {
+  if (
+    typeof source !== "string" ||
+    !(DOCTOR_COOLDOWN_SOURCES as readonly string[]).includes(source)
+  ) {
+    throw new LiteMemError(
+      "VALIDATION_ERROR",
+      `Invalid cooldown source "${String(source)}". Expected one of: ${DOCTOR_COOLDOWN_SOURCES.join(", ")}`,
+      400,
+    );
+  }
+  return source as DoctorCooldownSource;
+}
+
+function assertDoctorCooldownFingerprint(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new LiteMemError("VALIDATION_ERROR", "fingerprint must be a non-empty string", 400);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_DOCTOR_COOLDOWN_FINGERPRINT_CHARS) {
+    throw new LiteMemError(
+      "VALIDATION_ERROR",
+      `fingerprint must be a non-empty string of at most ${MAX_DOCTOR_COOLDOWN_FINGERPRINT_CHARS} characters`,
+      400,
+    );
+  }
+  return trimmed;
 }
 
 function rowToMemory(row: RawMemoryRow): MemoryRecord {
@@ -3110,6 +3233,136 @@ export class MemoryStore {
   }
 
   /**
+   * Transactionally upsert 1..50 review cooldowns into `doctor_cooldowns` and prune expired rows.
+   */
+  recordDoctorCooldowns(
+    items: readonly RecordDoctorCooldownInput[],
+    now?: number,
+  ): RecordDoctorCooldownsResponse {
+    if (!Array.isArray(items) || items.length === 0 || items.length > MAX_DOCTOR_COOLDOWN_BATCH) {
+      throw new LiteMemError(
+        "VALIDATION_ERROR",
+        `items must be an array of 1 to ${MAX_DOCTOR_COOLDOWN_BATCH} cooldown entries`,
+        400,
+      );
+    }
+
+    const effectiveNow =
+      typeof now === "number" && Number.isFinite(now) && now > 0 ? Math.floor(now) : Date.now();
+
+    const validatedMap = new Map<string, DoctorCooldownRecord>();
+    for (let i = 0; i < items.length; i++) {
+      const raw = items[i];
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        throw new LiteMemError(
+          "VALIDATION_ERROR",
+          `items[${i}] must be a JSON object`,
+          400,
+        );
+      }
+      const fingerprint = assertDoctorCooldownFingerprint(raw.fingerprint);
+      const category = assertDoctorCooldownCategory(raw.category);
+      const source = assertDoctorCooldownSource(raw.source);
+
+      let reason: string | null = null;
+      if (raw.reason !== undefined && raw.reason !== null) {
+        if (typeof raw.reason !== "string") {
+          throw new LiteMemError("VALIDATION_ERROR", `items[${i}].reason must be a string or null`, 400);
+        }
+        const trimmedReason = raw.reason.trim();
+        if (trimmedReason.length > MAX_DOCTOR_COOLDOWN_REASON_CHARS) {
+          throw new LiteMemError(
+            "VALIDATION_ERROR",
+            `items[${i}].reason must be at most ${MAX_DOCTOR_COOLDOWN_REASON_CHARS} characters`,
+            400,
+          );
+        }
+        reason = trimmedReason.length > 0 ? trimmedReason : null;
+      }
+
+      let ttlMs = DEFAULT_DOCTOR_COOLDOWN_TTL_MS;
+      if (raw.ttl_ms !== undefined) {
+        if (typeof raw.ttl_ms !== "number" || !Number.isFinite(raw.ttl_ms) || raw.ttl_ms <= 0) {
+          throw new LiteMemError(
+            "VALIDATION_ERROR",
+            `items[${i}].ttl_ms must be a positive finite number`,
+            400,
+          );
+        }
+        ttlMs = Math.max(1, Math.min(MAX_DOCTOR_COOLDOWN_TTL_MS, Math.floor(raw.ttl_ms)));
+      }
+
+      validatedMap.set(fingerprint, {
+        fingerprint,
+        category,
+        source,
+        reason,
+        reviewed_at: effectiveNow,
+        expires_at: effectiveNow + ttlMs,
+      });
+    }
+
+    const records = Array.from(validatedMap.values());
+
+    return withTransaction(this.db, () => {
+      this.db.prepare("DELETE FROM doctor_cooldowns WHERE expires_at <= ?").run(effectiveNow);
+      const upsertStmt = this.db.prepare(
+        `INSERT INTO doctor_cooldowns (fingerprint, category, source, reason, reviewed_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(fingerprint) DO UPDATE SET
+           category = excluded.category,
+           source = excluded.source,
+           reason = excluded.reason,
+           reviewed_at = excluded.reviewed_at,
+           expires_at = excluded.expires_at`,
+      );
+      for (const rec of records) {
+        upsertStmt.run(
+          rec.fingerprint,
+          rec.category,
+          rec.source,
+          rec.reason,
+          rec.reviewed_at,
+          rec.expires_at,
+        );
+      }
+      return {
+        recorded: records.length,
+        items: records,
+      };
+    });
+  }
+
+  /**
+   * Transactionally delete 1..50 review cooldowns by exact fingerprint.
+   */
+  deleteDoctorCooldowns(fingerprints: readonly string[]): DeleteDoctorCooldownsResponse {
+    if (
+      !Array.isArray(fingerprints) ||
+      fingerprints.length === 0 ||
+      fingerprints.length > MAX_DOCTOR_COOLDOWN_BATCH
+    ) {
+      throw new LiteMemError(
+        "VALIDATION_ERROR",
+        `fingerprints must be an array of 1 to ${MAX_DOCTOR_COOLDOWN_BATCH} strings`,
+        400,
+      );
+    }
+
+    const unique = Array.from(new Set(fingerprints.map((fp) => assertDoctorCooldownFingerprint(fp))));
+
+    return withTransaction(this.db, () => {
+      const delStmt = this.db.prepare("DELETE FROM doctor_cooldowns WHERE fingerprint = ?");
+      let deleted = 0;
+      for (const fp of unique) {
+        const res = delStmt.run(fp);
+        deleted += Number(res.changes ?? 0);
+      }
+      return { deleted };
+    });
+  }
+
+  /**
    * Zero-LLM deterministic memory health & consolidation report (<20ms on local SQLite + VectorCache).
    * Flushes pending usage hits and syncs VectorCache before scanning active memories.
    */
@@ -3131,6 +3384,25 @@ export class MemoryStore {
     const nearDupThreshold = this.config.consolidation.nearDuplicateCosine;
     const skillPromoteThreshold = this.config.consolidation.skillPromoteCosine;
     const skillAbsorbThreshold = this.config.consolidation.skillAbsorbCosine;
+
+    // Prune expired cooldown rows and load active cooldowns into a lookup Map.
+    this.db.prepare("DELETE FROM doctor_cooldowns WHERE expires_at <= ?").run(now);
+    const activeCooldownRows = this.db
+      .prepare(
+        "SELECT fingerprint, category, source, reason, reviewed_at, expires_at FROM doctor_cooldowns WHERE expires_at > ?",
+      )
+      .all(now) as unknown as RawDoctorCooldownRow[];
+    const activeCooldowns = new Map<string, DoctorCooldownRecord>();
+    for (const row of activeCooldownRows) {
+      activeCooldowns.set(row.fingerprint, {
+        fingerprint: row.fingerprint,
+        category: row.category as DoctorCooldownCategory,
+        source: row.source as DoctorCooldownSource,
+        reason: row.reason ?? null,
+        reviewed_at: Number(row.reviewed_at),
+        expires_at: Number(row.expires_at),
+      });
+    }
 
     const activeRows = this.db
       .prepare("SELECT * FROM memories WHERE status = 'active' ORDER BY created_at ASC")
@@ -3178,6 +3450,7 @@ export class MemoryStore {
         const missingPaths = extractLocalDeadPaths(textToScan, this.config.skillAssetsDir);
         if (missingPaths.length > 0) {
           deadPathCandidates.push({
+            fingerprint: computeDeadPathFingerprint(mem, missingPaths),
             memory: toDoctorBrief(mem),
             missing_paths: missingPaths,
           });
@@ -3192,6 +3465,7 @@ export class MemoryStore {
           mem.recall_count === 0 || now - mem.last_recalled_at >= staleWindowMs;
         if (meetsActivityAge && meetsRecallAge) {
           coldStaleFacts.push({
+            fingerprint: computeColdStaleFactFingerprint(mem),
             memory: toDoctorBrief(mem),
             age_days: Math.floor((now - lastActivityAt) / MS_PER_DAY),
             last_activity_at: lastActivityAt,
@@ -3244,6 +3518,12 @@ export class MemoryStore {
 
       for (const indices of groups.values()) {
         if (indices.length < 2) continue;
+        // Compute canonical fingerprint & full ID list over FULL untruncated cluster membership BEFORE display capping
+        // so adding, deleting, or editing any omitted 7th+ member immediately invalidates cooldown and excludes auto-cooling.
+        const fullMembers = indices.map((idx) => candidates[idx]!.mem);
+        const fingerprint = computeNearDuplicateFingerprint(fullMembers);
+        const allMemberIds = fullMembers.map((m) => m.id).sort();
+
         let selected = indices;
         if (selected.length > MAX_NEAR_DUP_MEMBERS) {
           selected = [...indices]
@@ -3280,10 +3560,12 @@ export class MemoryStore {
         const scopes = Array.from(new Set(members.map((m) => m.scope))).sort();
 
         nearDuplicateClusters.push({
+          fingerprint,
           kind,
           scopes,
           max_similarity: Number(clusterMaxSim.toFixed(4)),
           members: members.map(toDoctorBrief),
+          all_member_ids: allMemberIds,
         });
       }
     }
@@ -3367,6 +3649,7 @@ export class MemoryStore {
         });
 
         skillPromotionClusters.push({
+          fingerprint: computeSkillPromotionFingerprint("promote_new", members),
           type: "promote_new",
           scope,
           max_similarity: Number(maxSim.toFixed(4)),
@@ -3410,14 +3693,16 @@ export class MemoryStore {
           totalContentChars += item.mem.content.length;
           totalRecallCount += item.mem.recall_count;
         }
+        const matchedMems = matched.map((item) => item.mem);
         skillPromotionClusters.push({
+          fingerprint: computeSkillPromotionFingerprint("absorb_into_skill", matchedMems, skill),
           type: "absorb_into_skill",
           scope: skill.scope,
           target_skill: toDoctorBrief(skill),
           max_similarity: Number(matched[0]!.sim.toFixed(4)),
           total_content_chars: totalContentChars,
           total_recall_count: totalRecallCount,
-          members: matched.map((item) => toDoctorBrief(item.mem)),
+          members: matchedMems.map(toDoctorBrief),
         });
       }
     }
@@ -3431,6 +3716,71 @@ export class MemoryStore {
       if (a.last_activity_at !== b.last_activity_at) return a.last_activity_at - b.last_activity_at;
       return a.memory.id.localeCompare(b.memory.id);
     });
+
+    // Filter out actively cooled candidates into suppressed_candidates (preserving member_ids & titles for UI).
+    const suppressedCandidates: DoctorSuppressedCandidate[] = [];
+
+    const activeNearDuplicates: DoctorNearDuplicateCluster[] = [];
+    for (const cluster of nearDuplicateClusters) {
+      const cd = activeCooldowns.get(cluster.fingerprint);
+      if (cd) {
+        suppressedCandidates.push({
+          ...cd,
+          member_ids: cluster.members.map((m) => m.id),
+          titles: cluster.members.map((m) => m.title),
+        });
+      } else {
+        activeNearDuplicates.push(cluster);
+      }
+    }
+
+    const activeSkillPromotions: DoctorSkillPromotionCluster[] = [];
+    for (const cluster of skillPromotionClusters) {
+      const cd = activeCooldowns.get(cluster.fingerprint);
+      if (cd) {
+        suppressedCandidates.push({
+          ...cd,
+          member_ids: [
+            ...(cluster.target_skill ? [cluster.target_skill.id] : []),
+            ...cluster.members.map((m) => m.id),
+          ],
+          titles: [
+            ...(cluster.target_skill ? [cluster.target_skill.title] : []),
+            ...cluster.members.map((m) => m.title),
+          ],
+        });
+      } else {
+        activeSkillPromotions.push(cluster);
+      }
+    }
+
+    const activeDeadPaths: DoctorDeadPathCandidate[] = [];
+    for (const candidate of deadPathCandidates) {
+      const cd = activeCooldowns.get(candidate.fingerprint);
+      if (cd) {
+        suppressedCandidates.push({
+          ...cd,
+          member_ids: [candidate.memory.id],
+          titles: [candidate.memory.title],
+        });
+      } else {
+        activeDeadPaths.push(candidate);
+      }
+    }
+
+    const activeColdStaleFacts: DoctorColdStaleFact[] = [];
+    for (const fact of coldStaleFacts) {
+      const cd = activeCooldowns.get(fact.fingerprint);
+      if (cd) {
+        suppressedCandidates.push({
+          ...cd,
+          member_ids: [fact.memory.id],
+          titles: [fact.memory.title],
+        });
+      } else {
+        activeColdStaleFacts.push(fact);
+      }
+    }
 
     const hotMemories = activeMemories
       .filter((m) => m.recall_count > 0)
@@ -3454,10 +3804,11 @@ export class MemoryStore {
       .map(toDoctorBrief);
 
     const needsConsolidation =
-      nearDuplicateClusters.length > 0 ||
-      skillPromotionClusters.length > 0 ||
-      deadPathCandidates.length > 0 ||
-      coldStaleFacts.length > 0;
+      activeNearDuplicates.length > 0 ||
+      activeSkillPromotions.length > 0 ||
+      activeDeadPaths.length > 0 ||
+      activeColdStaleFacts.length > 0 ||
+      pinnedPreferenceTokens > this.config.bootstrap.defaultMaxTokens;
 
     return {
       generated_at: now,
@@ -3471,12 +3822,14 @@ export class MemoryStore {
         total_recall_hits: totalRecallHits,
         never_recalled_count: neverRecalledCount,
       },
-      near_duplicate_clusters: nearDuplicateClusters,
-      skill_promotion_clusters: skillPromotionClusters,
-      dead_path_candidates: deadPathCandidates,
-      cold_stale_facts: coldStaleFacts,
+      near_duplicate_clusters: activeNearDuplicates,
+      skill_promotion_clusters: activeSkillPromotions,
+      dead_path_candidates: activeDeadPaths,
+      cold_stale_facts: activeColdStaleFacts,
       hot_memories: hotMemories,
       cold_memories: coldMemories,
+      suppressed_count: suppressedCandidates.length,
+      suppressed_candidates: suppressedCandidates,
       needs_consolidation: needsConsolidation,
     };
   }

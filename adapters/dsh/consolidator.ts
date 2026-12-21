@@ -2,6 +2,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { formatSkillAssetsPlaceholder } from "../../src/config.ts";
+import {
+  DEFAULT_DOCTOR_COOLDOWN_TTL_MS,
+  MAX_DOCTOR_COOLDOWN_TTL_MS,
+} from "../../src/types.ts";
 import { LiteMemClientError, type LiteMemClient } from "./client.ts";
 import { runSidecarLlmLoop, type ForkToolOutcome, type SidecarLoopResult } from "./fork-runner.ts";
 import { createAdapterUserMessage } from "./render.ts";
@@ -21,6 +25,7 @@ import {
   type DeleteParams,
   type DeleteResponse,
   type DoctorColdStaleFact,
+  type DoctorCooldownCategory,
   type DoctorDeadPathCandidate,
   type DoctorNearDuplicateCluster,
   type DoctorReport,
@@ -29,6 +34,7 @@ import {
   type DshMessage,
   type DshResolvedModelInfo,
   type MemoryRecord,
+  type RecordDoctorCooldownInput,
   type SearchParams,
   type UpdateParams,
   type UpdateResponse,
@@ -45,6 +51,8 @@ export const DEFAULT_CONSOLIDATE_MAX_WRITES_PER_RUN = 10;
 export const DEFAULT_CONSOLIDATE_MAX_ROUNDS = 6;
 export const DEFAULT_CONSOLIDATE_TIMEOUT_MS = 180_000;
 export const MAX_CONSOLIDATE_TIMEOUT_MS = 600_000;
+export const DEFAULT_CONSOLIDATE_REVIEW_COOLDOWN_MS = DEFAULT_DOCTOR_COOLDOWN_TTL_MS;
+export const MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS = MAX_DOCTOR_COOLDOWN_TTL_MS;
 export const CONSOLIDATOR_PURPOSE = "litemem-consolidator";
 
 const MODEL_INFO_TIMEOUT_MS = 2_000;
@@ -97,6 +105,47 @@ export type ConsolidationWorkItem =
   | { readonly category: "skill_promotion"; readonly cluster: DoctorSkillPromotionCluster }
   | { readonly category: "dead_path"; readonly candidate: DoctorDeadPathCandidate }
   | { readonly category: "cold_stale_fact"; readonly fact: DoctorColdStaleFact };
+
+function getWorkItemCooldownTarget(item: ConsolidationWorkItem): {
+  fingerprint: string;
+  category: DoctorCooldownCategory;
+  memberIds: string[];
+} {
+  switch (item.category) {
+    case "near_duplicate": {
+      const fullIds =
+        Array.isArray(item.cluster.all_member_ids) && item.cluster.all_member_ids.length > 0
+          ? item.cluster.all_member_ids
+          : item.cluster.members.map((m) => m.id);
+      return {
+        fingerprint: item.cluster.fingerprint,
+        category: "near_duplicate",
+        memberIds: Array.from(new Set([...fullIds, ...item.cluster.members.map((m) => m.id)])),
+      };
+    }
+    case "skill_promotion":
+      return {
+        fingerprint: item.cluster.fingerprint,
+        category: "skill_promotion",
+        memberIds: [
+          ...(item.cluster.target_skill ? [item.cluster.target_skill.id] : []),
+          ...item.cluster.members.map((m) => m.id),
+        ],
+      };
+    case "dead_path":
+      return {
+        fingerprint: item.candidate.fingerprint,
+        category: "dead_path",
+        memberIds: [item.candidate.memory.id],
+      };
+    case "cold_stale_fact":
+      return {
+        fingerprint: item.fact.fingerprint,
+        category: "cold_stale_fact",
+        memberIds: [item.fact.memory.id],
+      };
+  }
+}
 
 /**
  * Select at most `maxClustersPerRun` prioritized work items from a DoctorReport
@@ -333,6 +382,11 @@ function sanitizeRunSummary(raw: unknown): ConsolidatorRunSummary | null {
     deletesUsed: toNonNegativeInt(obj["deletesUsed"]),
     guardrailRejections: toNonNegativeInt(obj["guardrailRejections"]),
     toolCallsExecuted: toNonNegativeInt(obj["toolCallsExecuted"]),
+    ...(typeof obj["cooledCount"] === "number" &&
+    Number.isFinite(obj["cooledCount"]) &&
+    obj["cooledCount"] >= 0
+      ? { cooledCount: Math.floor(obj["cooledCount"]) }
+      : {}),
     summary: obj["summary"],
     ...(typeof obj["error"] === "string" ? { error: obj["error"] } : {}),
   };
@@ -449,6 +503,7 @@ export interface GlobalConsolidatorOptions {
   maxWritesPerRun: number;
   maxRounds?: number;
   timeoutMs?: number;
+  reviewCooldownMs?: number;
   writerLeaseTtlMs?: number;
   writerLeaseWaitMs?: number;
   now?: () => number;
@@ -826,6 +881,7 @@ export class GlobalConsolidator {
     const supersededIds: string[] = [];
     const deletedIds: string[] = [];
     const fetchedSkillIds = new Set<string>();
+    const excludedFromCooldownIds = new Set<string>();
     let writesUsed = 0;
     let deletesUsed = 0;
     let guardrailRejections = 0;
@@ -939,8 +995,22 @@ export class GlobalConsolidator {
         return next;
       };
 
-      const rejectGuardrail = (code: string, message: string): ForkToolOutcome => {
+      const markExcludedFromCooldown = (ids?: readonly string[]): void => {
+        if (!ids) return;
+        for (const rawId of ids) {
+          if (typeof rawId === "string" && rawId.trim().length > 0) {
+            excludedFromCooldownIds.add(rawId.trim());
+          }
+        }
+      };
+
+      const rejectGuardrail = (
+        code: string,
+        message: string,
+        rejectedIds?: readonly string[],
+      ): ForkToolOutcome => {
         guardrailRejections++;
+        markExcludedFromCooldown(rejectedIds);
         return {
           ok: false,
           output: {
@@ -973,7 +1043,9 @@ export class GlobalConsolidator {
             : {};
         const reqOpts = { signal, leaseToken };
 
-        const mapClientError = (err: unknown): ForkToolOutcome => {
+        const mapClientError = (err: unknown, targetIds?: readonly string[]): ForkToolOutcome => {
+          // Any failed write/lookup targeting specific member IDs excludes those IDs from auto-cooldown.
+          markExcludedFromCooldown(targetIds);
           if (err instanceof LiteMemClientError) {
             if (err.code === "LEASE_EXPIRED" || err.code === "LEASE_NOT_FOUND") {
               markLeaseLost(err.message);
@@ -1092,16 +1164,26 @@ export class GlobalConsolidator {
           }
 
           if (toolName === "memory_update") {
+            const id = typeof obj["id"] === "string" ? obj["id"].trim() : "";
+            const rawReplaces = Array.isArray(obj["replaces"])
+              ? obj["replaces"]
+                  .filter((r): r is string => typeof r === "string")
+                  .map((r) => r.trim())
+                  .filter((r) => r.length > 0 && r !== id)
+              : [];
+            const affectedIds = [...(id.length > 0 ? [id] : []), ...rawReplaces];
+
             // Guardrail 4: Blast radius write cap
             if (writesUsed >= maxWritesPerRun) {
               return rejectGuardrail(
                 "GUARDRAIL_WRITE_CAP_EXCEEDED",
                 `Per-run write cap reached (${writesUsed}/${maxWritesPerRun}). Stop issuing write tools and summarize completed consolidations.`,
+                affectedIds,
               );
             }
 
-            const id = typeof obj["id"] === "string" ? obj["id"].trim() : "";
             if (id.length === 0) {
+              markExcludedFromCooldown(affectedIds);
               return {
                 ok: false,
                 output: { error: "INVALID_FIELD", message: 'Field "id" must be a non-empty string' },
@@ -1111,6 +1193,7 @@ export class GlobalConsolidator {
               return rejectGuardrail(
                 "INVALID_FIELD",
                 `Field "pinned" must be a boolean (received ${obj["pinned"] === null ? "null" : typeof obj["pinned"]}).`,
+                affectedIds,
               );
             }
 
@@ -1120,9 +1203,10 @@ export class GlobalConsolidator {
               const fetched = await this.opts.client.getMemory(id, reqOpts);
               liveTarget = fetched.memory;
             } catch (err) {
-              return mapClientError(err);
+              return mapClientError(err, affectedIds);
             }
             if (liveTarget.status !== "active") {
+              markExcludedFromCooldown(affectedIds);
               return {
                 ok: false,
                 output: {
@@ -1138,6 +1222,7 @@ export class GlobalConsolidator {
               return rejectGuardrail(
                 "GUARDRAIL_UNPIN_FORBIDDEN",
                 `Cannot unpin memory "${id}" (pinned: true -> false). Consolidator must preserve pinned status.`,
+                affectedIds,
               );
             }
 
@@ -1146,6 +1231,7 @@ export class GlobalConsolidator {
               return rejectGuardrail(
                 "GUARDRAIL_SKILL_GET_REQUIRED",
                 `Must call memory_get("${id}") in this consolidation run before calling memory_update on existing skill "${id}" to prevent content shrinkage.`,
+                affectedIds,
               );
             }
 
@@ -1153,12 +1239,6 @@ export class GlobalConsolidator {
             // unless the surviving/updated memory has pinned: true!
             const survivingPinned =
               typeof obj["pinned"] === "boolean" ? obj["pinned"] : liveTarget.pinned;
-            const rawReplaces = Array.isArray(obj["replaces"])
-              ? obj["replaces"]
-                  .filter((r): r is string => typeof r === "string")
-                  .map((r) => r.trim())
-                  .filter((r) => r.length > 0 && r !== id)
-              : [];
 
             for (const replaceId of new Set(rawReplaces)) {
               let liveReplace: MemoryRecord;
@@ -1166,12 +1246,13 @@ export class GlobalConsolidator {
                 const fetchedRep = await this.opts.client.getMemory(replaceId, reqOpts);
                 liveReplace = fetchedRep.memory;
               } catch (err) {
-                return mapClientError(err);
+                return mapClientError(err, affectedIds);
               }
               if (liveReplace.status === "active" && liveReplace.pinned === true && !survivingPinned) {
                 return rejectGuardrail(
                   "GUARDRAIL_SUPERSEDE_PINNED_FORBIDDEN",
                   `Cannot supersede pinned memory "${replaceId}" into unpinned memory "${id}". Set pinned: true on "${id}" to preserve pinned status.`,
+                  affectedIds,
                 );
               }
             }
@@ -1201,29 +1282,35 @@ export class GlobalConsolidator {
                 if (Array.isArray(value.superseded_ids)) {
                   supersededIds.push(...value.superseded_ids);
                 }
+              } else {
+                markExcludedFromCooldown(affectedIds);
               }
               return { ok: true, output: value };
             } catch (err) {
-              return mapClientError(err);
+              return mapClientError(err, affectedIds);
             }
           }
 
           if (toolName === "memory_delete") {
+            const id = typeof obj["id"] === "string" ? obj["id"].trim() : "";
+            const affectedIds = id.length > 0 ? [id] : [];
+
             // Guardrail 4: Blast radius delete + write caps
             if (deletesUsed >= maxDeletesPerRun) {
               return rejectGuardrail(
                 "GUARDRAIL_DELETE_CAP_EXCEEDED",
                 `Per-run delete cap reached (${deletesUsed}/${maxDeletesPerRun}). Stop deleting and summarize completed consolidations.`,
+                affectedIds,
               );
             }
             if (writesUsed >= maxWritesPerRun) {
               return rejectGuardrail(
                 "GUARDRAIL_WRITE_CAP_EXCEEDED",
                 `Per-run write cap reached (${writesUsed}/${maxWritesPerRun}). Stop issuing write tools and summarize completed consolidations.`,
+                affectedIds,
               );
             }
 
-            const id = typeof obj["id"] === "string" ? obj["id"].trim() : "";
             if (id.length === 0) {
               return {
                 ok: false,
@@ -1234,6 +1321,7 @@ export class GlobalConsolidator {
               return rejectGuardrail(
                 "INVALID_FIELD",
                 `Field "pinned" must be a boolean (received ${obj["pinned"] === null ? "null" : typeof obj["pinned"]}).`,
+                affectedIds,
               );
             }
 
@@ -1243,9 +1331,10 @@ export class GlobalConsolidator {
               const fetched = await this.opts.client.getMemory(id, reqOpts);
               liveTarget = fetched.memory;
             } catch (err) {
-              return mapClientError(err);
+              return mapClientError(err, affectedIds);
             }
             if (liveTarget.status !== "active") {
+              markExcludedFromCooldown(affectedIds);
               return {
                 ok: false,
                 output: {
@@ -1259,30 +1348,35 @@ export class GlobalConsolidator {
               return rejectGuardrail(
                 "GUARDRAIL_PINNED_PROTECTED",
                 `Cannot delete pinned memory "${id}". Pinned memories are strictly protected from deletion.`,
+                affectedIds,
               );
             }
             if (liveTarget.kind === "preference") {
               return rejectGuardrail(
                 "GUARDRAIL_PROTECTED_KIND",
                 `Cannot delete preference memory "${id}". Preferences may only be updated/merged, never deleted by consolidator.`,
+                affectedIds,
               );
             }
             if (liveTarget.kind === "skill") {
               return rejectGuardrail(
                 "GUARDRAIL_PROTECTED_KIND",
                 `Cannot delete skill memory "${id}". Skills may only be updated/merged, never deleted by consolidator.`,
+                affectedIds,
               );
             }
             if (liveTarget.kind === "experience") {
               return rejectGuardrail(
                 "GUARDRAIL_PROTECTED_KIND",
                 `Cannot delete orphan experience memory "${id}". Experiences may only be consolidated via memory_update(..., replaces: [...]).`,
+                affectedIds,
               );
             }
             if (liveTarget.kind !== "fact" || !deleteAllowlist.has(liveTarget.id)) {
               return rejectGuardrail(
                 "GUARDRAIL_DELETE_NOT_ALLOWLISTED",
                 `Cannot delete fact "${id}": not present in current doctor cold_stale_facts or dead_path_candidates allowlist.`,
+                affectedIds,
               );
             }
 
@@ -1310,10 +1404,12 @@ export class GlobalConsolidator {
                 deletesUsed++;
                 writesUsed++;
                 deletedIds.push(value.id);
+              } else {
+                markExcludedFromCooldown(affectedIds);
               }
               return { ok: true, output: value };
             } catch (err) {
-              return mapClientError(err);
+              return mapClientError(err, affectedIds);
             }
           }
 
@@ -1363,6 +1459,63 @@ export class GlobalConsolidator {
 
       const finishedAt = this.now();
       const succeeded = loopResult.completed && leaseLostReason === null;
+
+      // Best-effort automatic review cooldown recording ONLY when ALL safety invariants hold:
+      // clean completion, natural stop (not maxRounds), not write/delete budget-capped, cooldown enabled,
+      // and only for presented work items with zero mutated or guardrail-rejected member IDs.
+      const reviewCooldownMs =
+        typeof this.opts.reviewCooldownMs === "number" &&
+        Number.isFinite(this.opts.reviewCooldownMs) &&
+        this.opts.reviewCooldownMs >= 0
+          ? Math.min(MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS, Math.floor(this.opts.reviewCooldownMs))
+          : DEFAULT_CONSOLIDATE_REVIEW_COOLDOWN_MS;
+
+      let cooledCount = 0;
+      if (
+        succeeded &&
+        loopResult.finishReason === "stop" &&
+        writesUsed < maxWritesPerRun &&
+        deletesUsed < maxDeletesPerRun &&
+        reviewCooldownMs > 0
+      ) {
+        const mutatedIds = new Set<string>([
+          ...createdIds,
+          ...updatedIds,
+          ...supersededIds,
+          ...deletedIds,
+        ]);
+        const cooldownBatch: RecordDoctorCooldownInput[] = [];
+        for (const item of workItems) {
+          const { fingerprint, category, memberIds } = getWorkItemCooldownTarget(item);
+          if (typeof fingerprint !== "string" || fingerprint.trim().length === 0) continue;
+          const wasTouched = memberIds.some(
+            (mid) => mutatedIds.has(mid) || excludedFromCooldownIds.has(mid),
+          );
+          if (!wasTouched) {
+            cooldownBatch.push({
+              fingerprint,
+              category,
+              source: "consolidator",
+              reason: "Reviewed and skipped by autonomous consolidator",
+              ttl_ms: reviewCooldownMs,
+            });
+          }
+        }
+        if (cooldownBatch.length > 0) {
+          try {
+            const coolRes = await this.opts.client.recordDoctorCooldowns(cooldownBatch, {
+              signal: controller.signal,
+              leaseToken,
+            });
+            cooledCount = Number(coolRes?.recorded ?? 0);
+          } catch (err) {
+            this.opts.log?.(
+              `consolidator best-effort cooldown recording failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+      }
+
       const summaryText = succeeded
         ? loopResult.finalText.trim() ||
           `Consolidated ${workItems.length} cluster(s): created=${createdIds.length}, updated=${updatedIds.length}, superseded=${supersededIds.length}, deleted=${deletedIds.length}.`
@@ -1385,6 +1538,7 @@ export class GlobalConsolidator {
         deletesUsed,
         guardrailRejections,
         toolCallsExecuted,
+        cooledCount,
         summary: summaryText,
         ...(!succeeded ? { error: leaseLostReason ?? loopResult.error ?? loopResult.finishReason } : {}),
       };

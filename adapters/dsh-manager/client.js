@@ -29,6 +29,7 @@
       const ENDPOINTS = {
         health: "/api/local/litemem-manager/health",
         doctor: "/api/local/litemem-manager/doctor",
+        doctorCooldowns: "/api/local/litemem-manager/doctor/cooldowns",
         memories: "/api/local/litemem-manager/memories",
         search: "/api/local/litemem-manager/search",
         memory: "/api/local/litemem-manager/memory",
@@ -161,12 +162,30 @@
           doctorSimilarity: (pct) => `最高相似度 ${pct}%`,
           doctorMissingPaths: "缺失路径",
           doctorAgeDays: (d) => `${d} 天未更新`,
+          doctorSnooze30d: "忽略 30 天",
+          doctorSnoozing: "处理中…",
+          doctorCooledPill: (n) => `已冷却 ${n} 项`,
+          doctorCooledSectionTitle: (n) => `审阅冷却中 (${n} 项)`,
+          doctorCooledShow: "展开",
+          doctorCooledHide: "收起",
+          doctorCooledSourceAuto: "自动整理跳过",
+          doctorCooledSourceManual: "手动忽略",
+          doctorCooledRestoreBtn: "解除冷却",
+          doctorCooledRestoring: "解除中…",
+          doctorCooledReviewedAt: "审阅时间",
+          doctorCooledExpiresAt: "到期时间",
+          doctorCategoryNearDup: "近重复簇",
+          doctorCategorySkillPromote: "Skill 升格",
+          doctorCategoryDeadPath: "失效路径",
+          doctorCategoryColdStale: "冷事实",
           noticeSaved: "已保存更改。",
           noticeCreated: "已创建新记忆。",
           noticeDeleted: "已移入回收站（可无损恢复）。",
           noticeRestored: "已恢复为活跃记忆。",
           noticePinned: "已置顶。",
           noticeUnpinned: "已取消置顶。",
+          noticeSnoozed: "已忽略 30 天（若条目更新将自动重新显示）。",
+          noticeCooldownCleared: "已解除冷却。",
           serviceOffline: "LiteMem 服务暂不可用，请检查 litemem.service 是否正在运行。",
           validationTitleContent: "标题和正文内容不能为空。",
           bm25Badge: "BM25",
@@ -203,6 +222,7 @@
           metricWrites: (n) => `写入 ${n}`,
           metricDeletes: (n) => `删除 ${n}`,
           metricGuardrails: (n) => `护栏拦截 ${n}`,
+          metricCooled: (n) => `冷却 ${n} 组`,
           filterRunWritesBtn: "查看本次写入明细",
           chipCreated: "创建",
           chipUpdated: "更新",
@@ -340,12 +360,30 @@
           doctorSimilarity: (pct) => `Max similarity ${pct}%`,
           doctorMissingPaths: "Missing paths",
           doctorAgeDays: (d) => `${d}d stale`,
+          doctorSnooze30d: "Snooze 30d",
+          doctorSnoozing: "Snoozing…",
+          doctorCooledPill: (n) => `${n} cooled`,
+          doctorCooledSectionTitle: (n) => `Under Review Cooldown (${n})`,
+          doctorCooledShow: "Expand",
+          doctorCooledHide: "Collapse",
+          doctorCooledSourceAuto: "Auto-skipped",
+          doctorCooledSourceManual: "Manual snooze",
+          doctorCooledRestoreBtn: "Restore",
+          doctorCooledRestoring: "Restoring…",
+          doctorCooledReviewedAt: "Reviewed",
+          doctorCooledExpiresAt: "Expires",
+          doctorCategoryNearDup: "Near-Duplicate",
+          doctorCategorySkillPromote: "Skill Promotion",
+          doctorCategoryDeadPath: "Dead Path",
+          doctorCategoryColdStale: "Cold Stale Fact",
           noticeSaved: "Changes saved.",
           noticeCreated: "Memory created.",
           noticeDeleted: "Moved to Trash (restorable anytime).",
           noticeRestored: "Restored to active memories.",
           noticePinned: "Memory pinned.",
           noticeUnpinned: "Memory unpinned.",
+          noticeSnoozed: "Snoozed for 30 days (auto-resurfaces if updated).",
+          noticeCooldownCleared: "Cooldown cleared.",
           serviceOffline: "LiteMem service is unreachable. Check that litemem.service is running.",
           validationTitleContent: "Title and content are required.",
           bm25Badge: "BM25",
@@ -382,6 +420,7 @@
           metricWrites: (n) => `Writes ${n}`,
           metricDeletes: (n) => `Deletes ${n}`,
           metricGuardrails: (n) => `Guardrail rejects ${n}`,
+          metricCooled: (n) => `Cooled ${n}`,
           filterRunWritesBtn: "Filter writes",
           chipCreated: "Created",
           chipUpdated: "Updated",
@@ -610,6 +649,21 @@
             return msg.triggerManual;
           default:
             return String(trigger || "");
+        }
+      }
+
+      function formatCooldownCategory(category, msg) {
+        switch (category) {
+          case "near_duplicate":
+            return msg.doctorCategoryNearDup;
+          case "skill_promotion":
+            return msg.doctorCategorySkillPromote;
+          case "dead_path":
+            return msg.doctorCategoryDeadPath;
+          case "cold_stale_fact":
+            return msg.doctorCategoryColdStale;
+          default:
+            return String(category || "");
         }
       }
 
@@ -1363,6 +1417,57 @@
 .lmm-mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
+.lmm-pill-cooled {
+  cursor: pointer;
+  border-color: rgba(100, 116, 139, 0.45);
+  color: var(--dsw-alias-label-secondary, #475569);
+  background: rgba(100, 116, 139, 0.1);
+}
+.lmm-pill-cooled:hover {
+  background: rgba(100, 116, 139, 0.18);
+}
+.lmm-badge-cooled {
+  border-color: rgba(100, 116, 139, 0.45);
+  color: #475569;
+  background: rgba(100, 116, 139, 0.12);
+}
+.lmm-cooled-section {
+  padding-top: 8px;
+  border-top: 0.5px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.25));
+}
+.lmm-cooled-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-md, 8px);
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.25));
+  background: var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.05));
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.lmm-cooled-toggle:hover {
+  background: var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.1));
+}
+.lmm-cooled-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lmm-cooled-card {
+  background: var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.03));
+}
+.lmm-cooled-members {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.lmm-cooled-member-link {
+  font-size: 12px;
+}
 `;
 
       function installStyles() {
@@ -1459,13 +1564,21 @@
         const msg = getMessages(lang);
 
         // Top-level view: "active" | "trash" | "doctor" | "logs"
-        const [view, setView] = React.useState("active");
+        const [view, setViewState] = React.useState("active");
+        const currentViewRef = React.useRef("active");
+        currentViewRef.current = view;
+        const setView = React.useCallback((nextView) => {
+          currentViewRef.current = nextView;
+          setViewState(nextView);
+        }, []);
         const [trashStatus, setTrashStatus] = React.useState("deleted");
 
         // Health, Doctor & Consolidator state
         const [health, setHealth] = React.useState(null);
         const [doctor, setDoctor] = React.useState(null);
         const [doctorLoading, setDoctorLoading] = React.useState(false);
+        const [cooldownBusyFp, setCooldownBusyFp] = React.useState(null);
+        const [cooledExpanded, setCooledExpanded] = React.useState(false);
         const [consolidator, setConsolidator] = React.useState(null);
         const [consolidatorLoading, setConsolidatorLoading] = React.useState(false);
 
@@ -1535,6 +1648,8 @@
         const healthDoctorReqSeqRef = React.useRef(0);
         const consolidatorReqSeqRef = React.useRef(0);
         const recentWritesReqSeqRef = React.useRef(0);
+        const cooldownOpSeqRef = React.useRef(0);
+        const doctorNeedsRefreshRef = React.useRef(false);
 
         const invalidateTabRequests = React.useCallback(() => {
           listReqSeqRef.current++;
@@ -1545,6 +1660,7 @@
           setDoctorLoading(false);
           setConsolidatorLoading(false);
           setRecentWritesLoading(false);
+          setCooldownBusyFp(null);
           setErrorMsg(null);
           setNotice(null);
         }, []);
@@ -1568,6 +1684,7 @@
         }, []);
 
         const loadHealthAndDoctor = React.useCallback(async () => {
+          doctorNeedsRefreshRef.current = false;
           const seq = ++healthDoctorReqSeqRef.current;
           setDoctorLoading(true);
           const consolidatorPromise = loadConsolidator();
@@ -1813,6 +1930,12 @@
         React.useEffect(() => {
           void loadRecentWrites();
         }, [loadRecentWrites]);
+
+        React.useEffect(() => {
+          if (view === "doctor" && doctorNeedsRefreshRef.current) {
+            void loadHealthAndDoctor();
+          }
+        }, [view, loadHealthAndDoctor]);
 
         const handleRefreshAll = React.useCallback(() => {
           setNotice(null);
@@ -2190,6 +2313,78 @@
           }
         }, [detail, submitting, msg, loadRevisions, loadList, loadHealthAndDoctor]);
 
+        const handleDoctorCooldownAction = React.useCallback(
+          async (action, fingerprint, category) => {
+            if (!fingerprint || cooldownBusyFp) return;
+            if (action === "snooze" && !category) return;
+            const opId = ++cooldownOpSeqRef.current;
+            setCooldownBusyFp(fingerprint);
+            setErrorMsg(null);
+            setNotice(null);
+            try {
+              const res =
+                action === "snooze"
+                  ? await apiFetch(ENDPOINTS.doctorCooldowns, {
+                      method: "POST",
+                      body: JSON.stringify({
+                        fingerprint,
+                        category,
+                        source: "manual",
+                        reason: "Snoozed from Web Manager",
+                      }),
+                    })
+                  : await apiFetch(ENDPOINTS.doctorCooldowns, {
+                      method: "DELETE",
+                      body: JSON.stringify({ fingerprint }),
+                    });
+              if (res.ok) {
+                if (currentViewRef.current === "doctor") {
+                  doctorNeedsRefreshRef.current = false;
+                  if (opId === cooldownOpSeqRef.current) {
+                    setNotice(
+                      action === "snooze" ? msg.noticeSnoozed : msg.noticeCooldownCleared,
+                    );
+                  }
+                  await loadHealthAndDoctor();
+                } else {
+                  doctorNeedsRefreshRef.current = true;
+                }
+              } else if (
+                currentViewRef.current === "doctor" &&
+                opId === cooldownOpSeqRef.current
+              ) {
+                setErrorMsg((res.data && res.data.message) || msg.serviceOffline);
+              }
+            } catch {
+              if (
+                currentViewRef.current === "doctor" &&
+                opId === cooldownOpSeqRef.current
+              ) {
+                setErrorMsg(msg.serviceOffline);
+              }
+            } finally {
+              setCooldownBusyFp((cur) => (cur === fingerprint ? null : cur));
+            }
+          },
+          [
+            cooldownBusyFp,
+            loadHealthAndDoctor,
+            msg.noticeSnoozed,
+            msg.noticeCooldownCleared,
+            msg.serviceOffline,
+          ],
+        );
+
+        const handleSnoozeCandidate = React.useCallback(
+          (fingerprint, category) => handleDoctorCooldownAction("snooze", fingerprint, category),
+          [handleDoctorCooldownAction],
+        );
+
+        const handleRestoreCooldown = React.useCallback(
+          (fingerprint) => handleDoctorCooldownAction("restore", fingerprint),
+          [handleDoctorCooldownAction],
+        );
+
         const handleReloadConflict = React.useCallback(() => {
           if (!conflictRecord) return;
           setDetail(conflictRecord);
@@ -2311,6 +2506,7 @@
                   "data-testid": "lmm-tab-active",
                   className: `lmm-nav-tab ${view === "active" ? "lmm-nav-tab-active" : ""}`,
                   onClick: () => {
+                    if (view === "active") return;
                     invalidateTabRequests();
                     setView("active");
                     setOffset(0);
@@ -2333,6 +2529,7 @@
                   "data-testid": "lmm-tab-trash",
                   className: `lmm-nav-tab ${view === "trash" ? "lmm-nav-tab-active" : ""}`,
                   onClick: () => {
+                    if (view === "trash") return;
                     invalidateTabRequests();
                     setView("trash");
                     setOffset(0);
@@ -2357,6 +2554,7 @@
                   "data-testid": "lmm-tab-doctor",
                   className: `lmm-nav-tab ${view === "doctor" ? "lmm-nav-tab-active" : ""}`,
                   onClick: () => {
+                    if (view === "doctor") return;
                     invalidateTabRequests();
                     setView("doctor");
                     void loadHealthAndDoctor();
@@ -2376,6 +2574,7 @@
                   "data-testid": "lmm-tab-logs",
                   className: `lmm-nav-tab ${view === "logs" ? "lmm-nav-tab-active" : ""}`,
                   onClick: () => {
+                    if (view === "logs") return;
                     invalidateTabRequests();
                     setView("logs");
                     void loadConsolidator();
@@ -3234,7 +3433,7 @@
           );
         };
 
-        const renderDoctorMemberRow = (brief, extraText) =>
+        const renderDoctorMemberRow = (brief, extraText, extraAction) =>
           h(
             "div",
             { key: brief.id, className: "lmm-doctor-row" },
@@ -3248,14 +3447,19 @@
               extraText ? h("span", { className: "lmm-subtitle" }, extraText) : null,
             ),
             h(
-              "button",
-              {
-                type: "button",
-                className: "lmm-btn",
-                "data-testid": `lmm-doctor-jump-${brief.id}`,
-                onClick: () => openMemoryById(brief.id, null, "active"),
-              },
-              msg.jumpToMemory,
+              "div",
+              { className: "lmm-detail-actions" },
+              extraAction || null,
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "lmm-btn",
+                  "data-testid": `lmm-doctor-jump-${brief.id}`,
+                  onClick: () => openMemoryById(brief.id, null, "active"),
+                },
+                msg.jumpToMemory,
+              ),
             ),
           );
 
@@ -3311,6 +3515,7 @@
                   className: "lmm-btn",
                   "data-testid": "lmm-doctor-to-logs-btn",
                   onClick: () => {
+                    if (view === "logs") return;
                     invalidateTabRequests();
                     setView("logs");
                     void loadConsolidator();
@@ -3371,6 +3576,31 @@
             return h("div", { className: "lmm-empty" }, msg.serviceOffline);
           }
           const summary = doctor.summary || {};
+          const suppressedCandidates = Array.isArray(doctor.suppressed_candidates)
+            ? doctor.suppressed_candidates
+            : [];
+          const suppressedCount =
+            typeof doctor.suppressed_count === "number"
+              ? doctor.suppressed_count
+              : suppressedCandidates.length;
+
+          const renderSnoozeButton = (fingerprint, category, testIdSuffix) => {
+            if (!fingerprint) return null;
+            const isBusy = cooldownBusyFp === fingerprint;
+            return h(
+              "button",
+              {
+                type: "button",
+                className: "lmm-btn",
+                "data-testid": `lmm-doctor-snooze-${testIdSuffix}`,
+                "data-fingerprint": fingerprint,
+                disabled: Boolean(cooldownBusyFp),
+                onClick: () => void handleSnoozeCandidate(fingerprint, category),
+              },
+              isBusy ? msg.doctorSnoozing : msg.doctorSnooze30d,
+            );
+          };
+
           return h(
             "div",
             { className: "lmm-doctor-scroll", "data-testid": "lmm-doctor-view" },
@@ -3379,11 +3609,27 @@
               "div",
               { className: "lmm-doctor-row" },
               h(
-                "span",
-                {
-                  className: `lmm-pill ${doctor.needs_consolidation ? "lmm-pill-warn" : "lmm-pill-ok"}`,
-                },
-                doctor.needs_consolidation ? msg.doctorNeedsConsolidation : msg.doctorHealthy,
+                "div",
+                { className: "lmm-badges" },
+                h(
+                  "span",
+                  {
+                    className: `lmm-pill ${doctor.needs_consolidation ? "lmm-pill-warn" : "lmm-pill-ok"}`,
+                  },
+                  doctor.needs_consolidation ? msg.doctorNeedsConsolidation : msg.doctorHealthy,
+                ),
+                suppressedCount > 0
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "lmm-pill lmm-pill-cooled",
+                        "data-testid": "lmm-doctor-cooled-pill",
+                        onClick: () => setCooledExpanded((open) => !open),
+                      },
+                      msg.doctorCooledPill(suppressedCount),
+                    )
+                  : null,
               ),
               h(
                 "span",
@@ -3432,12 +3678,17 @@
                 : doctor.near_duplicate_clusters.map((cluster, idx) =>
                     h(
                       "div",
-                      { key: `dup-${idx}`, className: "lmm-doctor-card" },
+                      { key: cluster.fingerprint || `dup-${idx}`, className: "lmm-doctor-card" },
                       h(
                         "div",
-                        { className: "lmm-badges" },
-                        h("span", { className: `lmm-badge lmm-badge-kind-${cluster.kind}` }, formatKindLabel(cluster.kind, msg)),
-                        h("span", { className: "lmm-badge" }, msg.doctorSimilarity(Math.round((cluster.max_similarity || 0) * 100))),
+                        { className: "lmm-doctor-row" },
+                        h(
+                          "div",
+                          { className: "lmm-badges" },
+                          h("span", { className: `lmm-badge lmm-badge-kind-${cluster.kind}` }, formatKindLabel(cluster.kind, msg)),
+                          h("span", { className: "lmm-badge" }, msg.doctorSimilarity(Math.round((cluster.max_similarity || 0) * 100))),
+                        ),
+                        renderSnoozeButton(cluster.fingerprint, "near_duplicate", `near-dup-${idx}`),
                       ),
                       ...(cluster.members || []).map((m) => renderDoctorMemberRow(m)),
                     ),
@@ -3453,17 +3704,22 @@
                 : doctor.skill_promotion_clusters.map((cluster, idx) =>
                     h(
                       "div",
-                      { key: `sk-${idx}`, className: "lmm-doctor-card" },
+                      { key: cluster.fingerprint || `sk-${idx}`, className: "lmm-doctor-card" },
                       h(
                         "div",
-                        { className: "lmm-badges" },
+                        { className: "lmm-doctor-row" },
                         h(
-                          "span",
-                          { className: "lmm-badge lmm-badge-kind-skill" },
-                          cluster.type === "absorb_into_skill" ? msg.doctorAbsorbSkill : msg.doctorPromoteNew,
+                          "div",
+                          { className: "lmm-badges" },
+                          h(
+                            "span",
+                            { className: "lmm-badge lmm-badge-kind-skill" },
+                            cluster.type === "absorb_into_skill" ? msg.doctorAbsorbSkill : msg.doctorPromoteNew,
+                          ),
+                          h("span", { className: "lmm-badge" }, formatScopeShort(cluster.scope, msg)),
+                          h("span", { className: "lmm-badge" }, msg.recallHits(cluster.total_recall_count || 0)),
                         ),
-                        h("span", { className: "lmm-badge" }, formatScopeShort(cluster.scope, msg)),
-                        h("span", { className: "lmm-badge" }, msg.recallHits(cluster.total_recall_count || 0)),
+                        renderSnoozeButton(cluster.fingerprint, "skill_promotion", `skill-promote-${idx}`),
                       ),
                       cluster.target_skill ? renderDoctorMemberRow(cluster.target_skill) : null,
                       ...(cluster.members || []).map((m) => renderDoctorMemberRow(m)),
@@ -3480,8 +3736,12 @@
                 : doctor.dead_path_candidates.map((item, idx) =>
                     h(
                       "div",
-                      { key: `dp-${idx}`, className: "lmm-doctor-card" },
-                      renderDoctorMemberRow(item.memory),
+                      { key: item.fingerprint || `dp-${idx}`, className: "lmm-doctor-card" },
+                      renderDoctorMemberRow(
+                        item.memory,
+                        null,
+                        renderSnoozeButton(item.fingerprint, "dead_path", `dead-path-${idx}`),
+                      ),
                       h(
                         "div",
                         { className: "lmm-subtitle" },
@@ -3500,8 +3760,12 @@
                 : doctor.cold_stale_facts.map((item, idx) =>
                     h(
                       "div",
-                      { key: `cs-${idx}`, className: "lmm-doctor-card" },
-                      renderDoctorMemberRow(item.memory, msg.doctorAgeDays(item.age_days || 0)),
+                      { key: item.fingerprint || `cs-${idx}`, className: "lmm-doctor-card" },
+                      renderDoctorMemberRow(
+                        item.memory,
+                        msg.doctorAgeDays(item.age_days || 0),
+                        renderSnoozeButton(item.fingerprint, "cold_stale_fact", `cold-stale-${idx}`),
+                      ),
                     ),
                   ),
             ),
@@ -3531,6 +3795,133 @@
                     ...doctor.cold_memories.map((m) => renderDoctorMemberRow(m)),
                   ),
             ),
+            // 7. Collapsible Under Review Cooldown section (only when suppressed_count > 0)
+            suppressedCount > 0
+              ? h(
+                  "section",
+                  {
+                    className: "lmm-doctor-section lmm-cooled-section",
+                    "data-testid": "lmm-doctor-cooled-section",
+                  },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "lmm-cooled-toggle",
+                      "aria-expanded": cooledExpanded,
+                      "data-testid": "lmm-doctor-cooled-toggle",
+                      onClick: () => setCooledExpanded((open) => !open),
+                    },
+                    h("span", { className: "lmm-section-title" }, msg.doctorCooledSectionTitle(suppressedCount)),
+                    h(
+                      "span",
+                      { className: "lmm-subtitle" },
+                      cooledExpanded ? `${msg.doctorCooledHide} ▴` : `${msg.doctorCooledShow} ▾`,
+                    ),
+                  ),
+                  cooledExpanded
+                    ? h(
+                        "div",
+                        { className: "lmm-cooled-list", "data-testid": "lmm-doctor-cooled-list" },
+                        ...suppressedCandidates.map((entry, idx) => {
+                          const isBusy = cooldownBusyFp === entry.fingerprint;
+                          const memberIds = Array.isArray(entry.member_ids) ? entry.member_ids : [];
+                          const titles = Array.isArray(entry.titles) ? entry.titles : [];
+                          const displayList = titles.length > 0 ? titles : memberIds;
+                          return h(
+                            "div",
+                            {
+                              key: entry.fingerprint || `cooled-${idx}`,
+                              className: "lmm-doctor-card lmm-cooled-card",
+                              "data-testid": `lmm-cooled-item-${idx}`,
+                            },
+                            h(
+                              "div",
+                              { className: "lmm-doctor-row" },
+                              h(
+                                "div",
+                                { className: "lmm-badges" },
+                                h(
+                                  "span",
+                                  { className: "lmm-badge" },
+                                  formatCooldownCategory(entry.category, msg),
+                                ),
+                                h(
+                                  "span",
+                                  {
+                                    className: `lmm-badge ${
+                                      entry.source === "consolidator"
+                                        ? "lmm-badge-source-consolidator"
+                                        : "lmm-badge-source-manager"
+                                    }`,
+                                  },
+                                  entry.source === "consolidator"
+                                    ? msg.doctorCooledSourceAuto
+                                    : msg.doctorCooledSourceManual,
+                                ),
+                              ),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "lmm-btn",
+                                  "data-testid": `lmm-cooled-restore-${idx}`,
+                                  "data-fingerprint": entry.fingerprint,
+                                  disabled: Boolean(cooldownBusyFp),
+                                  onClick: () => void handleRestoreCooldown(entry.fingerprint),
+                                },
+                                isBusy ? msg.doctorCooledRestoring : msg.doctorCooledRestoreBtn,
+                              ),
+                            ),
+                            displayList.length > 0
+                              ? h(
+                                  "div",
+                                  { className: "lmm-cooled-members" },
+                                  ...displayList.map((label, mIdx) => {
+                                    const memId = memberIds[mIdx];
+                                    return memId
+                                      ? h(
+                                          "button",
+                                          {
+                                            key: `${memId}-${mIdx}`,
+                                            type: "button",
+                                            className: "lmm-link-title lmm-cooled-member-link",
+                                            "data-testid": `lmm-cooled-jump-${memId}`,
+                                            onClick: () => openMemoryById(memId, null, "active"),
+                                          },
+                                          label || memId,
+                                        )
+                                      : h(
+                                          "span",
+                                          { key: `title-${mIdx}`, className: "lmm-badge" },
+                                          label,
+                                        );
+                                  }),
+                                )
+                              : null,
+                            entry.reason
+                              ? h("div", { className: "lmm-subtitle" }, entry.reason)
+                              : null,
+                            h(
+                              "div",
+                              { className: "lmm-health-bar" },
+                              h(
+                                "span",
+                                null,
+                                `${msg.doctorCooledReviewedAt}: ${formatTimestamp(entry.reviewed_at, lang)}`,
+                              ),
+                              h(
+                                "span",
+                                null,
+                                `${msg.doctorCooledExpiresAt}: ${formatTimestamp(entry.expires_at, lang)}`,
+                              ),
+                            ),
+                          );
+                        }),
+                      )
+                    : null,
+                )
+              : null,
           );
         };
 
@@ -3749,6 +4140,16 @@
                               },
                               msg.metricGuardrails(run.guardrailRejections || 0),
                             ),
+                            Number(run.cooledCount || 0) > 0
+                              ? h(
+                                  "span",
+                                  {
+                                    className: "lmm-badge lmm-badge-cooled",
+                                    "data-testid": `lmm-run-cooled-${idx}`,
+                                  },
+                                  msg.metricCooled(run.cooledCount),
+                                )
+                              : null,
                           ),
                           run.summary ? h("div", null, run.summary) : null,
                           run.error
@@ -4290,6 +4691,7 @@
           classifyRevisionSource,
           formatKindLabel,
           formatRevAction,
+          formatCooldownCategory,
         },
       };
     },

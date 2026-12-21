@@ -8,6 +8,7 @@ import { startHttpServer, type StartedServer } from "../../../src/server.ts";
 import { MemoryStore } from "../../../src/store.ts";
 import { WriterLeaseManager } from "../../../src/writer-lease.ts";
 import {
+  DEFAULT_CONSOLIDATE_REVIEW_COOLDOWN_MS,
   DEFAULT_CONSOLIDATE_TIMEOUT_MS,
   DEFAULT_CONSOLIDATOR_HISTORY_LIMIT,
   DEFAULT_LITEMEM_DSH_CONFIG,
@@ -15,6 +16,7 @@ import {
   GlobalConsolidator,
   LiteMemClient,
   LiteMemDshAdapter,
+  MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS,
   MAX_CONSOLIDATE_TIMEOUT_MS,
   resolveAdapterConfig,
   type ConsolidatorRunSummary,
@@ -218,6 +220,7 @@ async function createTestHarness(options?: {
   maxDeletesPerRun?: number;
   maxWritesPerRun?: number;
   consolidateTimeoutMs?: number;
+  consolidateReviewCooldownMs?: number;
   writerLeaseTtlMs?: number;
   leaseManager?: WriterLeaseManager;
   allowAutoConsolidationInTests?: boolean;
@@ -270,6 +273,9 @@ async function createTestHarness(options?: {
       : {}),
     ...(options?.consolidateTimeoutMs !== undefined
       ? { consolidateTimeoutMs: options.consolidateTimeoutMs }
+      : {}),
+    ...(options?.consolidateReviewCooldownMs !== undefined
+      ? { consolidateReviewCooldownMs: options.consolidateReviewCooldownMs }
       : {}),
     ...(options?.writerLeaseTtlMs !== undefined
       ? { writerLeaseTtlMs: options.writerLeaseTtlMs }
@@ -1717,6 +1723,642 @@ describe("Autonomous Background Global Consolidator, Guardrails, and Usage-Hit W
     } finally {
       await h.cleanup();
       leaseManager.dispose();
+    }
+  });
+
+  it("12. Automatically cools intentionally skipped clusters on clean runs, short-circuits noop_clean, and advances to un-cooled clusters #6+", async () => {
+    const h = await createTestHarness({ maxClustersPerRun: 2 });
+    try {
+      // Part A: Single cluster skipped by LLM -> auto-cooled -> next run is 0-LLM noop_clean
+      const d1 = await h.store.create({
+        kind: "experience",
+        scope: "global",
+        title: "Skip cluster dup 1 [DUP_1]",
+        content: "Distinct experience 1 [DUP_1].",
+        force: true,
+      });
+      await h.store.create({
+        kind: "experience",
+        scope: "global",
+        title: "Skip cluster dup 2 [DUP_2]",
+        content: "Distinct experience 2 [DUP_2].",
+        force: true,
+      });
+
+      let llmCalls = 0;
+      h.host.llmHandler = () => {
+        llmCalls++;
+        return makeStopTurn("Reviewed cluster and intentionally skipped — genuinely distinct.");
+      };
+
+      const run1 = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(run1.status, "completed");
+      assert.equal(run1.clustersPresented, 1);
+      assert.equal(run1.cooledCount, 1);
+      assert.equal(llmCalls, 1);
+
+      const docAfterRun1 = await h.adapter.client.getDoctor();
+      assert.equal(docAfterRun1.needs_consolidation, false);
+      assert.equal(docAfterRun1.near_duplicate_clusters.length, 0);
+      assert.equal(docAfterRun1.suppressed_count, 1);
+      assert.equal(docAfterRun1.suppressed_candidates[0]!.source, "consolidator");
+
+      // Next run short-circuits noop_clean with 0 LLM calls!
+      const run2 = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(run2.status, "noop_clean");
+      assert.equal(llmCalls, 1, "Second run must not invoke LLM once all clusters are cooled");
+
+      // Part B: Editing a member self-invalidates cooldown so the cluster resurfaces automatically
+      await h.store.update({
+        id: d1.memory!.id,
+        content: "Updated experience 1 with new nuance [DUP_1].",
+        expected_updated_at: d1.memory!.updated_at,
+      });
+      const docAfterEdit = await h.adapter.client.getDoctor();
+      assert.equal(docAfterEdit.needs_consolidation, true);
+      assert.equal(docAfterEdit.near_duplicate_clusters.length, 1);
+      assert.equal(docAfterEdit.suppressed_count, 0);
+
+      // Part C: Pagination across >maxClustersPerRun candidates (skip first 2 -> run #2 advances to #3 & #4!)
+      const staleIds: string[] = [];
+      const oldTs = Date.now() - 120 * 86_400_000;
+      for (let i = 1; i <= 4; i++) {
+        const res = await h.store.create({
+          kind: "fact",
+          scope: "global",
+          title: `Stale pagination fact #${i}`,
+          content: `Unique stale pagination body #${i}.`,
+          force: true,
+        });
+        staleIds.push(res.memory!.id);
+        h.store.db
+          .prepare("UPDATE memories SET created_at = ?, updated_at = ?, last_confirmed_at = ? WHERE id = ?")
+          .run(oldTs + i * 1_000, oldTs + i * 1_000, oldTs + i * 1_000, res.memory!.id);
+      }
+
+      const seenPrompts: string[] = [];
+      h.host.llmHandler = (opts) => {
+        const userText = opts.messages
+          .filter((m) => m.role === "user")
+          .map((m) => m.content.map((b) => (b.type === "text" ? b.text : "")).join("\n"))
+          .join("\n");
+        seenPrompts.push(userText);
+        return makeStopTurn("Skipped presented batch.");
+      };
+
+      // Total active candidates: 1 near-dup + 4 cold stale facts = 5; maxClustersPerRun = 2
+      const batch1 = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(batch1.status, "completed");
+      assert.equal(batch1.clustersPresented, 2);
+      assert.equal(batch1.cooledCount, 2);
+      assert.match(seenPrompts[0]!, /\[NEAR_DUPLICATE\]/);
+      assert.match(seenPrompts[0]!, new RegExp(staleIds[0]!));
+
+      const batch2 = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(batch2.status, "completed");
+      assert.equal(batch2.clustersPresented, 2);
+      assert.equal(batch2.cooledCount, 2);
+      assert.doesNotMatch(seenPrompts[1]!, /\[NEAR_DUPLICATE\]/);
+      assert.match(seenPrompts[1]!, new RegExp(staleIds[1]!));
+      assert.match(seenPrompts[1]!, new RegExp(staleIds[2]!));
+
+      const batch3 = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(batch3.status, "completed");
+      assert.equal(batch3.clustersPresented, 1);
+      assert.equal(batch3.cooledCount, 1);
+      assert.match(seenPrompts[2]!, new RegExp(staleIds[3]!));
+
+      // All 5 candidates cooled -> next run is noop_clean
+      const batch4 = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(batch4.status, "noop_clean");
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("13. Never records cooldown on timeout, LLM error, write-cap-hit, or guardrail-rejected clusters", async () => {
+    const h = await createTestHarness({
+      maxClustersPerRun: 5,
+      maxWritesPerRun: 1,
+      maxDeletesPerRun: 2,
+      consolidateTimeoutMs: 80,
+    });
+    try {
+      // Seed: 1 pinned near-dup cluster + 2 cold stale facts
+      const dup1 = await h.store.create({
+        kind: "preference",
+        scope: "global",
+        title: "Pinned dup 1 [DUP_1]",
+        content: "Keep pinned 1 [DUP_1].",
+        pinned: true,
+        force: true,
+      });
+      await h.store.create({
+        kind: "preference",
+        scope: "global",
+        title: "Pinned dup 2 [DUP_2]",
+        content: "Keep pinned 2 [DUP_2].",
+        pinned: true,
+        force: true,
+      });
+
+      const oldTs = Date.now() - 120 * 86_400_000;
+      const stale1 = await h.store.create({
+        kind: "fact",
+        scope: "global",
+        title: "Safety stale fact 1",
+        content: "Stale body 1.",
+        force: true,
+      });
+      const stale2 = await h.store.create({
+        kind: "fact",
+        scope: "global",
+        title: "Safety stale fact 2",
+        content: "Stale body 2.",
+        force: true,
+      });
+      for (const id of [stale1.memory!.id, stale2.memory!.id]) {
+        h.store.db
+          .prepare("UPDATE memories SET created_at = ?, updated_at = ?, last_confirmed_at = ? WHERE id = ?")
+          .run(oldTs, oldTs, oldTs, id);
+      }
+
+      // Case A: Timeout -> 0 cooldowns recorded
+      h.host.llmHandler = (options) =>
+        (async function* () {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 2_000);
+            options.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          yield { type: "finish", reason: { kind: "aborted" } };
+        })();
+
+      const timeoutRes = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(timeoutRes.status, "error");
+      assert.equal(timeoutRes.cooledCount, 0);
+      assert.equal((await h.adapter.client.getDoctor()).suppressed_count, 0);
+
+      // Case B: LLM error finish -> 0 cooldowns recorded
+      h.host.llmHandler = () =>
+        (async function* () {
+          yield { type: "finish", reason: { kind: "error", failure: { message: "Upstream 503" } } };
+        })();
+      const errRes = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(errRes.status, "error");
+      assert.equal(errRes.cooledCount, 0);
+      assert.equal((await h.adapter.client.getDoctor()).suppressed_count, 0);
+
+      // Case C: Write cap hit (maxWritesPerRun=1, deletes stale1 -> writesUsed === maxWritesPerRun)
+      // Remaining untouched clusters (near-dup + stale2) MUST NOT be cooled!
+      let writeCapRound = 0;
+      h.host.llmHandler = () => {
+        writeCapRound++;
+        if (writeCapRound === 1) {
+          return makeToolCallTurn([
+            {
+              id: "call_del_stale1",
+              name: "memory_delete",
+              args: { id: stale1.memory!.id, reason: "Obsolete stale fact" },
+            },
+          ]);
+        }
+        return makeStopTurn("Hit write cap after deleting stale1.");
+      };
+      const capConsolidator = new GlobalConsolidator({
+        client: h.adapter.client,
+        statePath: null,
+        enableAutoConsolidation: true,
+        minIntervalMs: 24 * 3_600_000,
+        weeklyIntervalMs: 7 * 24 * 3_600_000,
+        writeThreshold: 20,
+        maxClustersPerRun: 5,
+        maxDeletesPerRun: 2,
+        maxWritesPerRun: 1,
+        timeoutMs: 5_000,
+      });
+      const capRes = await capConsolidator.run({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(capRes.status, "completed");
+      assert.equal(capRes.writesUsed, 1);
+      assert.equal(capRes.cooledCount, 0, "Budget-capped run must NOT cool unreached clusters");
+      const docAfterCap = await h.adapter.client.getDoctor();
+      assert.equal(docAfterCap.suppressed_count, 0);
+      assert.equal(docAfterCap.near_duplicate_clusters.length, 1);
+      assert.equal(docAfterCap.cold_stale_facts.length, 1);
+
+      // Case D: Guardrail-rejected cluster in an otherwise clean, under-cap run ->
+      // guardrail-rejected near-dup cluster is NOT cooled, while genuinely skipped stale2 IS cooled!
+      let guardRound = 0;
+      h.host.llmHandler = () => {
+        guardRound++;
+        if (guardRound === 1) {
+          return makeToolCallTurn([
+            {
+              id: "call_bad_unpin",
+              name: "memory_update",
+              args: {
+                id: dup1.memory!.id,
+                pinned: false,
+                expected_updated_at: dup1.memory!.updated_at,
+              },
+            },
+          ]);
+        }
+        return makeStopTurn("Blocked on pinned cluster; skipped stale2.");
+      };
+      const guardConsolidator = new GlobalConsolidator({
+        client: h.adapter.client,
+        statePath: null,
+        enableAutoConsolidation: true,
+        minIntervalMs: 24 * 3_600_000,
+        weeklyIntervalMs: 7 * 24 * 3_600_000,
+        writeThreshold: 20,
+        maxClustersPerRun: 5,
+        maxDeletesPerRun: 3,
+        maxWritesPerRun: 10,
+        timeoutMs: 5_000,
+      });
+      const guardRes = await guardConsolidator.run({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(guardRes.status, "completed");
+      assert.equal(guardRes.guardrailRejections, 1);
+      assert.equal(guardRes.cooledCount, 1, "Only genuinely skipped stale2 should be cooled");
+
+      const docAfterGuard = await h.adapter.client.getDoctor();
+      assert.equal(
+        docAfterGuard.near_duplicate_clusters.length,
+        1,
+        "Guardrail-rejected cluster must remain active (NOT cooled)",
+      );
+      assert.equal(
+        docAfterGuard.cold_stale_facts.length,
+        0,
+        "Genuinely skipped stale2 should be cooled",
+      );
+      assert.equal(docAfterGuard.suppressed_count, 1);
+      assert.equal(docAfterGuard.suppressed_candidates[0]!.category, "cold_stale_fact");
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("14. Resolves consolidateReviewCooldownMs / LITEMEM_CONSOLIDATE_REVIEW_COOLDOWN_MS cleanly (including 0 disabling auto-cooldown)", async () => {
+    assert.equal(DEFAULT_CONSOLIDATE_REVIEW_COOLDOWN_MS, 30 * 24 * 3_600_000);
+    assert.equal(MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS, 365 * 24 * 3_600_000);
+    assert.equal(
+      DEFAULT_LITEMEM_DSH_CONFIG.consolidateReviewCooldownMs,
+      DEFAULT_CONSOLIDATE_REVIEW_COOLDOWN_MS,
+    );
+
+    // Default when unset
+    assert.equal(
+      resolveAdapterConfig({}, {}).consolidateReviewCooldownMs,
+      DEFAULT_CONSOLIDATE_REVIEW_COOLDOWN_MS,
+    );
+
+    // Env var override (including 0 to disable)
+    assert.equal(
+      resolveAdapterConfig({}, { LITEMEM_CONSOLIDATE_REVIEW_COOLDOWN_MS: "0" })
+        .consolidateReviewCooldownMs,
+      0,
+    );
+    assert.equal(
+      resolveAdapterConfig({}, { LITEMEM_CONSOLIDATE_REVIEW_COOLDOWN_MS: " 86400000 " })
+        .consolidateReviewCooldownMs,
+      86_400_000,
+    );
+
+    // Explicit input takes precedence over env (including input 0)
+    assert.equal(
+      resolveAdapterConfig(
+        { consolidateReviewCooldownMs: 0 },
+        { LITEMEM_CONSOLIDATE_REVIEW_COOLDOWN_MS: "86400000" },
+      ).consolidateReviewCooldownMs,
+      0,
+    );
+    assert.equal(
+      resolveAdapterConfig(
+        { consolidateReviewCooldownMs: 3_600_000 },
+        { LITEMEM_CONSOLIDATE_REVIEW_COOLDOWN_MS: "0" },
+      ).consolidateReviewCooldownMs,
+      3_600_000,
+    );
+
+    // Invalid values are ignored
+    for (const invalid of ["not-a-number", "", "   ", "-1", "NaN", "Infinity"]) {
+      assert.equal(
+        resolveAdapterConfig({}, { LITEMEM_CONSOLIDATE_REVIEW_COOLDOWN_MS: invalid })
+          .consolidateReviewCooldownMs,
+        DEFAULT_CONSOLIDATE_REVIEW_COOLDOWN_MS,
+      );
+    }
+    assert.equal(
+      resolveAdapterConfig(
+        { consolidateReviewCooldownMs: -50 },
+        { LITEMEM_CONSOLIDATE_REVIEW_COOLDOWN_MS: "60000" },
+      ).consolidateReviewCooldownMs,
+      60_000,
+    );
+
+    // Clamped to 365 days max
+    assert.equal(
+      resolveAdapterConfig({}, { LITEMEM_CONSOLIDATE_REVIEW_COOLDOWN_MS: "999999999999" })
+        .consolidateReviewCooldownMs,
+      MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS,
+    );
+    assert.equal(
+      resolveAdapterConfig({ consolidateReviewCooldownMs: MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS * 2 }, {})
+        .consolidateReviewCooldownMs,
+      MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS,
+    );
+
+    // End-to-end: consolidateReviewCooldownMs=0 disables automatic cooldown recording
+    const h = await createTestHarness({ consolidateReviewCooldownMs: 0 });
+    try {
+      await h.store.create({
+        kind: "experience",
+        scope: "global",
+        title: "Disabled cooldown dup 1 [DUP_1]",
+        content: "Body 1 [DUP_1].",
+        force: true,
+      });
+      await h.store.create({
+        kind: "experience",
+        scope: "global",
+        title: "Disabled cooldown dup 2 [DUP_2]",
+        content: "Body 2 [DUP_2].",
+        force: true,
+      });
+
+      h.host.llmHandler = () => makeStopTurn("Skipped cluster.");
+      const res = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(res.status, "completed");
+      assert.equal(res.cooledCount, 0);
+      const doc = await h.adapter.client.getDoctor();
+      assert.equal(doc.suppressed_count, 0);
+      assert.equal(doc.near_duplicate_clusters.length, 1);
+      assert.equal(doc.needs_consolidation, true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("15. F3 regression: failed non-guardrail memory_update (CAS 409 CONFLICT / HTTP error) excludes BOTH target id and replaces[] ids from auto-cooling", async () => {
+    const h = await createTestHarness({
+      maxClustersPerRun: 5,
+      maxWritesPerRun: 10,
+      maxDeletesPerRun: 3,
+    });
+    try {
+      // Seed 3 independent candidates:
+      //  - Cluster 1 (near_duplicate): dup1 & dup2
+      //  - Candidate 2 (cold_stale_fact): staleReferenced (referenced in replaces[] of failed memory_update!)
+      //  - Candidate 3 (cold_stale_fact): staleUntouched (truly untouched -> SHOULD still be cooled)
+      const dup1 = await h.store.create({
+        kind: "experience",
+        scope: "global",
+        title: "F3 target dup 1 [DUP_1]",
+        content: "F3 body 1 [DUP_1].",
+        force: true,
+      });
+      await h.store.create({
+        kind: "experience",
+        scope: "global",
+        title: "F3 target dup 2 [DUP_2]",
+        content: "F3 body 2 [DUP_2].",
+        force: true,
+      });
+
+      const oldTs = Date.now() - 120 * 86_400_000;
+      const staleReferenced = await h.store.create({
+        kind: "fact",
+        scope: "global",
+        title: "F3 replaces-referenced stale fact",
+        content: "Referenced inside replaces[] of a failing update.",
+        force: true,
+      });
+      const staleUntouched = await h.store.create({
+        kind: "fact",
+        scope: "global",
+        title: "F3 genuinely untouched stale fact",
+        content: "Never touched by any failed write.",
+        force: true,
+      });
+      for (const id of [staleReferenced.memory!.id, staleUntouched.memory!.id]) {
+        h.store.db
+          .prepare("UPDATE memories SET created_at = ?, updated_at = ?, last_confirmed_at = ? WHERE id = ?")
+          .run(oldTs, oldTs, oldTs, id);
+      }
+
+      // LLM attempts memory_update(id=dup1, replaces=[staleReferenced]) with STALE expected_updated_at
+      // -> triggers non-guardrail CAS 409 CONFLICT, then wraps up cleanly with finishReason="stop".
+      let round = 0;
+      h.host.llmHandler = () => {
+        round++;
+        if (round === 1) {
+          return makeToolCallTurn([
+            {
+              id: "call_cas_conflict_update",
+              name: "memory_update",
+              args: {
+                id: dup1.memory!.id,
+                content: "Attempted merge that hits CAS 409 CONFLICT [DUP_1].",
+                replaces: [staleReferenced.memory!.id],
+                expected_updated_at: dup1.memory!.updated_at - 999,
+              },
+            },
+          ]);
+        }
+        return makeStopTurn("Update failed with CAS conflict; wrapping up cleanly.");
+      };
+
+      const res = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+
+      assert.equal(res.status, "completed");
+      assert.equal(res.guardrailRejections, 0, "CAS 409 CONFLICT is a non-guardrail server error");
+      assert.equal(res.writesUsed, 0);
+      assert.equal(
+        res.cooledCount,
+        1,
+        "Only staleUntouched should be cooled; failed target cluster AND replaces[] cluster must NOT be cooled",
+      );
+
+      const docAfter = await h.adapter.client.getDoctor();
+      assert.equal(
+        docAfter.near_duplicate_clusters.length,
+        1,
+        "Failed memory_update target cluster must remain active (NOT cooled)",
+      );
+      assert.deepEqual(
+        docAfter.cold_stale_facts.map((f) => f.memory.id),
+        [staleReferenced.memory!.id],
+        "Cluster containing an id from replaces[] of a failed memory_update must remain active (NOT cooled)",
+      );
+      assert.equal(docAfter.suppressed_count, 1);
+      assert.deepEqual(docAfter.suppressed_candidates[0]!.member_ids, [staleUntouched.memory!.id]);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("16. F3 >6-member regression: failed memory_update(..., replaces: [hiddenId]) referencing an omitted 7th+ member excludes the large near_duplicate cluster from auto-cooling", async () => {
+    const h = await createTestHarness({
+      maxClustersPerRun: 5,
+      maxWritesPerRun: 10,
+      maxDeletesPerRun: 3,
+    });
+    try {
+      // Seed an 8-member near_duplicate cluster (display members capped at 6, all_member_ids has all 8)
+      const clusterIds: Array<{ id: string; updated_at: number }> = [];
+      for (let i = 1; i <= 8; i++) {
+        const created = await h.store.create({
+          kind: "fact",
+          scope: "global",
+          title: `Large F3 dup member #${i} [DUP_1]`,
+          content: `Large F3 duplicate fact content variant #${i} [DUP_1].`,
+          force: true,
+        });
+        clusterIds.push({ id: created.memory!.id, updated_at: created.memory!.updated_at });
+      }
+
+      // Seed 2 independent cold stale facts:
+      //  - staleDriver: target of a failing CAS 409 memory_update whose replaces[] contains hiddenId
+      //  - staleUntouched: genuinely untouched -> SHOULD still be cooled
+      const oldTs = Date.now() - 120 * 86_400_000;
+      const staleDriver = await h.store.create({
+        kind: "fact",
+        scope: "global",
+        title: "F3-big driver stale fact",
+        content: "Driver fact whose update fails with CAS conflict.",
+        force: true,
+      });
+      const staleUntouched = await h.store.create({
+        kind: "fact",
+        scope: "global",
+        title: "F3-big untouched stale fact",
+        content: "Completely untouched stale fact.",
+        force: true,
+      });
+      for (const id of [staleDriver.memory!.id, staleUntouched.memory!.id]) {
+        h.store.db
+          .prepare("UPDATE memories SET created_at = ?, updated_at = ?, last_confirmed_at = ? WHERE id = ?")
+          .run(oldTs, oldTs, oldTs, id);
+      }
+
+      const initialDoc = await h.adapter.client.getDoctor();
+      assert.equal(initialDoc.near_duplicate_clusters.length, 1);
+      const bigCluster = initialDoc.near_duplicate_clusters[0]!;
+      assert.equal(bigCluster.members.length, 6, "Display list capped at 6");
+      assert.equal(bigCluster.all_member_ids.length, 8, "all_member_ids must carry all 8 members");
+
+      const visibleIds = new Set(bigCluster.members.map((m) => m.id));
+      const hiddenId = bigCluster.all_member_ids.find((id) => !visibleIds.has(id));
+      assert.ok(hiddenId, "Expected an omitted 7th+ member ID outside the 6-member display slice");
+
+      // LLM attempts memory_update(id=staleDriver, replaces=[hiddenId]) with stale expected_updated_at ->
+      // triggers CAS 409 CONFLICT, then stops cleanly with finishReason="stop".
+      let round = 0;
+      h.host.llmHandler = () => {
+        round++;
+        if (round === 1) {
+          return makeToolCallTurn([
+            {
+              id: "call_fail_hidden_replace",
+              name: "memory_update",
+              args: {
+                id: staleDriver.memory!.id,
+                content: "Attempted merge referencing omitted 7th+ member.",
+                replaces: [hiddenId],
+                expected_updated_at: oldTs - 1234,
+              },
+            },
+          ]);
+        }
+        return makeStopTurn("CAS conflict on update referencing hidden member; finishing cleanly.");
+      };
+
+      const res = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+
+      assert.equal(res.status, "completed");
+      assert.equal(res.writesUsed, 0);
+      assert.equal(
+        res.cooledCount,
+        1,
+        "Only staleUntouched should be cooled; large near_duplicate cluster containing hiddenId in replaces[] must NOT be cooled",
+      );
+
+      const docAfter = await h.adapter.client.getDoctor();
+      assert.equal(
+        docAfter.near_duplicate_clusters.length,
+        1,
+        "8-member near_duplicate cluster must remain active (NOT auto-cooled)",
+      );
+      assert.deepEqual(
+        docAfter.cold_stale_facts.map((f) => f.memory.id),
+        [staleDriver.memory!.id],
+        "staleDriver must also remain active (NOT auto-cooled)",
+      );
+      assert.equal(docAfter.suppressed_count, 1);
+      assert.deepEqual(docAfter.suppressed_candidates[0]!.member_ids, [staleUntouched.memory!.id]);
+    } finally {
+      await h.cleanup();
     }
   });
 });

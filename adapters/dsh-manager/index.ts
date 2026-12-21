@@ -25,6 +25,7 @@ export const DEFAULT_CONSOLIDATE_WEEKLY_INTERVAL_MS = 7 * 24 * 3_600_000;
 
 export const MANAGER_HEALTH_PATH = "/api/local/litemem-manager/health";
 export const MANAGER_DOCTOR_PATH = "/api/local/litemem-manager/doctor";
+export const MANAGER_DOCTOR_COOLDOWNS_PATH = "/api/local/litemem-manager/doctor/cooldowns";
 export const MANAGER_MEMORIES_PATH = "/api/local/litemem-manager/memories";
 export const MANAGER_SEARCH_PATH = "/api/local/litemem-manager/search";
 export const MANAGER_MEMORY_PATH = "/api/local/litemem-manager/memory";
@@ -39,6 +40,13 @@ const ALLOWED_SORTS = new Set(["updated_at", "recall_count", "last_recalled_at",
 const ALLOWED_ORIGINS = new Set(["user", "agent"]);
 const ALLOWED_REVISION_ACTIONS = new Set(["create", "update", "supersede", "delete"]);
 const ALLOWED_REVISION_SOURCES = new Set(["all", "consolidator", "session", "manager"]);
+const ALLOWED_COOLDOWN_CATEGORIES = new Set([
+  "near_duplicate",
+  "skill_promotion",
+  "dead_path",
+  "cold_stale_fact",
+]);
+const ALLOWED_COOLDOWN_SOURCES = new Set(["consolidator", "manual"]);
 const VALID_CONSOLIDATOR_STATUSES = new Set(["completed", "noop_clean", "skipped", "error"]);
 const VALID_CONSOLIDATOR_TRIGGERS = new Set(["auto_threshold", "auto_weekly", "manual"]);
 
@@ -84,6 +92,26 @@ const SEARCH_ALLOWED_KEYS = new Set([
   "limit",
   "include_other_scopes",
 ]);
+
+const COOLDOWN_ITEM_ALLOWED_KEYS = new Set([
+  "fingerprint",
+  "category",
+  "source",
+  "reason",
+  "ttl_ms",
+]);
+const COOLDOWN_POST_TOP_ALLOWED_KEYS = new Set([
+  "fingerprint",
+  "category",
+  "source",
+  "reason",
+  "ttl_ms",
+  "items",
+]);
+const COOLDOWN_DELETE_ALLOWED_KEYS = new Set(["fingerprint", "fingerprints"]);
+const MAX_COOLDOWN_BATCH = 50;
+const MAX_COOLDOWN_FINGERPRINT_CHARS = 512;
+const MAX_COOLDOWN_REASON_CHARS = 500;
 
 const MAX_WRITE_BODY_BYTES = 256 * 1024;
 const MAX_READ_BODY_BYTES = 64 * 1024;
@@ -162,6 +190,7 @@ export interface ManagerConsolidatorRunSummary {
   readonly deletesUsed: number;
   readonly guardrailRejections: number;
   readonly toolCallsExecuted: number;
+  readonly cooledCount: number;
   readonly summary: string;
   readonly error?: string;
 }
@@ -334,6 +363,7 @@ function sanitizeConsolidatorRunSummary(raw: unknown): ManagerConsolidatorRunSum
     deletesUsed: toNonNegativeInt(obj["deletesUsed"]),
     guardrailRejections: toNonNegativeInt(obj["guardrailRejections"]),
     toolCallsExecuted: toNonNegativeInt(obj["toolCallsExecuted"]),
+    cooledCount: toNonNegativeInt(obj["cooledCount"]),
     summary: obj["summary"],
     ...(typeof obj["error"] === "string" ? { error: obj["error"] } : {}),
   };
@@ -807,6 +837,12 @@ export class LiteMemManagerHost {
           fetch: (req) => this.handleDoctor(req),
         },
         {
+          path: MANAGER_DOCTOR_COOLDOWNS_PATH,
+          methods: ["POST", "DELETE"],
+          requestBody: "buffered",
+          fetch: (req) => this.handleDoctorCooldowns(req),
+        },
+        {
           path: MANAGER_MEMORIES_PATH,
           methods: ["GET", "POST"],
           requestBody: "buffered",
@@ -1021,6 +1057,251 @@ export class LiteMemManagerHost {
 
     const querySuffix = qs.toString() ? `?${qs.toString()}` : "";
     return this.proxyUpstream("GET", `/v1/doctor${querySuffix}`, { signal: request.signal });
+  }
+
+  private validateDoctorCooldownFingerprint(
+    raw: unknown,
+    fieldLabel: string,
+  ): { ok: true; value: string } | { ok: false; response: Response } {
+    if (typeof raw !== "string") {
+      return {
+        ok: false,
+        response: jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: `Field "${fieldLabel}" must be a non-empty string`,
+        }),
+      };
+    }
+    const trimmed = raw.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.length > MAX_COOLDOWN_FINGERPRINT_CHARS ||
+      CONTROL_CHARS_RE.test(trimmed)
+    ) {
+      return {
+        ok: false,
+        response: jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: `Field "${fieldLabel}" must be a safe non-empty string of at most ${MAX_COOLDOWN_FINGERPRINT_CHARS} characters`,
+        }),
+      };
+    }
+    return { ok: true, value: trimmed };
+  }
+
+  private validateDoctorCooldownItem(
+    raw: unknown,
+    prefix: string,
+  ): { ok: true; value: Record<string, unknown> } | { ok: false; response: Response } {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return {
+        ok: false,
+        response: jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: `${prefix || "body"} must be a JSON object`,
+        }),
+      };
+    }
+    const obj = raw as Record<string, unknown>;
+    const keyErr = validateAllowedKeys(obj, COOLDOWN_ITEM_ALLOWED_KEYS);
+    if (keyErr) return { ok: false, response: keyErr };
+
+    const label = (field: string) => (prefix ? `${prefix}.${field}` : field);
+
+    const fpRes = this.validateDoctorCooldownFingerprint(obj["fingerprint"], label("fingerprint"));
+    if (!fpRes.ok) return fpRes;
+
+    if (typeof obj["category"] !== "string" || !ALLOWED_COOLDOWN_CATEGORIES.has(obj["category"])) {
+      return {
+        ok: false,
+        response: jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: `Field "${label("category")}" must be one of: near_duplicate, skill_promotion, dead_path, cold_stale_fact`,
+        }),
+      };
+    }
+
+    let source = "manual";
+    if (obj["source"] !== undefined) {
+      if (typeof obj["source"] !== "string" || !ALLOWED_COOLDOWN_SOURCES.has(obj["source"])) {
+        return {
+          ok: false,
+          response: jsonResponse(400, {
+            ok: false,
+            error: "VALIDATION_ERROR",
+            message: `Field "${label("source")}" must be "manual" or "consolidator"`,
+          }),
+        };
+      }
+      source = obj["source"];
+    }
+
+    const normalized: Record<string, unknown> = {
+      fingerprint: fpRes.value,
+      category: obj["category"],
+      source,
+    };
+
+    if (obj["reason"] !== undefined && obj["reason"] !== null) {
+      if (typeof obj["reason"] !== "string") {
+        return {
+          ok: false,
+          response: jsonResponse(400, {
+            ok: false,
+            error: "VALIDATION_ERROR",
+            message: `Field "${label("reason")}" must be a string or null`,
+          }),
+        };
+      }
+      const trimmedReason = obj["reason"].trim();
+      if (trimmedReason.length > MAX_COOLDOWN_REASON_CHARS) {
+        return {
+          ok: false,
+          response: jsonResponse(400, {
+            ok: false,
+            error: "VALIDATION_ERROR",
+            message: `Field "${label("reason")}" must be at most ${MAX_COOLDOWN_REASON_CHARS} characters`,
+          }),
+        };
+      }
+      if (trimmedReason.length > 0) {
+        normalized["reason"] = trimmedReason;
+      }
+    }
+
+    if (obj["ttl_ms"] !== undefined) {
+      const ttl = obj["ttl_ms"];
+      if (typeof ttl !== "number" || !Number.isFinite(ttl) || ttl <= 0) {
+        return {
+          ok: false,
+          response: jsonResponse(400, {
+            ok: false,
+            error: "VALIDATION_ERROR",
+            message: `Field "${label("ttl_ms")}" must be a positive finite number`,
+          }),
+        };
+      }
+      normalized["ttl_ms"] = ttl;
+    }
+
+    return { ok: true, value: normalized };
+  }
+
+  private async handleDoctorCooldowns(request: Request): Promise<Response> {
+    const method = (request.method || "GET").toUpperCase();
+    if (method !== "POST" && method !== "DELETE") {
+      return methodNotAllowedResponse("POST, DELETE");
+    }
+
+    const parsed = await readJsonObjectBody(request, {
+      required: true,
+      maxBytes: method === "POST" ? MAX_WRITE_BODY_BYTES : MAX_READ_BODY_BYTES,
+    });
+    if (!parsed.ok) {
+      return jsonResponse(parsed.status, {
+        ok: false,
+        error: parsed.error,
+        message: parsed.message,
+      });
+    }
+    const body = parsed.value;
+
+    if (method === "POST") {
+      const keyErr = validateAllowedKeys(body, COOLDOWN_POST_TOP_ALLOWED_KEYS);
+      if (keyErr) return keyErr;
+
+      const hasItems = Object.prototype.hasOwnProperty.call(body, "items");
+      const hasSingleField = Array.from(COOLDOWN_ITEM_ALLOWED_KEYS).some((k) =>
+        Object.prototype.hasOwnProperty.call(body, k),
+      );
+      if (hasItems && hasSingleField) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: "Provide either { items: [...] } or a single cooldown object, not both",
+        });
+      }
+
+      const validatedItems: Array<Record<string, unknown>> = [];
+      if (hasItems) {
+        const rawItems = body["items"];
+        if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > MAX_COOLDOWN_BATCH) {
+          return jsonResponse(400, {
+            ok: false,
+            error: "VALIDATION_ERROR",
+            message: `Field "items" must be an array of 1 to ${MAX_COOLDOWN_BATCH} cooldown entries`,
+          });
+        }
+        for (let i = 0; i < rawItems.length; i++) {
+          const itemRes = this.validateDoctorCooldownItem(rawItems[i], `items[${i}]`);
+          if (!itemRes.ok) return itemRes.response;
+          validatedItems.push(itemRes.value);
+        }
+      } else {
+        const itemRes = this.validateDoctorCooldownItem(body, "");
+        if (!itemRes.ok) return itemRes.response;
+        validatedItems.push(itemRes.value);
+      }
+
+      return this.proxyUpstream("POST", "/v1/doctor/cooldowns", {
+        body: { items: validatedItems },
+        signal: request.signal,
+      });
+    }
+
+    // DELETE /api/local/litemem-manager/doctor/cooldowns
+    const keyErr = validateAllowedKeys(body, COOLDOWN_DELETE_ALLOWED_KEYS);
+    if (keyErr) return keyErr;
+
+    const hasFingerprint = Object.prototype.hasOwnProperty.call(body, "fingerprint");
+    const hasFingerprints = Object.prototype.hasOwnProperty.call(body, "fingerprints");
+    if (hasFingerprint && hasFingerprints) {
+      return jsonResponse(400, {
+        ok: false,
+        error: "VALIDATION_ERROR",
+        message: "Provide either fingerprint or fingerprints, not both",
+      });
+    }
+    if (!hasFingerprint && !hasFingerprints) {
+      return jsonResponse(400, {
+        ok: false,
+        error: "VALIDATION_ERROR",
+        message: "Expected { fingerprint: string } or { fingerprints: string[] }",
+      });
+    }
+
+    if (hasFingerprint) {
+      const fpRes = this.validateDoctorCooldownFingerprint(body["fingerprint"], "fingerprint");
+      if (!fpRes.ok) return fpRes.response;
+      return this.proxyUpstream("DELETE", "/v1/doctor/cooldowns", {
+        body: { fingerprint: fpRes.value },
+        signal: request.signal,
+      });
+    }
+
+    const rawList = body["fingerprints"];
+    if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > MAX_COOLDOWN_BATCH) {
+      return jsonResponse(400, {
+        ok: false,
+        error: "VALIDATION_ERROR",
+        message: `Field "fingerprints" must be an array of 1 to ${MAX_COOLDOWN_BATCH} strings`,
+      });
+    }
+    const validatedList: string[] = [];
+    for (let i = 0; i < rawList.length; i++) {
+      const fpRes = this.validateDoctorCooldownFingerprint(rawList[i], `fingerprints[${i}]`);
+      if (!fpRes.ok) return fpRes.response;
+      validatedList.push(fpRes.value);
+    }
+
+    return this.proxyUpstream("DELETE", "/v1/doctor/cooldowns", {
+      body: { fingerprints: validatedList },
+      signal: request.signal,
+    });
   }
 
   private async handleMemories(request: Request): Promise<Response> {

@@ -11,6 +11,7 @@ import {
   apply,
   DEFAULT_MANAGER_SOURCE_SESSION,
   MANAGER_CONSOLIDATOR_PATH,
+  MANAGER_DOCTOR_COOLDOWNS_PATH,
   MANAGER_DOCTOR_PATH,
   MANAGER_HEALTH_PATH,
   MANAGER_MEMORIES_PATH,
@@ -411,13 +412,13 @@ describe("@local/dsh-litemem-manager: strict decoupling & bundle manifest", () =
       baseUrl: "http://127.0.0.1:1940",
       consolidatorStatePath: null,
     });
-    assert.equal(harness.routes.size, 9);
+    assert.equal(harness.routes.size, 10);
     assert.deepEqual(harness.forbiddenTouches, []);
 
-    // Teardown cleanly unregisters all 9 routes
+    // Teardown cleanly unregisters all 10 routes
     harness.runEffectCleanup();
     assert.equal(harness.routes.size, 0);
-    assert.equal(harness.getDisposedRouteCount(), 9);
+    assert.equal(harness.getDisposedRouteCount(), 10);
     host.dispose();
   });
 
@@ -1600,6 +1601,7 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       deletesUsed: 1,
       guardrailRejections: 1,
       toolCallsExecuted: 5,
+      cooledCount: 2,
       summary: "Consolidated duplicate SOP and pruned 1 stale fact.",
     };
     const run2 = {
@@ -1684,6 +1686,8 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       assert.ok(logsText.includes("60.0s"), "Should display formatted 60.0s duration");
       assert.ok(logsText.includes("LLM stream timed out after 60000ms"), "Should display error banner");
       assert.ok(findNodeByTestId(tree, "lmm-run-error-1"), "Error run must render error box");
+      assert.equal(collectText(findNodeByTestId(tree, "lmm-run-cooled-0")), "冷却 2 组");
+      assert.equal(findNodeByTestId(tree, "lmm-run-cooled-1"), null);
 
       // 2. Click "查看本次写入明细" on run 0 -> filters Section 2 by run.sourceSession
       findNodeByTestId(tree, "lmm-run-filter-0").props.onClick();
@@ -1786,6 +1790,8 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       assert.ok(enLogsText.includes("Health-Check & Consolidation Logs"));
       assert.ok(enLogsText.includes("Recent Memory Writes"));
       assert.ok(enLogsText.includes("Filter writes"));
+      assert.ok(enLogsText.includes("Cooled 2"), "EN run card with cooledCount > 0 must display Cooled N badge");
+      assert.equal(findNodeByTestId(enTree, "lmm-run-cooled-1"), null, "Run card with cooledCount === 0 must omit Cooled badge");
       enHarness.unmount();
     } finally {
       reactHarness.unmount();
@@ -2250,6 +2256,11 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       );
 
       // 5. Same check in reverse: slow failing Doctor request invalidated when leaving Doctor for Active tab
+      findNodeByTestId(tree, "lmm-tab-active").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
       doctorHealthMode = "hold-then-fail";
       findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
       tree = reactHarness.renderTree(Page);
@@ -2270,6 +2281,717 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
         null,
         "Late Doctor failure after leaving Doctor tab must not leak onto Active tab",
       );
+    } finally {
+      reactHarness.unmount();
+      host.dispose();
+      await srv.close();
+      store.close();
+    }
+  });
+
+  it("validates and proxies POST & DELETE /api/local/litemem-manager/doctor/cooldowns (400/405, single & batch, default source=manual)", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-mgr-cd-"));
+    const statePath = path.join(tmpDir, "consolidator-state.json");
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        lastRunAt: 1_740_000_005_000,
+        lastDoctorAt: 1_740_000_005_000,
+        writesSinceLastRun: 4,
+        lastSummary: {
+          status: "completed",
+          trigger: "auto_threshold",
+          sourceSession: "litemem-consolidator-2026-04-16",
+          startedAt: 1_740_000_000_000,
+          finishedAt: 1_740_000_005_000,
+          clustersPresented: 3,
+          createdIds: [],
+          updatedIds: [],
+          supersededIds: [],
+          deletedIds: [],
+          writesUsed: 0,
+          deletesUsed: 0,
+          guardrailRejections: 0,
+          toolCallsExecuted: 2,
+          cooledCount: 3,
+          summary: "Cooled 3 intentionally skipped clusters.",
+        },
+      }),
+      "utf8",
+    );
+
+    const harness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
+    const host = apply(harness.ctx, { baseUrl: srv.url, consolidatorStatePath: statePath });
+
+    try {
+      // Consolidator state preserves cooledCount
+      const consRes = await harness.dispatch(MANAGER_CONSOLIDATOR_PATH);
+      assert.equal(consRes.status, 200);
+      assert.equal(consRes.data.last_summary.cooledCount, 3);
+      assert.equal(consRes.data.history[0].cooledCount, 3);
+
+      // 405 on unsupported methods
+      const getMethod = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, { method: "GET" });
+      assert.equal(getMethod.status, 405);
+      assert.equal(getMethod.headers.get("allow"), "POST, DELETE");
+
+      const patchMethod = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "PATCH",
+        body: {},
+      });
+      assert.equal(patchMethod.status, 405);
+
+      // Seed a real dead-path candidate in SQLite (inside os.homedir() per extractLocalDeadPaths)
+      const missingScriptPath = path.join(
+        os.homedir(),
+        ".litemem-nonexistent-manager-cd-test",
+        "run.sh",
+      );
+      await store.create({
+        kind: "fact",
+        scope: "global",
+        title: "Missing script path fact",
+        content: `Run ${missingScriptPath} to check health.`,
+        force: true,
+      });
+
+      const docBefore = await harness.dispatch(MANAGER_DOCTOR_PATH);
+      assert.equal(docBefore.status, 200);
+      assert.equal(docBefore.data.dead_path_candidates.length, 1);
+      const realFp: string = docBefore.data.dead_path_candidates[0].fingerprint;
+      assert.ok(realFp.length > 0);
+
+      // POST validation rejections (400)
+      const unknownKey = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "POST",
+        body: { fingerprint: realFp, category: "dead_path", evil: true },
+      });
+      assert.equal(unknownKey.status, 400);
+
+      const bothShapes = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "POST",
+        body: {
+          fingerprint: realFp,
+          category: "dead_path",
+          items: [{ fingerprint: realFp, category: "dead_path" }],
+        },
+      });
+      assert.equal(bothShapes.status, 400);
+
+      const emptyItems = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "POST",
+        body: { items: [] },
+      });
+      assert.equal(emptyItems.status, 400);
+
+      const tooManyItems = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "POST",
+        body: {
+          items: Array.from({ length: 51 }, (_, i) => ({
+            fingerprint: `fp-${i}`,
+            category: "dead_path",
+          })),
+        },
+      });
+      assert.equal(tooManyItems.status, 400);
+
+      const longFp = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "POST",
+        body: { fingerprint: "x".repeat(513), category: "dead_path" },
+      });
+      assert.equal(longFp.status, 400);
+
+      const badCat = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "POST",
+        body: { fingerprint: realFp, category: "unknown_category" },
+      });
+      assert.equal(badCat.status, 400);
+
+      const badSource = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "POST",
+        body: { fingerprint: realFp, category: "dead_path", source: "bot" },
+      });
+      assert.equal(badSource.status, 400);
+
+      const longReason = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "POST",
+        body: { fingerprint: realFp, category: "dead_path", reason: "r".repeat(501) },
+      });
+      assert.equal(longReason.status, 400);
+
+      const badTtl = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "POST",
+        body: { fingerprint: realFp, category: "dead_path", ttl_ms: -100 },
+      });
+      assert.equal(badTtl.status, 400);
+
+      // POST single object without source -> defaults to "manual" and suppresses candidate in GET /doctor
+      const postSingle = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "POST",
+        body: {
+          fingerprint: realFp,
+          category: "dead_path",
+          reason: "Verified intentional path placeholder",
+        },
+      });
+      assert.equal(postSingle.status, 200);
+      assert.equal(postSingle.data.recorded, 1);
+      assert.equal(postSingle.data.items[0].source, "manual");
+      assert.equal(postSingle.data.items[0].reason, "Verified intentional path placeholder");
+
+      const docSuppressed = await harness.dispatch(MANAGER_DOCTOR_PATH);
+      assert.equal(docSuppressed.status, 200);
+      assert.equal(docSuppressed.data.dead_path_candidates.length, 0);
+      assert.equal(docSuppressed.data.suppressed_count, 1);
+      assert.equal(docSuppressed.data.suppressed_candidates[0].fingerprint, realFp);
+
+      // POST batch items with explicit source & ttl_ms
+      const postBatch = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "POST",
+        body: {
+          items: [
+            {
+              fingerprint: "extra-fp-1",
+              category: "near_duplicate",
+              source: "consolidator",
+              reason: "Distinct topics",
+              ttl_ms: 86_400_000,
+            },
+            {
+              fingerprint: "extra-fp-2",
+              category: "cold_stale_fact",
+              ttl_ms: 86_400_000,
+            },
+          ],
+        },
+      });
+      assert.equal(postBatch.status, 200);
+      assert.equal(postBatch.data.recorded, 2);
+      assert.equal(postBatch.data.items[0].source, "consolidator");
+      assert.equal(postBatch.data.items[1].source, "manual");
+
+      // DELETE validation rejections (400)
+      const delBadKey = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "DELETE",
+        body: { fingerprint: realFp, extra: 1 },
+      });
+      assert.equal(delBadKey.status, 400);
+
+      const delBoth = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "DELETE",
+        body: { fingerprint: realFp, fingerprints: [realFp] },
+      });
+      assert.equal(delBoth.status, 400);
+
+      const delNeither = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "DELETE",
+        body: {},
+      });
+      assert.equal(delNeither.status, 400);
+
+      const delEmptyArr = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "DELETE",
+        body: { fingerprints: [] },
+      });
+      assert.equal(delEmptyArr.status, 400);
+
+      const delTooMany = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "DELETE",
+        body: { fingerprints: Array.from({ length: 51 }, (_, i) => `fp-${i}`) },
+      });
+      assert.equal(delTooMany.status, 400);
+
+      // DELETE single fingerprint -> restores candidate in GET /doctor
+      const delSingle = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "DELETE",
+        body: { fingerprint: realFp },
+      });
+      assert.equal(delSingle.status, 200);
+      assert.equal(delSingle.data.deleted, 1);
+
+      const docRestored = await harness.dispatch(MANAGER_DOCTOR_PATH);
+      assert.equal(docRestored.status, 200);
+      assert.equal(docRestored.data.suppressed_count, 0);
+      assert.equal(docRestored.data.dead_path_candidates.length, 1);
+
+      // DELETE batch fingerprints
+      const delBatch = await harness.dispatch(MANAGER_DOCTOR_COOLDOWNS_PATH, {
+        method: "DELETE",
+        body: { fingerprints: ["extra-fp-1", "extra-fp-2"] },
+      });
+      assert.equal(delBatch.status, 200);
+      assert.equal(delBatch.data.deleted, 2);
+    } finally {
+      host.dispose();
+      await srv.close();
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders Doctor Snooze 30d on all candidate categories, collapsible Cooled drawer with Restore (ZH & EN), and guards same-tab clicks", async () => {
+    const store = new MemoryStore({
+      config: {
+        dbPath: ":memory:",
+        embedding: { enabled: true, model: "test-embed-v1" },
+      },
+      embeddingProvider: createDeterministicEmbeddingProvider(),
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const hostHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
+    const host = apply(hostHarness.ctx, { baseUrl: srv.url, consolidatorStatePath: null });
+
+    const zhHarness = createReactTestHarness();
+
+    try {
+      // Seed real near-duplicate pair + dead-path candidate in SQLite
+      const dupA = (
+        await store.create({
+          kind: "preference",
+          scope: "global",
+          title: "Strict TypeScript checks A",
+          content: "Always enforce TypeScript strict null checks in tsconfig.",
+          force: true,
+        })
+      ).memory!;
+      const dupB = (
+        await store.create({
+          kind: "preference",
+          scope: "global",
+          title: "Strict TypeScript checks B",
+          content: "Always enable TypeScript strict mode across all packages.",
+          force: true,
+        })
+      ).memory!;
+      const missingDeployPath = path.join(
+        os.homedir(),
+        ".litemem-nonexistent-ui-cooldown-test",
+        "deploy.sh",
+      );
+      const deadMem = (
+        await store.create({
+          kind: "fact",
+          scope: "global",
+          title: "Legacy deploy path note",
+          content: `Check ${missingDeployPath} before release.`,
+          force: true,
+        })
+      ).memory!;
+
+      // Seed 3 similar experiences (>= 600 chars) to trigger a real skill_promotion cluster
+      const longExpPad = "Verify staging deploy release SOP steps carefully. ".repeat(6);
+      for (let i = 1; i <= 3; i++) {
+        await store.create({
+          kind: "experience",
+          scope: "global",
+          title: `Deploy release SOP lesson ${i}`,
+          content: `Step ${i}: ${longExpPad}`,
+          force: true,
+        });
+      }
+
+      // Seed an unpinned fact and backdate last_confirmed_at by 120d to trigger a real cold_stale_fact
+      const staleFact = (
+        await store.create({
+          kind: "fact",
+          scope: "global",
+          title: "Ancient staging port note",
+          content: "Old staging port was 8123.",
+          force: true,
+        })
+      ).memory!;
+      const oldTs = Date.now() - 120 * 86_400_000;
+      (store as any).db
+        .prepare("UPDATE memories SET created_at = ?, updated_at = ?, last_confirmed_at = ? WHERE id = ?")
+        .run(oldTs, oldTs, oldTs, staleFact.id);
+
+      // Pre-record one consolidator auto-cooldown on the preference near-duplicate cluster so both source badges render!
+      const initialDoctor = await store.doctor();
+      const prefNearDup = initialDoctor.near_duplicate_clusters.find((c) => c.kind === "preference");
+      assert.ok(prefNearDup, "Preference near-duplicate cluster must be present");
+      assert.ok(initialDoctor.skill_promotion_clusters.length >= 1, "Skill promotion cluster must be present");
+      assert.equal(initialDoctor.dead_path_candidates.length, 1);
+      assert.equal(initialDoctor.cold_stale_facts.length, 1);
+      const nearDupFp = prefNearDup.fingerprint;
+      const deadPathFp = initialDoctor.dead_path_candidates[0]!.fingerprint;
+      store.recordDoctorCooldowns([
+        {
+          fingerprint: nearDupFp,
+          category: "near_duplicate",
+          source: "consolidator",
+          reason: "Reviewed and kept distinct",
+        },
+      ]);
+
+      let holdLogsOnce = false;
+      let releaseLogsFetch: (() => void) | null = null;
+      let recentFetchCount = 0;
+      let holdPostCooldownOnce = false;
+      let releasePostCooldown: (() => void) | null = null;
+
+      const controlledFetch = async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ): Promise<Response> => {
+        const urlStr =
+          typeof input === "string" ? input : input instanceof Request ? input.url : input.toString();
+        const parsed = new URL(urlStr, "http://127.0.0.1:3000");
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (parsed.pathname === MANAGER_DOCTOR_COOLDOWNS_PATH && method === "POST" && holdPostCooldownOnce) {
+          holdPostCooldownOnce = false;
+          await new Promise<void>((resolve) => {
+            releasePostCooldown = resolve;
+          });
+        }
+
+        if (parsed.pathname === MANAGER_REVISIONS_RECENT_PATH) {
+          recentFetchCount++;
+          if (holdLogsOnce) {
+            holdLogsOnce = false;
+            await new Promise<void>((resolve) => {
+              releaseLogsFetch = resolve;
+            });
+          }
+        }
+
+        const route = hostHarness.routes.get(parsed.pathname);
+        assert.ok(route, `Unexpected fetch to unregistered route: ${parsed.pathname}`);
+        return route.fetch(new Request(parsed.toString(), init));
+      };
+
+      const { mod: zhMod } = loadManagerClientModule(zhHarness.ReactStub, {
+        fetchImpl: controlledFetch as typeof globalThis.fetch,
+        language: "zh-CN",
+      });
+
+      let tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+
+      // 1. Open Doctor tab -> sees 1 active dead_path candidate with Snooze 30d + 1 auto-cooled cluster
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+
+      const doctorView = findNodeByTestId(tree, "lmm-doctor-view");
+      assert.ok(doctorView);
+      const cooledPill = findNodeByTestId(tree, "lmm-doctor-cooled-pill");
+      assert.ok(cooledPill, "Doctor header must show subtle cooled pill when suppressed_count > 0");
+      assert.equal(collectText(cooledPill), "已冷却 1 项");
+
+      // Collapsible section starts collapsed
+      assert.ok(findNodeByTestId(tree, "lmm-doctor-cooled-section"));
+      assert.equal(findNodeByTestId(tree, "lmm-doctor-cooled-list"), null);
+
+      // Active candidate cards across ALL 4 categories render Snooze 30d button
+      assert.ok(findNodeByTestId(tree, "lmm-doctor-snooze-near-dup-0"), "Near-dup card must render Snooze 30d");
+      assert.ok(findNodeByTestId(tree, "lmm-doctor-snooze-skill-promote-0"), "Skill-promote card must render Snooze 30d");
+      assert.ok(findNodeByTestId(tree, "lmm-doctor-snooze-cold-stale-0"), "Cold-stale-fact card must render Snooze 30d");
+      const snoozeBtn = findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0");
+      assert.ok(snoozeBtn, "Dead-path card must render Snooze 30d button");
+      assert.equal(collectText(snoozeBtn), "忽略 30 天");
+      assert.equal(snoozeBtn.props["data-fingerprint"], deadPathFp);
+
+      // Click Snooze 30d with held POST -> verifies disabled state while in-flight, then reloads Doctor
+      holdPostCooldownOnce = true;
+      snoozeBtn.props.onClick();
+      tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+      await flushMicrotasks(2);
+      assert.ok(releasePostCooldown, "POST /doctor/cooldowns must be in-flight");
+      const busySnoozeBtn = findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0");
+      assert.equal(busySnoozeBtn.props.disabled, true, "Snooze button must be disabled while in-flight");
+      assert.equal(collectText(busySnoozeBtn), "处理中…");
+
+      (releasePostCooldown as (() => void) | null)?.();
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+
+      assert.ok(collectText(findNodeByTestId(tree, "lmm-notice")).includes("已忽略 30 天"));
+      assert.equal(findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0"), null);
+      assert.equal(collectText(findNodeByTestId(tree, "lmm-doctor-cooled-pill")), "已冷却 2 项");
+      assert.ok(
+        collectText(findNodeByTestId(tree, "lmm-doctor-cooled-toggle")).includes("审阅冷却中 (2 项)"),
+      );
+
+      // Expand cooled drawer -> shows both auto-skipped and manual-snoozed entries with jump links & Restore
+      findNodeByTestId(tree, "lmm-doctor-cooled-toggle").props.onClick();
+      tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+      const cooledList = findNodeByTestId(tree, "lmm-doctor-cooled-list");
+      assert.ok(cooledList, "Clicking toggle must expand cooled drawer");
+      const cooledText = collectText(cooledList);
+      assert.ok(cooledText.includes("近重复簇"));
+      assert.ok(cooledText.includes("失效路径"));
+      assert.ok(cooledText.includes("自动整理跳过"));
+      assert.ok(cooledText.includes("手动忽略"));
+      assert.ok(cooledText.includes("Reviewed and kept distinct"));
+      assert.ok(cooledText.includes("Snoozed from Web Manager"));
+      assert.ok(cooledText.includes("Strict TypeScript checks A"));
+      assert.ok(cooledText.includes("Legacy deploy path note"));
+      assert.ok(findNodeByTestId(tree, `lmm-cooled-jump-${dupA.id}`));
+      assert.ok(findNodeByTestId(tree, `lmm-cooled-jump-${dupB.id}`));
+      assert.ok(findNodeByTestId(tree, `lmm-cooled-jump-${deadMem.id}`));
+
+      // Verify EN i18n renders cleanly for the same cooled state (before restoring)
+      const enHarness = createReactTestHarness();
+      const { mod: enMod } = loadManagerClientModule(enHarness.ReactStub, {
+        fetchImpl: controlledFetch as typeof globalThis.fetch,
+        language: "en-US",
+      });
+      try {
+        let enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        await flushMicrotasks();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        findNodeByTestId(enTree, "lmm-tab-doctor").props.onClick();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        await flushMicrotasks();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        assert.equal(collectText(findNodeByTestId(enTree, "lmm-doctor-cooled-pill")), "2 cooled");
+        assert.ok(
+          collectText(findNodeByTestId(enTree, "lmm-doctor-cooled-toggle")).includes(
+            "Under Review Cooldown (2)",
+          ),
+        );
+        findNodeByTestId(enTree, "lmm-doctor-cooled-toggle").props.onClick();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        const enCooledText = collectText(findNodeByTestId(enTree, "lmm-doctor-cooled-list"));
+        assert.ok(enCooledText.includes("Auto-skipped"));
+        assert.ok(enCooledText.includes("Manual snooze"));
+        assert.ok(enCooledText.includes("Restore"));
+      } finally {
+        enHarness.unmount();
+      }
+
+      // Click Restore on the dead_path entry -> restores it back to active Doctor section!
+      const restoreDeadBtn = findNodeByTestId(tree, "lmm-cooled-restore-1");
+      assert.ok(restoreDeadBtn);
+      assert.equal(collectText(restoreDeadBtn), "解除冷却");
+      restoreDeadBtn.props.onClick();
+      tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+
+      assert.ok(collectText(findNodeByTestId(tree, "lmm-notice")).includes("已解除冷却"));
+      assert.equal(collectText(findNodeByTestId(tree, "lmm-doctor-cooled-pill")), "已冷却 1 项");
+      assert.ok(
+        findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0"),
+        "Restored dead-path candidate must reappear in active Doctor section",
+      );
+
+      // Same-tab click guard: hold in-flight Logs fetch, re-click Logs tab, release -> data MUST still land!
+      holdLogsOnce = true;
+      const beforeCount = recentFetchCount;
+      findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
+      tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+      await flushMicrotasks(2);
+      assert.ok(releaseLogsFetch, "Logs request should be in-flight");
+      assert.equal(recentFetchCount, beforeCount + 1);
+
+      // Re-click the already-selected Logs tab -> MUST be a no-op (does not invalidate in-flight fetch)
+      findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
+      tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+      assert.equal(recentFetchCount, beforeCount + 1, "Same-tab click must not trigger duplicate fetch");
+
+      (releaseLogsFetch as (() => void) | null)?.();
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(zhMod.MemoryManagerPage);
+      const writesText = collectText(findNodeByTestId(tree, "lmm-recent-writes-list"));
+      assert.ok(
+        writesText.includes("Legacy deploy path note"),
+        "In-flight Logs response must render cleanly after same-tab click",
+      );
+    } finally {
+      zhHarness.unmount();
+      host.dispose();
+      await srv.close();
+      store.close();
+    }
+  });
+
+  it("Auditor F4 regression: retains Doctor cooldown refresh across rapid tab navigation without cross-tab notice/error leaks or stuck busy state", async () => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const hostHarness = createMockManagerContext({ hostShape: "dsh-cordis-proxy", useCordisInject: true });
+    const host = apply(hostHarness.ctx, { baseUrl: srv.url, consolidatorStatePath: null });
+    const reactHarness = createReactTestHarness();
+
+    try {
+      const missingPath = path.join(
+        os.homedir(),
+        ".litemem-nonexistent-f4-rapid-nav",
+        "check.sh",
+      );
+      await store.create({
+        kind: "fact",
+        scope: "global",
+        title: "F4 Rapid Nav Dead Path",
+        content: `Run ${missingPath} for verification.`,
+        force: true,
+      });
+
+      let holdCooldownMode: "none" | "hold-pass" | "hold-502" = "none";
+      let releaseCooldownReq: (() => void) | null = null;
+      let doctorFetchCount = 0;
+
+      const controlledFetch = async (
+        input: string | URL | Request,
+        init?: RequestInit,
+      ): Promise<Response> => {
+        const urlStr =
+          typeof input === "string" ? input : input instanceof Request ? input.url : input.toString();
+        const parsed = new URL(urlStr, "http://127.0.0.1:3000");
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (parsed.pathname === MANAGER_DOCTOR_PATH && method === "GET") {
+          doctorFetchCount++;
+        }
+
+        if (
+          parsed.pathname === MANAGER_DOCTOR_COOLDOWNS_PATH &&
+          (method === "POST" || method === "DELETE") &&
+          holdCooldownMode !== "none"
+        ) {
+          const mode = holdCooldownMode;
+          holdCooldownMode = "none";
+          await new Promise<void>((resolve) => {
+            releaseCooldownReq = resolve;
+          });
+          if (mode === "hold-502") {
+            return new Response(
+              JSON.stringify({ ok: false, error: "UPSTREAM_UNAVAILABLE", message: "Simulated F4 502" }),
+              { status: 502, headers: { "content-type": "application/json" } },
+            );
+          }
+        }
+
+        const route = hostHarness.routes.get(parsed.pathname);
+        assert.ok(route, `Unexpected fetch to unregistered route: ${parsed.pathname}`);
+        return route.fetch(new Request(parsed.toString(), init));
+      };
+
+      const { mod } = loadManagerClientModule(reactHarness.ReactStub, {
+        fetchImpl: controlledFetch as typeof globalThis.fetch,
+        language: "zh-CN",
+      });
+      const Page = mod.MemoryManagerPage;
+
+      // Initial mount -> open Doctor tab
+      let tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      assert.ok(findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0"));
+
+      // Case 1: Snooze 30d -> switch to Logs while POST is pending -> POST resolves while on Logs
+      // -> NO notice/error leaks onto Logs -> switch back to Doctor -> fresh GET /doctor renders snoozed state
+      holdCooldownMode = "hold-pass";
+      releaseCooldownReq = null;
+      findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks(2);
+      assert.ok(releaseCooldownReq, "POST /doctor/cooldowns must be in-flight");
+
+      findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      (releaseCooldownReq as (() => void) | null)?.();
+      releaseCooldownReq = null;
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      assert.equal(findNodeByTestId(tree, "lmm-notice"), null, "Must not leak Doctor notice onto Logs tab");
+      assert.equal(findNodeByTestId(tree, "lmm-error"), null, "Must not leak Doctor error onto Logs tab");
+
+      const docCountBeforeReturn = doctorFetchCount;
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      assert.ok(doctorFetchCount > docCountBeforeReturn, "Returning to Doctor must fetch fresh GET /doctor");
+      assert.equal(
+        findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0"),
+        null,
+        "Snoozed candidate must not reappear as stale pre-mutation state",
+      );
+      assert.equal(collectText(findNodeByTestId(tree, "lmm-doctor-cooled-pill")), "已冷却 1 项");
+
+      // Case 2: Expand cooled drawer -> click Restore -> switch to Logs -> switch BACK to Doctor BEFORE DELETE resolves
+      // (return-to-Doctor GET /doctor fetches stale pre-mutation state) -> DELETE resolves -> Doctor MUST reload fresh restored state!
+      findNodeByTestId(tree, "lmm-doctor-cooled-toggle").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      const restoreBtn = findNodeByTestId(tree, "lmm-cooled-restore-0");
+      assert.ok(restoreBtn);
+      assert.equal(restoreBtn.props.disabled, false, "Busy state must not be stuck after tab switch");
+
+      holdCooldownMode = "hold-pass";
+      releaseCooldownReq = null;
+      restoreBtn.props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks(2);
+      assert.ok(releaseCooldownReq, "DELETE /doctor/cooldowns must be in-flight");
+
+      // Leave Doctor -> Logs -> return to Doctor BEFORE DELETE resolves
+      findNodeByTestId(tree, "lmm-tab-logs").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      // Still pre-mutation stale state because DELETE hasn't resolved yet
+      assert.equal(collectText(findNodeByTestId(tree, "lmm-doctor-cooled-pill")), "已冷却 1 项");
+
+      // Now DELETE resolves while back on Doctor -> MUST trigger post-mutation reload & clear stale view!
+      (releaseCooldownReq as (() => void) | null)?.();
+      releaseCooldownReq = null;
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      assert.equal(findNodeByTestId(tree, "lmm-doctor-cooled-pill"), null, "Post-mutation Doctor reload must clear cooled pill");
+      const restoredSnoozeBtn = findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0");
+      assert.ok(restoredSnoozeBtn, "Restored candidate must immediately reappear on Doctor tab");
+      assert.equal(restoredSnoozeBtn.props.disabled, false, "Busy state must clear cleanly after completion");
+
+      // Case 3: Trigger Snooze 30d -> switch to Active tab -> POST fails (502) -> NO error leaks onto Active tab
+      holdCooldownMode = "hold-502";
+      releaseCooldownReq = null;
+      restoredSnoozeBtn.props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks(2);
+      assert.ok(releaseCooldownReq, "Failing POST /doctor/cooldowns must be in-flight");
+
+      findNodeByTestId(tree, "lmm-tab-active").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      (releaseCooldownReq as (() => void) | null)?.();
+      releaseCooldownReq = null;
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+
+      assert.equal(findNodeByTestId(tree, "lmm-error"), null, "Failed Doctor mutation must not leak error onto Active tab");
+      findNodeByTestId(tree, "lmm-tab-doctor").props.onClick();
+      tree = reactHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = reactHarness.renderTree(Page);
+      const snoozeAfterFail = findNodeByTestId(tree, "lmm-doctor-snooze-dead-path-0");
+      assert.ok(snoozeAfterFail);
+      assert.equal(snoozeAfterFail.props.disabled, false, "Busy state must not be stuck after off-tab failure");
     } finally {
       reactHarness.unmount();
       host.dispose();

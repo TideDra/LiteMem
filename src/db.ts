@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS memories (
@@ -66,6 +66,18 @@ CREATE INDEX IF NOT EXISTS idx_memory_revisions_memory_id
 
 CREATE INDEX IF NOT EXISTS idx_memory_revisions_source_session
   ON memory_revisions (source_session, rev_id DESC);
+
+CREATE TABLE IF NOT EXISTS doctor_cooldowns (
+  fingerprint TEXT PRIMARY KEY,
+  category TEXT NOT NULL CHECK (category IN ('near_duplicate', 'skill_promotion', 'dead_path', 'cold_stale_fact')),
+  source TEXT NOT NULL CHECK (source IN ('consolidator', 'manual')),
+  reason TEXT,
+  reviewed_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_doctor_cooldowns_expires_at
+  ON doctor_cooldowns (expires_at);
 `;
 
 function migrateV1ToV2(db: DatabaseSync): void {
@@ -173,6 +185,34 @@ function migrateV2ToV3(db: DatabaseSync): void {
   });
 }
 
+function migrateV3ToV4(db: DatabaseSync): void {
+  withTransaction(db, () => {
+    // Re-check user_version inside BEGIN IMMEDIATE for cross-process idempotency.
+    const uvRow = db.prepare("PRAGMA user_version").get() as
+      | { user_version?: number }
+      | undefined;
+    if (Number(uvRow?.user_version ?? 0) >= 4) {
+      return;
+    }
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS doctor_cooldowns (
+        fingerprint TEXT PRIMARY KEY,
+        category TEXT NOT NULL CHECK (category IN ('near_duplicate', 'skill_promotion', 'dead_path', 'cold_stale_fact')),
+        source TEXT NOT NULL CHECK (source IN ('consolidator', 'manual')),
+        reason TEXT,
+        reviewed_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_doctor_cooldowns_expires_at
+        ON doctor_cooldowns (expires_at);
+    `);
+
+    db.exec("PRAGMA user_version = 4;");
+  });
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ":memory:" && !dbPath.startsWith("file:")) {
     const dir = path.dirname(path.resolve(dbPath));
@@ -209,6 +249,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
     }
     if (currentVersion < 3) {
       migrateV2ToV3(db);
+    }
+    if (currentVersion < 4) {
+      migrateV3ToV4(db);
     }
     db.exec(SCHEMA_SQL);
   }

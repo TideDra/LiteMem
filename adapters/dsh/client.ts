@@ -2,14 +2,18 @@ import type {
   BootstrapResponse,
   CreateParams,
   CreateResponse,
+  DeleteDoctorCooldownsResponse,
   DeleteParams,
   DeleteResponse,
+  DoctorCooldownRecord,
   DoctorParams,
   DoctorReport,
   GetMemoryResponse,
   HealthResponse,
   ListSessionRevisionsResponse,
   RecallResponse,
+  RecordDoctorCooldownInput,
+  RecordDoctorCooldownsResponse,
   RestoreResponse,
   SearchParams,
   SearchResponse,
@@ -359,6 +363,54 @@ export class LiteMemClient {
       undefined,
       { signal },
     );
+  }
+
+  async recordDoctorCooldowns(
+    items: readonly RecordDoctorCooldownInput[],
+    signalOrOptions?: AbortSignal | LiteMemRequestOptions,
+  ): Promise<RecordDoctorCooldownsResponse> {
+    if (!Array.isArray(items) || items.length === 0) {
+      return { recorded: 0, items: [] };
+    }
+    const opts = normalizeRequestOptions(signalOrOptions);
+    let totalRecorded = 0;
+    const allItems: DoctorCooldownRecord[] = [];
+    for (let i = 0; i < items.length; i += 50) {
+      const chunk = items.slice(i, i + 50);
+      const res = await this.requestJson<RecordDoctorCooldownsResponse>(
+        "POST",
+        "/v1/doctor/cooldowns",
+        { items: chunk },
+        opts,
+      );
+      totalRecorded += Number(res?.recorded ?? 0);
+      if (Array.isArray(res?.items)) {
+        allItems.push(...res.items);
+      }
+    }
+    return { recorded: totalRecorded, items: allItems };
+  }
+
+  async deleteDoctorCooldowns(
+    fingerprints: readonly string[],
+    signalOrOptions?: AbortSignal | LiteMemRequestOptions,
+  ): Promise<DeleteDoctorCooldownsResponse> {
+    if (!Array.isArray(fingerprints) || fingerprints.length === 0) {
+      return { deleted: 0 };
+    }
+    const opts = normalizeRequestOptions(signalOrOptions);
+    let totalDeleted = 0;
+    for (let i = 0; i < fingerprints.length; i += 50) {
+      const chunk = fingerprints.slice(i, i + 50);
+      const res = await this.requestJson<DeleteDoctorCooldownsResponse>(
+        "DELETE",
+        "/v1/doctor/cooldowns",
+        { fingerprints: chunk },
+        opts,
+      );
+      totalDeleted += Number(res?.deleted ?? 0);
+    }
+    return { deleted: totalDeleted };
   }
 
   async restoreMemory(
