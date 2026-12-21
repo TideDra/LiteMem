@@ -6,12 +6,17 @@ import { describe, it } from "node:test";
 import { normalizeVector, type EmbeddingProvider } from "../../../src/embedding.ts";
 import { startHttpServer, type StartedServer } from "../../../src/server.ts";
 import { MemoryStore } from "../../../src/store.ts";
+import { WriterLeaseManager } from "../../../src/writer-lease.ts";
 import {
+  DEFAULT_CONSOLIDATE_TIMEOUT_MS,
   DEFAULT_CONSOLIDATOR_HISTORY_LIMIT,
+  DEFAULT_LITEMEM_DSH_CONFIG,
   formatConsolidatorSessionId,
   GlobalConsolidator,
   LiteMemClient,
   LiteMemDshAdapter,
+  MAX_CONSOLIDATE_TIMEOUT_MS,
+  resolveAdapterConfig,
   type ConsolidatorRunSummary,
   type ConsolidatorState,
   type DshAgentLike,
@@ -212,6 +217,9 @@ async function createTestHarness(options?: {
   maxClustersPerRun?: number;
   maxDeletesPerRun?: number;
   maxWritesPerRun?: number;
+  consolidateTimeoutMs?: number;
+  writerLeaseTtlMs?: number;
+  leaseManager?: WriterLeaseManager;
   allowAutoConsolidationInTests?: boolean;
 }): Promise<{
   dir: string;
@@ -231,7 +239,11 @@ async function createTestHarness(options?: {
     config: { dbPath, skillAssetsDir, consolidation: { usageFlushIntervalMs: 60_000 } },
     embeddingProvider: new DeterministicTagEmbedding(),
   });
-  const server = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+  const server = await startHttpServer(store, {
+    host: "127.0.0.1",
+    port: 0,
+    ...(options?.leaseManager ? { leaseManager: options.leaseManager } : {}),
+  });
   const host = new MockHost();
   const adapter = new LiteMemDshAdapter(host.ctx, {
     baseUrl: server.url,
@@ -255,6 +267,12 @@ async function createTestHarness(options?: {
       : {}),
     ...(options?.maxWritesPerRun !== undefined
       ? { consolidateMaxWritesPerRun: options.maxWritesPerRun }
+      : {}),
+    ...(options?.consolidateTimeoutMs !== undefined
+      ? { consolidateTimeoutMs: options.consolidateTimeoutMs }
+      : {}),
+    ...(options?.writerLeaseTtlMs !== undefined
+      ? { writerLeaseTtlMs: options.writerLeaseTtlMs }
       : {}),
     ...(options?.allowAutoConsolidationInTests !== undefined
       ? { allowAutoConsolidationInTests: options.allowAutoConsolidationInTests }
@@ -1465,6 +1483,240 @@ describe("Autonomous Background Global Consolidator, Guardrails, and Usage-Hit W
       await server.close();
       store.close();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("10. Widens DEFAULT_CONSOLIDATE_TIMEOUT_MS to 180_000 and resolves consolidateTimeoutMs / LITEMEM_CONSOLIDATE_TIMEOUT_MS cleanly", () => {
+    assert.equal(DEFAULT_CONSOLIDATE_TIMEOUT_MS, 180_000);
+    assert.equal(MAX_CONSOLIDATE_TIMEOUT_MS, 600_000);
+    assert.equal(DEFAULT_LITEMEM_DSH_CONFIG.consolidateTimeoutMs, 180_000);
+
+    // Default when neither input nor env is set
+    assert.equal(resolveAdapterConfig({}, {}).consolidateTimeoutMs, 180_000);
+
+    // Honors LITEMEM_CONSOLIDATE_TIMEOUT_MS env var
+    assert.equal(
+      resolveAdapterConfig({}, { LITEMEM_CONSOLIDATE_TIMEOUT_MS: "240000" }).consolidateTimeoutMs,
+      240_000,
+    );
+    assert.equal(
+      resolveAdapterConfig({}, { LITEMEM_CONSOLIDATE_TIMEOUT_MS: " 90000 " }).consolidateTimeoutMs,
+      90_000,
+    );
+
+    // Explicit input.consolidateTimeoutMs takes precedence over env var
+    assert.equal(
+      resolveAdapterConfig(
+        { consolidateTimeoutMs: 120_000 },
+        { LITEMEM_CONSOLIDATE_TIMEOUT_MS: "240000" },
+      ).consolidateTimeoutMs,
+      120_000,
+    );
+
+    // Ignores invalid env values (falls back to default 180_000)
+    for (const invalid of ["not-a-number", "", "   ", "0", "-5000", "NaN", "Infinity"]) {
+      assert.equal(
+        resolveAdapterConfig({}, { LITEMEM_CONSOLIDATE_TIMEOUT_MS: invalid }).consolidateTimeoutMs,
+        180_000,
+        `Invalid LITEMEM_CONSOLIDATE_TIMEOUT_MS=${JSON.stringify(invalid)} must be ignored`,
+      );
+    }
+
+    // Ignores invalid input values and falls back to valid env or default
+    assert.equal(
+      resolveAdapterConfig(
+        { consolidateTimeoutMs: 0 },
+        { LITEMEM_CONSOLIDATE_TIMEOUT_MS: "150000" },
+      ).consolidateTimeoutMs,
+      150_000,
+    );
+    assert.equal(
+      resolveAdapterConfig({ consolidateTimeoutMs: -100 }, {}).consolidateTimeoutMs,
+      180_000,
+    );
+    assert.equal(
+      resolveAdapterConfig({ consolidateTimeoutMs: Number.NaN }, {}).consolidateTimeoutMs,
+      180_000,
+    );
+
+    // Safely clamps excessively large values to MAX_CONSOLIDATE_TIMEOUT_MS (600_000)
+    assert.equal(
+      resolveAdapterConfig({}, { LITEMEM_CONSOLIDATE_TIMEOUT_MS: "999999999" }).consolidateTimeoutMs,
+      600_000,
+    );
+    assert.equal(
+      resolveAdapterConfig({ consolidateTimeoutMs: 900_000 }, {}).consolidateTimeoutMs,
+      600_000,
+    );
+  });
+
+  it("11. Wires consolidateTimeoutMs into GlobalConsolidator, renews writer lease at <= ttl/3 across multi-TTL runs, and cleans up on timeout & abortActive", async () => {
+    const leaseManager = new WriterLeaseManager({ minTtlMs: 30 });
+    const h = await createTestHarness({
+      consolidateTimeoutMs: 90,
+      writerLeaseTtlMs: 90,
+      leaseManager,
+    });
+    try {
+      // Seed near-duplicates so doctor triggers LLM consolidation
+      const m1 = await h.store.create({
+        kind: "experience",
+        scope: "global",
+        title: "Timeout wiring dup 1 [DUP_1]",
+        content: "Timeout test body 1 [DUP_1].",
+        force: true,
+      });
+      await h.store.create({
+        kind: "experience",
+        scope: "global",
+        title: "Timeout wiring dup 2 [DUP_2]",
+        content: "Timeout test body 2 [DUP_2].",
+        force: true,
+      });
+
+      // Part A: Adapter forwards consolidateTimeoutMs=90ms -> stalls time out cleanly & release writer lease
+      h.host.llmHandler = (options) =>
+        (async function* () {
+          await new Promise<void>((resolve) => {
+            if (options.signal?.aborted) {
+              resolve();
+              return;
+            }
+            const t = setTimeout(resolve, 5_000);
+            options.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          yield { type: "finish", reason: { kind: "aborted" } };
+        })();
+
+      const timedOut = await h.adapter.runConsolidationNow({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(timedOut.status, "error");
+      assert.match(timedOut.error ?? "", /timed out after 90ms/);
+      assert.equal(leaseManager.status().held, false, "Writer lease must be released in finally after timeout");
+
+      // Part B: Multi-TTL run (220ms > 2 * 90ms TTL) stays alive via heartbeat at <= ttl/3 (30ms)
+      let renewCount = 0;
+      const origRenew = h.adapter.client.renewWriterLease.bind(h.adapter.client);
+      h.adapter.client.renewWriterLease = async (token, ttlMs, signal) => {
+        renewCount++;
+        return origRenew(token, ttlMs, signal);
+      };
+
+      const consolidator = new GlobalConsolidator({
+        client: h.adapter.client,
+        statePath: null,
+        enableAutoConsolidation: true,
+        minIntervalMs: 24 * 3_600_000,
+        weeklyIntervalMs: 7 * 24 * 3_600_000,
+        writeThreshold: 20,
+        maxClustersPerRun: 5,
+        maxDeletesPerRun: 3,
+        maxWritesPerRun: 10,
+        timeoutMs: 2_000,
+        writerLeaseTtlMs: 90,
+      });
+
+      let round = 0;
+      h.host.llmHandler = () => {
+        round++;
+        if (round === 1) {
+          return (async function* () {
+            // Wait > 2x leaseTtlMs (220ms > 180ms) before issuing write tool call
+            await new Promise((r) => setTimeout(r, 220));
+            yield {
+              type: "block-end",
+              index: 0,
+              block: {
+                type: "tool-call",
+                id: "call_after_renewals",
+                name: "memory_update",
+                arguments: JSON.stringify({
+                  id: m1.memory!.id,
+                  content: "Updated after multi-TTL heartbeat renewals [DUP_1].",
+                  expected_updated_at: m1.memory!.updated_at,
+                }),
+              },
+            };
+            yield { type: "finish", reason: { kind: "tool-calls" } };
+          })();
+        }
+        return makeStopTurn("Completed after multi-TTL writer lease renewals.");
+      };
+
+      const multiTtlRes = await consolidator.run({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      assert.equal(multiTtlRes.status, "completed");
+      assert.ok(
+        renewCount >= 4,
+        `Expected >= 4 heartbeat renewals at <= ttl/3 (30ms) over 220ms, got ${renewCount}`,
+      );
+      assert.equal(leaseManager.status().held, false, "Writer lease must be released after completion");
+
+      // Part C: abortActive() cancels cleanly, stops heartbeats, and releases writer lease immediately
+      let renewAfterAbort = false;
+      let abortedAt = 0;
+      h.adapter.client.renewWriterLease = async (token, ttlMs, signal) => {
+        if (abortedAt > 0 && Date.now() - abortedAt > 40) {
+          renewAfterAbort = true;
+        }
+        return origRenew(token, ttlMs, signal);
+      };
+
+      let streamStarted!: () => void;
+      const streamStartedPromise = new Promise<void>((resolve) => {
+        streamStarted = resolve;
+      });
+      h.host.llmHandler = (options) =>
+        (async function* () {
+          streamStarted();
+          await new Promise<void>((resolve) => {
+            if (options.signal?.aborted) {
+              resolve();
+              return;
+            }
+            const t = setTimeout(resolve, 5_000);
+            options.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(t);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          yield { type: "finish", reason: { kind: "aborted" } };
+        })();
+
+      const abortRunPromise = consolidator.run({
+        llm: h.host.llm,
+        route: { provider: "openai", model: "gpt-6.3-astra" },
+        trigger: "manual",
+      });
+      await streamStartedPromise;
+      assert.equal(leaseManager.status().held, true);
+      abortedAt = Date.now();
+      consolidator.abortActive("Test teardown abort");
+      const abortRes = await abortRunPromise;
+      assert.equal(abortRes.status, "error");
+      assert.equal(leaseManager.status().held, false, "Writer lease must be released immediately on abortActive()");
+      await new Promise((r) => setTimeout(r, 90));
+      assert.equal(renewAfterAbort, false, "Heartbeat timer must be cleared after abortActive()");
+    } finally {
+      await h.cleanup();
+      leaseManager.dispose();
     }
   });
 });

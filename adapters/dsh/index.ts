@@ -37,6 +37,7 @@ export {
   DEFAULT_CONSOLIDATOR_HISTORY_LIMIT,
   formatConsolidatorSessionId,
   GlobalConsolidator,
+  MAX_CONSOLIDATE_TIMEOUT_MS,
   resolveDefaultConsolidatorStatePath,
   selectConsolidationWorkItems,
   type ConsolidationWorkItem,

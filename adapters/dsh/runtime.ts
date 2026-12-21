@@ -12,9 +12,11 @@ import {
   DEFAULT_CONSOLIDATE_MAX_DELETES_PER_RUN,
   DEFAULT_CONSOLIDATE_MAX_WRITES_PER_RUN,
   DEFAULT_CONSOLIDATE_MIN_INTERVAL_MS,
+  DEFAULT_CONSOLIDATE_TIMEOUT_MS,
   DEFAULT_CONSOLIDATE_WEEKLY_INTERVAL_MS,
   DEFAULT_CONSOLIDATE_WRITE_THRESHOLD,
   GlobalConsolidator,
+  MAX_CONSOLIDATE_TIMEOUT_MS,
   resolveDefaultConsolidatorStatePath,
 } from "./consolidator.ts";
 import {
@@ -156,6 +158,7 @@ export const DEFAULT_LITEMEM_DSH_CONFIG: LiteMemDshConfig = {
   consolidateMaxClustersPerRun: DEFAULT_CONSOLIDATE_MAX_CLUSTERS_PER_RUN,
   consolidateMaxDeletesPerRun: DEFAULT_CONSOLIDATE_MAX_DELETES_PER_RUN,
   consolidateMaxWritesPerRun: DEFAULT_CONSOLIDATE_MAX_WRITES_PER_RUN,
+  consolidateTimeoutMs: DEFAULT_CONSOLIDATE_TIMEOUT_MS,
   allowAutoConsolidationInTests: false,
   now: () => Date.now(),
 };
@@ -268,6 +271,9 @@ export function resolveAdapterConfig(
   const envConsolidateMaxWrites = parsePositiveIntOption(
     env["LITEMEM_CONSOLIDATE_MAX_WRITES"],
   );
+  const envConsolidateTimeoutMs = parsePositiveIntOption(
+    env["LITEMEM_CONSOLIDATE_TIMEOUT_MS"],
+  );
   const resolvedSkillAssetsDir =
     input.skillAssetsDir !== undefined && input.skillAssetsDir.trim().length > 0
       ? input.skillAssetsDir.trim()
@@ -346,6 +352,12 @@ export function resolveAdapterConfig(
     parsePositiveIntOption(input.consolidateMaxWritesPerRun) ??
     envConsolidateMaxWrites ??
     DEFAULT_LITEMEM_DSH_CONFIG.consolidateMaxWritesPerRun;
+  const resolvedConsolidateTimeoutMs = Math.min(
+    MAX_CONSOLIDATE_TIMEOUT_MS,
+    parsePositiveIntOption(input.consolidateTimeoutMs) ??
+      envConsolidateTimeoutMs ??
+      DEFAULT_LITEMEM_DSH_CONFIG.consolidateTimeoutMs,
+  );
 
   const merged: LiteMemDshConfig = {
     ...DEFAULT_LITEMEM_DSH_CONFIG,
@@ -374,6 +386,7 @@ export function resolveAdapterConfig(
     consolidateMaxClustersPerRun: resolvedConsolidateMaxClusters,
     consolidateMaxDeletesPerRun: resolvedConsolidateMaxDeletes,
     consolidateMaxWritesPerRun: resolvedConsolidateMaxWrites,
+    consolidateTimeoutMs: resolvedConsolidateTimeoutMs,
     allowAutoConsolidationInTests: Boolean(input.allowAutoConsolidationInTests),
     // Always enforce Step 0 KV-Cache probe finding for Fork mode: never downgrade fork reasoning effort.
     forkReasoningPolicy: "inherit_main_effort",
@@ -696,6 +709,7 @@ export class LiteMemDshAdapter {
       maxClustersPerRun: this.config.consolidateMaxClustersPerRun,
       maxDeletesPerRun: this.config.consolidateMaxDeletesPerRun,
       maxWritesPerRun: this.config.consolidateMaxWritesPerRun,
+      timeoutMs: this.config.consolidateTimeoutMs,
       writerLeaseTtlMs: this.config.writerLeaseTtlMs,
       writerLeaseWaitMs: this.config.writerLeaseWaitMs,
       now: this.config.now,

@@ -552,6 +552,8 @@ export interface LiteMemDshConfig {
   consolidateMaxDeletesPerRun: number;
   /** Hard code-level cap on total write mutations per consolidation run. Default: 10 */
   consolidateMaxWritesPerRun: number;
+  /** Wall-clock timeout for a GlobalConsolidator LLM run in ms (env: `LITEMEM_CONSOLIDATE_TIMEOUT_MS`, capped at 600000). Default: 180000 */
+  consolidateTimeoutMs: number;
   /** Allow automatic background consolidation triggering inside Node test runner (for isolated scheduling tests). Default: false */
   allowAutoConsolidationInTests?: boolean;
   /** Clock function override (for deterministic tests). */

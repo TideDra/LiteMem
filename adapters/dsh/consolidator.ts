@@ -43,7 +43,8 @@ export const DEFAULT_CONSOLIDATE_MAX_CLUSTERS_PER_RUN = 5;
 export const DEFAULT_CONSOLIDATE_MAX_DELETES_PER_RUN = 3;
 export const DEFAULT_CONSOLIDATE_MAX_WRITES_PER_RUN = 10;
 export const DEFAULT_CONSOLIDATE_MAX_ROUNDS = 6;
-export const DEFAULT_CONSOLIDATE_TIMEOUT_MS = 60_000;
+export const DEFAULT_CONSOLIDATE_TIMEOUT_MS = 180_000;
+export const MAX_CONSOLIDATE_TIMEOUT_MS = 600_000;
 export const CONSOLIDATOR_PURPOSE = "litemem-consolidator";
 
 const MODEL_INFO_TIMEOUT_MS = 2_000;
@@ -831,19 +832,23 @@ export class GlobalConsolidator {
     let toolCallsExecuted = 0;
 
     try {
-      const renewIntervalMs = Math.max(25, Math.floor(leaseTtlMs / 2));
+      const renewIntervalMs = Math.max(10, Math.floor(leaseTtlMs / 3));
       renewTimer = setInterval(() => {
-        void this.opts.client.renewWriterLease(leaseToken, leaseTtlMs).catch((err) => {
-          if (
-            err instanceof LiteMemClientError &&
-            (err.code === "LEASE_NOT_FOUND" ||
-              err.code === "LEASE_EXPIRED" ||
-              err.statusCode === 404 ||
-              err.statusCode === 409)
-          ) {
-            markLeaseLost(err.message);
-          }
-        });
+        if (controller.signal.aborted) return;
+        void this.opts.client
+          .renewWriterLease(leaseToken, leaseTtlMs, controller.signal)
+          .catch((err) => {
+            if (controller.signal.aborted) return;
+            if (
+              err instanceof LiteMemClientError &&
+              (err.code === "LEASE_NOT_FOUND" ||
+                err.code === "LEASE_EXPIRED" ||
+                err.statusCode === 404 ||
+                err.statusCode === 409)
+            ) {
+              markLeaseLost(err.message);
+            }
+          });
       }, renewIntervalMs);
       renewTimer.unref?.();
 
@@ -885,7 +890,12 @@ export class GlobalConsolidator {
       }
 
       const maxRounds = this.opts.maxRounds ?? DEFAULT_CONSOLIDATE_MAX_ROUNDS;
-      const timeoutMs = this.opts.timeoutMs ?? DEFAULT_CONSOLIDATE_TIMEOUT_MS;
+      const timeoutMs =
+        typeof this.opts.timeoutMs === "number" &&
+        Number.isFinite(this.opts.timeoutMs) &&
+        this.opts.timeoutMs >= 1
+          ? Math.min(MAX_CONSOLIDATE_TIMEOUT_MS, Math.floor(this.opts.timeoutMs))
+          : DEFAULT_CONSOLIDATE_TIMEOUT_MS;
       const maxWritesPerRun = Math.max(1, Math.floor(this.opts.maxWritesPerRun));
       const maxDeletesPerRun = Math.max(0, Math.floor(this.opts.maxDeletesPerRun));
 
