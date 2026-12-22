@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { resolveConfig } from "../../../src/config.ts";
+import { resolveConfig, resolveDefaultSkillAssetsDir } from "../../../src/config.ts";
 import { startHttpServer, type StartedServer } from "../../../src/server.ts";
 import { MemoryStore } from "../../../src/store.ts";
 import {
@@ -1141,6 +1141,8 @@ describe("ParallelShadowSession Dynamic Context Budgeting & Two-Tier Self-Compac
       host.ctx,
       {
         baseUrl,
+        // This fixture checks the default prompt, independent of XDG and LiteMem overrides.
+        skillAssetsDir: resolveDefaultSkillAssetsDir({}),
         sidecarMode: "parallel_shadow",
         shadowMaxContextTokens: 6_000,
       },

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
-import { resolveConfig } from "../../../src/config.ts";
+import { resolveConfig, resolveDefaultSkillAssetsDir } from "../../../src/config.ts";
 import { startHttpServer, type StartedServer } from "../../../src/server.ts";
 import { MemoryStore } from "../../../src/store.ts";
 import {
@@ -635,6 +635,8 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
 
     const adapter = new LiteMemDshAdapter(host.ctx, {
       baseUrl,
+      // This fixture checks the default prompt, independent of XDG and LiteMem overrides.
+      skillAssetsDir: resolveDefaultSkillAssetsDir({}),
       readWatcherStepInterval: 2,
       writeThrottleUserTurns: 1,
       idleFlushMs: 0,
