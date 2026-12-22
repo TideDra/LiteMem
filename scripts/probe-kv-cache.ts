@@ -422,7 +422,7 @@ function buildRealisticSystemPrompt(probeRunId: string): string {
     '- Fork Read Watcher: permits ONLY `memory_search`; rejects every write tool and every host filesystem/shell tool.',
     '- Fork Write Extractor: permits `memory_search`, `memory_create`, `memory_update`, and `memory_delete`; rejects `trigger_memory_update` and all host development tools.',
     '',
-    '<litemem-bootstrap scope="repo:github.com/gongrui/LiteMem">',
+    '<litemem-bootstrap scope="repo:github.com/example/LiteMem">',
     '## Active Preferences (Global + Current Repo)',
   ];
 
@@ -458,7 +458,7 @@ function buildRealisticSystemPrompt(probeRunId: string): string {
   }
 
   sections.push('');
-  sections.push('## Repository Experience & Fact Title Map (repo:github.com/gongrui/LiteMem)');
+  sections.push('## Repository Experience & Fact Title Map (repo:github.com/example/LiteMem)');
   const mapEntries = [
     'mem_a01 | experience | Copilot CAPI Gemini Chat Completions requires reasoning_opaque + reasoning_text paired replay on assistant turns',
     'mem_a02 | experience | OpenAI Responses API with store=false requires include=["reasoning.encrypted_content"] for stateless multi-turn replay',
@@ -523,7 +523,7 @@ function buildRealisticSystemPrompt(probeRunId: string): string {
 }
 
 const USER_TURN_1 = [
-  'We are preparing Step 0 and Step 1 of LiteMem in `/home/gongrui/projects/LiteMem`.',
+  'We are preparing Step 0 and Step 1 of LiteMem in `/home/example/projects/LiteMem`.',
   'Below is a snapshot of our planned `tokenizeForFts` and `rrfMerge` pseudocode for review:',
   '```ts',
   'export function tokenizeForFts(input: string): string {',

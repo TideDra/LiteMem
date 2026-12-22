@@ -302,9 +302,9 @@ describe("Doctor SQLite v4 migration, self-invalidating fingerprints, and review
         force: true,
       });
 
-      // 3. Dead path candidate (under homeDir with 2 missing paths in reverse order to verify deterministic sort)
-      const missingZ = path.join(os.homedir(), ".litemem-nonexistent-dead-path-test", "missing-z-script.sh");
-      const missingA = path.join(os.homedir(), ".litemem-nonexistent-dead-path-test", "missing-a-script.sh");
+      // 3. Dead path candidate (under the configured skill directory with 2 missing paths in reverse order to verify deterministic sort)
+      const missingZ = path.join(store.config.skillAssetsDir, ".litemem-nonexistent-dead-path-test", "missing-z-script.sh");
+      const missingA = path.join(store.config.skillAssetsDir, ".litemem-nonexistent-dead-path-test", "missing-a-script.sh");
       const dp = await store.create({
         kind: "fact",
         scope: "global",

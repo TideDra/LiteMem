@@ -7,7 +7,7 @@ import type {
   UpdateParams,
 } from "./types.ts";
 
-export const LITEMEM_VERSION = "0.1.0";
+export const LITEMEM_VERSION = "0.1.0-alpha.1";
 export const DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26";
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS: ReadonlySet<string> = new Set([
   "2024-11-05",

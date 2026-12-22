@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '26'
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - name: Verify npx installation from a Git checkout
+        working-directory: ${{ runner.temp }}
+        env:
+          LITEMEM_URL: http://127.0.0.1:0
+        run: |
+          package="git+file://${GITHUB_WORKSPACE}#${GITHUB_SHA}"
+          npx --yes --offline "$package" stats --db :memory: --json
+          cd "$(mktemp -d)"
+          echo '{"dsh":{"profile":{"bundles":[]}}}' > package.json
+          npx --yes --offline "$package" setup --profile "$PWD" --with-manager
+          node --input-type=module -e 'import "@local/dsh-litemem-memory"; import "@local/dsh-litemem-manager";'
+      - name: Build and smoke-test the standalone executable
+        run: npm run build:binary

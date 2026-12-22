@@ -256,11 +256,11 @@ describe("DSH Scope Resolution (Canonical Local Paths)", () => {
     assert.equal(resolveRepoScope(symSub, opts), expectedScope);
     assert.equal(resolveRepoScope(symWt, opts), expectedScope);
 
-    // Verify real current repo without overriding tempDir
+    // Use the same persistent-workspace options for checkouts in a temporary CI directory.
     const realRepoRoot = toPosix(realpathSync(process.cwd()));
-    assert.equal(resolveRepoScope(process.cwd()), `repo:${realRepoRoot}`);
+    assert.equal(resolveRepoScope(process.cwd(), opts), `repo:${realRepoRoot}`);
     assert.equal(
-      resolveRepoScope(join(process.cwd(), "adapters", "dsh")),
+      resolveRepoScope(join(process.cwd(), "adapters", "dsh"), opts),
       `repo:${realRepoRoot}`,
     );
   });

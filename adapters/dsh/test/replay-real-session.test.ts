@@ -137,7 +137,9 @@ describe("Real Historical DSH Session Offline Replay (strictly read-only)", () =
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it("Replays a real ~/.dsh/sessions/ v4.jsonl.zstd trace through LiteMemDshAdapter without side effects", async () => {
+  it("Replays a real ~/.dsh/sessions/ v4.jsonl.zstd trace through LiteMemDshAdapter without side effects", {
+    skip: process.env.LITEMEM_TEST_REAL_DSH !== "1" && "Opt in with npm run test:integration",
+  }, async () => {
     const sessionFile = findRealHistoricalSessionFile();
     assert.ok(sessionFile, "Expected at least one persisted ~/.dsh/sessions/**/session.v4.jsonl.zstd file");
 

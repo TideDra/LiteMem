@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="title">
+  <title id="title">LiteMem — Simple, General, Precise</title>
+  <defs>
+    <linearGradient id="night" x2="1" y2=".4">
+      <stop stop-color="#0b1126"/><stop offset="1" stop-color="#132841"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#23dcca" stop-opacity=".34"/><stop offset="1" stop-color="#23dcca" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mint" x2="1" y2=".6">
+      <stop stop-color="#ceffef"/><stop offset="1" stop-color="#43eed2"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="16" cy="16" r="1.3" fill="#aaccee" opacity=".22"/>
+    </pattern>
+    <path id="layer" d="M-150 0 Q-160 -6 -150 -12 L-10 -78 Q0 -83 10 -78 L150 -12 Q160 -6 150 0 L10 66 Q0 71 -10 66Z"/>
+    <path id="line" d="M-360 -130 L-100 0 -360 130 M360 -130 L100 0 360 130"/>
+  </defs>
+  <rect width="1200" height="300" rx="24" fill="url(#night)"/>
+  <rect x="560" width="620" height="300" fill="url(#grid)"/>
+  <g transform="translate(888 156)">
+    <ellipse rx="310" ry="235" fill="url(#halo)"/>
+    <g fill="none" stroke="#65dcd7" stroke-width="1.5" opacity=".28">
+      <use xlink:href="#line" y="-52"/><use xlink:href="#line"/><use xlink:href="#line" y="52"/>
+    </g>
+    <g fill="#76f5dc">
+      <circle cx="-220" cy="8" r="4"/><circle cx="230" cy="65" r="4"/><circle cx="190" cy="-97" r="4"/>
+    </g>
+    <g stroke-width="2">
+      <use xlink:href="#layer" y="52" fill="#304488" stroke="#8693ff"/>
+      <use xlink:href="#layer" fill="#126789" stroke="#65cdff"/>
+      <use xlink:href="#layer" y="-52" fill="url(#mint)" stroke="#c5fff0"/>
+    </g>
+    <path fill="#10354b" d="M0 -101 Q6 -65 72 -58 Q6 -51 0 -15 Q-6 -51 -72 -58 Q-6 -65 0 -101"/>
+  </g>
+  <g font-family="Inter, Arial, sans-serif">
+    <text x="80" y="157" font-size="110" font-weight="bold" letter-spacing="-5" fill="#f5faff">Lite<tspan fill="#78f5d7">Mem</tspan></text>
+    <text x="86" y="220" font-size="36" letter-spacing="1" fill="#d9e5f8">Simple, General, Precise</text>
+  </g>
+</svg>

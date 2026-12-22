@@ -3341,7 +3341,9 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
     }
   });
 
-  it("computes deterministic zero-LLM doctor() report covering near-dups, skill promotion/absorption, dead-path filtering, and 90-day cold stale facts", async () => {
+  it("computes deterministic zero-LLM doctor() report covering near-dups, skill promotion/absorption, dead-path filtering, and 90-day cold stale facts", async (t) => {
+    // Doctor ignores paths under /tmp, even when a sandbox puts HOME there.
+    t.mock.method(os, "homedir", () => "/home/litemem-test");
     const { dir, dbPath } = makeTempDbPath();
     const skillAssetsDir = path.join(dir, "skill-assets");
     fs.mkdirSync(skillAssetsDir, { recursive: true });
@@ -3499,7 +3501,7 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
           `Ignore valid ${existingAsset}, URL https://example.com/home/user/nope.ts, ` +
           `tmp /tmp/scratch-nope.log, placeholder ~/.local/share/litemem/skill-assets/<skill-slug>/run.py, ` +
           `placeholder2 /home/alice/<project>/main.ts, glob /home/alice/logs/*.log, ` +
-          `remote /mnt/gnet/unmounted-dataset/file.bin, and route /v1/recall.`,
+          `remote /mnt/example-remote/unmounted-dataset/file.bin, and route /v1/recall.`,
         force: true,
       });
       // Preference citing missing path MUST NOT be flagged as dead_path_candidate

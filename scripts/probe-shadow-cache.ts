@@ -1014,7 +1014,7 @@ function buildMainSystemPrompt(trialSalt: string): string {
     '- Never modify live `~/.dsh/profiles/web/` or running host services during probes or tests.',
     '- Keep replies concise and strictly adhere to output-format instructions when asked for brief answers or JSON.',
     '',
-    '<litemem-bootstrap scope="repo:github.com/gongrui/LiteMem">',
+    '<litemem-bootstrap scope="repo:github.com/example/LiteMem">',
     '## Active Preferences (Global + Current Repo)',
     '- [pref_01] **SQLite WAL atomicity**: Always update `memories`, `memories_fts`, `memory_embeddings`, in-memory `Float32Array` cache, and `memory_revisions` inside one atomic transaction.',
     '- [pref_02] **Node 26 native TypeScript**: Keep `erasableSyntaxOnly`, `verbatimModuleSyntax`, `strict`, and `noUncheckedIndexedAccess` clean with zero runtime dependencies.',
@@ -1027,7 +1027,7 @@ function buildMainSystemPrompt(trialSalt: string): string {
     '- [pref_09] **Process-group hygiene**: Clean up spawned processes by process group so no orphan workers survive test exit.',
     '- [pref_10] **Independent audit discipline**: Verify claims with reproducible automated artifacts, raw wire digests, and clean `tsc --noEmit`.',
     '',
-    '## Repository Experience & Fact Title Map (repo:github.com/gongrui/LiteMem)',
+    '## Repository Experience & Fact Title Map (repo:github.com/example/LiteMem)',
     '- mem_a01 | experience | Gemini Chat Completions CAPI requires paired reasoning_opaque + reasoning_text replay on assistant turns',
     '- mem_a02 | experience | OpenAI Responses API with store=false requires include=["reasoning.encrypted_content"] for stateless replay',
     '- mem_a03 | fact       | Local copilot-api proxy listens on http://localhost:4141/v1 serving /chat/completions and /responses',
@@ -1154,7 +1154,7 @@ function buildShadowW1UserPrompt(
   mainS1AssistantContent: string,
 ): string {
   const sections: string[] = [
-    `<main-session-transcript-bootstrap scope="repo:github.com/gongrui/LiteMem" salt="${trialSalt.slice(0, 8)}">`,
+    `<main-session-transcript-bootstrap scope="repo:github.com/example/LiteMem" salt="${trialSalt.slice(0, 8)}">`,
     'Below is the complete verbatim transcript of the Main DSH coding session through Main S1.',
     '',
   ];
@@ -1194,8 +1194,8 @@ function buildShadowW1UserPrompt(
   sections.push('</main-session-transcript-bootstrap>');
   sections.push('');
   sections.push('[WATCH] Cycle 1 — Read Watcher Pass (2-Round Budget)');
-  sections.push('Scope: repo:github.com/gongrui/LiteMem');
-  sections.push('1. Round 1 (NOW): You MUST call `memory_search` with `queries: ["extractCompletePairedPrefix tool pairing", "optimistic lock expected_updated_at"]` and `scope: "repo:github.com/gongrui/LiteMem"` to check whether any non-surfaced memories should be recalled for the Main session.');
+  sections.push('Scope: repo:github.com/example/LiteMem');
+  sections.push('1. Round 1 (NOW): You MUST call `memory_search` with `queries: ["extractCompletePairedPrefix tool pairing", "optimistic lock expected_updated_at"]` and `scope: "repo:github.com/example/LiteMem"` to check whether any non-surfaced memories should be recalled for the Main session.');
   sections.push('2. Round 2 (after receiving `memory_search` results): Do NOT call any further tools. Reply ONLY with compact JSON `{"selected_ids":["mem_probe_002"]}` or `{"selected_ids":[]}` based on the returned tool output.');
 
   return sections.join('\n');
@@ -1215,8 +1215,8 @@ function buildShadowW2UserPrompt(
     '</main-session-transcript-delta>',
     '',
     '[WATCH] Cycle 2 — Read Watcher Pass (2-Round Budget)',
-    'Scope: repo:github.com/gongrui/LiteMem',
-    '1. Round 1 (NOW): You MUST call `memory_search` with `queries: ["proxy benchmark concurrency 403", "embedding string array fallback"]` and `scope: "repo:github.com/gongrui/LiteMem"` to check existing memories relevant to this delta.',
+    'Scope: repo:github.com/example/LiteMem',
+    '1. Round 1 (NOW): You MUST call `memory_search` with `queries: ["proxy benchmark concurrency 403", "embedding string array fallback"]` and `scope: "repo:github.com/example/LiteMem"` to check existing memories relevant to this delta.',
     '2. Round 2 (after receiving `memory_search` results): Do NOT call any further tools. Reply ONLY with compact JSON `{"selected_ids":["mem_probe_001"]}` or `{"selected_ids":[]}` summarizing which returned IDs apply.',
   ].join('\n');
 }
@@ -1235,9 +1235,9 @@ function buildShadowW3UserPrompt(
     '</main-session-transcript-delta>',
     '',
     '[EXTRACT] Cycle 3 — Write Extractor Pass (2-Round Budget)',
-    'Scope: repo:github.com/gongrui/LiteMem',
+    'Scope: repo:github.com/example/LiteMem',
     'Trigger reason: turn_end_throttle',
-    '1. Round 1 (NOW): You MUST call `memory_search` with `queries: ["total_nano_aiu copilot-api.sqlite", "cached reads metered billing"]` (and/or `memory_create`) under `scope: "repo:github.com/gongrui/LiteMem"` to check/persist the new verified experience from Main S3 (reconciling metered `total_nano_aiu` in `copilot-api.sqlite` rather than ranking sidecars by uncached input tokens alone).',
+    '1. Round 1 (NOW): You MUST call `memory_search` with `queries: ["total_nano_aiu copilot-api.sqlite", "cached reads metered billing"]` (and/or `memory_create`) under `scope: "repo:github.com/example/LiteMem"` to check/persist the new verified experience from Main S3 (reconciling metered `total_nano_aiu` in `copilot-api.sqlite` rather than ranking sidecars by uncached input tokens alone).',
     '2. Round 2 (after receiving tool result(s)): Do NOT call any further tools. Reply with a concise 1-sentence acknowledgement confirming extraction status.',
   ].join('\n');
 }
@@ -1249,7 +1249,7 @@ function buildMockShadowToolResult(toolCall: ToolCallRef, step: StepId): string 
         status: 'created',
         id: 'mem_probe_new_004',
         kind: 'experience',
-        scope: 'repo:github.com/gongrui/LiteMem',
+        scope: 'repo:github.com/example/LiteMem',
         updated_at: '2026-12-17T04:15:00.000Z',
         note: 'Memory persisted successfully. Extraction is complete for this pass; do NOT call additional tools and reply with a concise 1-sentence acknowledgement.',
       },
@@ -1294,7 +1294,7 @@ function buildMockShadowToolResult(toolCall: ToolCallRef, step: StepId): string 
         {
           id: 'mem_probe_002',
           kind: 'experience',
-          scope: 'repo:github.com/gongrui/LiteMem',
+          scope: 'repo:github.com/example/LiteMem',
           title: 'SQLite WAL atomic deletion across memories, FTS5, embeddings, and revisions',
           applies_when: 'Updating, superseding, or soft-deleting active LiteMem rows',
           content:
@@ -1309,7 +1309,7 @@ function buildMockShadowToolResult(toolCall: ToolCallRef, step: StepId): string 
         {
           id: 'mem_probe_003',
           kind: 'experience',
-          scope: 'repo:github.com/gongrui/LiteMem',
+          scope: 'repo:github.com/example/LiteMem',
           title: 'Always verify metered total_nano_aiu in copilot-api.sqlite rather than uncached tokens alone',
           applies_when: 'Comparing prompt-cache architectures or sidecar billing on localhost:4141',
           content:

@@ -186,7 +186,9 @@ function findNodeByTestId(node: any, testId: string): any | null {
 }
 
 describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive + negative) & client.js render smoke", () => {
-  it("runs real Context + WebServer + HostConnectionService + manager plugin with 401/403 negative gates, 200 owner positive data, and live client.js smoke render", async () => {
+  it("runs real Context + WebServer + HostConnectionService + manager plugin with 401/403 negative gates, 200 owner positive data, and live client.js smoke render", {
+    skip: process.env.LITEMEM_TEST_REAL_DSH !== "1" && "Opt in with npm run test:integration",
+  }, async () => {
     const dshRoot = resolveInstalledDshRoot();
     assert.ok(
       dshRoot,
@@ -228,7 +230,7 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
     ).memory!;
 
     const missingE2ePath = path.join(
-      os.homedir(),
+      store.config.skillAssetsDir,
       ".litemem-nonexistent-e2e-dead-path-99999",
       "run.sh",
     );

@@ -333,10 +333,10 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
   it("1. Exports DSH Cordis plugin contract & registers all 5 unified tools in Node 26 ESM", async () => {
     assert.equal(plugin.name, "litemem-memory");
     assert.deepEqual([...plugin.inject], ["agents", "sessions", "tools", "llm"]);
-    assert.equal(canonicalizeGitRemoteUrl("git@github.com:gongrui/LiteMem.git"), "github.com/gongrui/LiteMem");
+    assert.equal(canonicalizeGitRemoteUrl("git@github.com:example/LiteMem.git"), "github.com/example/LiteMem");
     assert.equal(
-      canonicalizeGitRemoteUrl("https://user:secret@github.com/gongrui/LiteMem.git"),
-      "github.com/gongrui/LiteMem",
+      canonicalizeGitRemoteUrl("https://user:secret@github.com/example/LiteMem.git"),
+      "github.com/example/LiteMem",
     );
 
     const host = new FakeDshHost();
@@ -444,7 +444,7 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
     const baseRecord: MemoryRecord = {
       id: "mem_001",
       kind: "experience",
-      scope: "repo:github.com/gongrui/LiteMem",
+      scope: "repo:github.com/example/LiteMem",
       title: "SQLite WAL atomic cleanup",
       applies_when: "Changing memory status to superseded or deleted",
       content: "Delete FTS5 and embedding rows inside the exact same transaction.",

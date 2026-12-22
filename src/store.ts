@@ -602,7 +602,7 @@ function extractLocalDeadPaths(text: string, skillAssetsDir: string): string[] {
     if (!path.isAbsolute(expanded)) continue;
     const resolved = path.resolve(expanded);
 
-    // Exclude unmounted remote paths like /mnt/gnet/... when mount root is absent
+    // Exclude unmounted remote paths like /mnt/example-remote/... when mount root is absent
     const mntMatch = /^\/mnt\/([^/]+)/u.exec(resolved);
     if (mntMatch) {
       const mountRoot = `/mnt/${mntMatch[1]}`;

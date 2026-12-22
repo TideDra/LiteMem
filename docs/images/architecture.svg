@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="365" viewBox="0 0 1080 365" role="img" aria-labelledby="title desc">
+  <title id="title">How the DSH sidecar turns tool results into timely context</title>
+  <desc id="desc">The agent moves from user message through tool calls to later steps. Fast Recall checks the message. The Watcher uses tool results to select memories for later steps. The Extractor and Consolidator update a local SQLite database.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".5"><stop stop-color="#0b1126"/><stop offset="1" stop-color="#132841"/></linearGradient>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#74e9cd"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#a8b9fb"/></marker>
+  </defs>
+  <rect width="1080" height="365" rx="22" fill="url(#bg)"/>
+  <g font-family="Inter,Arial,sans-serif" font-size="20">
+    <g fill="#aac3e2" font-weight="bold" letter-spacing="1.6" font-size="16">
+      <text x="30" y="68">DSH</text><text x="30" y="90">AGENT</text>
+      <text x="30" y="199">SIDECAR</text><text x="30" y="306">STORE</text>
+    </g>
+    <g stroke="#a8b9fb" fill="#24355d">
+      <rect x="155" y="37" width="220" height="70" rx="12"/>
+      <rect x="452" y="37" width="220" height="70" rx="12"/>
+      <rect x="748" y="37" width="300" height="70" rx="12"/>
+    </g>
+    <g fill="#f3f7ff" text-anchor="middle" font-weight="bold">
+      <text x="265" y="79">User message</text><text x="562" y="79">Tool results</text><text x="898" y="79">Later steps in this turn</text>
+    </g>
+    <g stroke="#a8b9fb" stroke-width="2.5" marker-end="url(#b)" fill="none">
+      <path d="M375 72H448"/><path d="M672 72H744"/><path d="M226 107V156"/><path d="M562 107V156"/><path d="M898 107V156"/>
+    </g>
+    <g stroke="#50c7ba" fill="#103d46">
+      <rect x="155" y="160" width="220" height="66" rx="12"/>
+      <rect x="452" y="160" width="220" height="66" rx="12"/>
+      <rect x="748" y="160" width="300" height="66" rx="12"/>
+    </g>
+    <g fill="#a6ffea" text-anchor="middle" font-weight="bold">
+      <text x="265" y="200">Fast Recall</text><text x="562" y="200">Read Watcher</text>
+      <text x="898" y="188">Write Extractor</text><text x="898" y="213" font-size="17">+ Global Consolidator</text>
+    </g>
+    <g fill="none" stroke="#74e9cd" stroke-width="2.5" marker-end="url(#a)">
+      <path d="M375 193H401Q412 193 412 182V83"/>
+      <path d="M672 193H699Q710 193 710 182V83"/>
+      <path d="M265 272V230"/><path d="M562 272V230"/><path d="M898 226V268"/>
+    </g>
+    <rect x="155" y="272" width="893" height="59" rx="12" fill="#172944" stroke="#6183ac"/>
+    <text x="602" y="308" fill="#dceaff" text-anchor="middle">Local SQLite  ·  BM25 + vector retrieval  ·  Memories, skills and revisions</text>
+  </g>
+</svg>

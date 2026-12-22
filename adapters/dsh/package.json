@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-litemem-memory",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "description": "LiteMem Fork Watcher & Single-Writer memory adapter plugin with per-turn Web UI visibility for DeepSeek Harness (DSH)",
   "type": "module",
   "icon": "./icon.svg",

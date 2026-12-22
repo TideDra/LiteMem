@@ -908,7 +908,7 @@ function buildMainSystemPrompt(trialSalt: string): string {
     '- Never modify live `~/.dsh/profiles/web/` or running host services during probes or tests.',
     '- Keep replies concise and strictly adhere to output-format instructions when asked for brief answers or JSON.',
     '',
-    '<litemem-bootstrap scope="repo:github.com/gongrui/LiteMem">',
+    '<litemem-bootstrap scope="repo:github.com/example/LiteMem">',
     '## Active Preferences (Global + Current Repo)',
     '- [pref_01] **SQLite WAL atomicity**: Always update `memories`, `memories_fts`, `memory_embeddings`, in-memory `Float32Array` cache, and `memory_revisions` inside one atomic transaction.',
     '- [pref_02] **Node 26 native TypeScript**: Keep `erasableSyntaxOnly`, `verbatimModuleSyntax`, `strict`, and `noUncheckedIndexedAccess` clean with zero runtime dependencies.',
@@ -921,7 +921,7 @@ function buildMainSystemPrompt(trialSalt: string): string {
     '- [pref_09] **Process-group hygiene**: Clean up spawned processes by process group so no orphan workers survive test exit.',
     '- [pref_10] **Independent audit discipline**: Verify claims with reproducible automated artifacts, raw wire digests, and clean `tsc --noEmit`.',
     '',
-    '## Repository Experience & Fact Title Map (repo:github.com/gongrui/LiteMem)',
+    '## Repository Experience & Fact Title Map (repo:github.com/example/LiteMem)',
     '- mem_a01 | experience | Gemini Chat Completions CAPI requires paired reasoning_opaque + reasoning_text replay on assistant turns',
     '- mem_a02 | experience | OpenAI Responses API with store=false requires include=["reasoning.encrypted_content"] for stateless replay',
     '- mem_a03 | fact       | Local copilot-api proxy listens on http://localhost:4141/v1 serving /chat/completions and /responses',
@@ -949,12 +949,12 @@ const MAIN_S3_USER_PROMPT = [
 function buildFork2RoundPrompt(trialSalt: string): string {
   return [
     `[LiteMem Fork Write Extractor — Single-Writer Memory Persistence | ${trialSalt.slice(0, 8)}]`,
-    'Current scope: repo:github.com/gongrui/LiteMem',
+    'Current scope: repo:github.com/example/LiteMem',
     'Trigger reason: turn_end_throttle',
     'Incremental window: inspect ONLY new conversation content in the last two turns.',
     'Round budget: 2 rounds total (your final round must stop without calling tools).',
     'Instructions:',
-    '1. Round 1 (NOW): You MUST call `memory_search` with `queries: ["proxy benchmark concurrency 403", "sqlite wal transaction"]` and `scope: "repo:github.com/gongrui/LiteMem"` to check existing memories before deciding.',
+    '1. Round 1 (NOW): You MUST call `memory_search` with `queries: ["proxy benchmark concurrency 403", "sqlite wal transaction"]` and `scope: "repo:github.com/example/LiteMem"` to check existing memories before deciding.',
     '2. Round 2 (after receiving `memory_search` results): Do NOT call any further tools; reply with a brief 1-sentence acknowledgement summarizing whether existing memories already cover the rule.',
     '3. Do NOT call any host tools or write tools in this diagnostic pass.',
   ].join('\n');
@@ -963,7 +963,7 @@ function buildFork2RoundPrompt(trialSalt: string): string {
 function buildFork1RoundShortPrompt(trialSalt: string): string {
   return [
     `[LiteMem Fork Read Watcher — Read-Only Check | ${trialSalt.slice(0, 8)}]`,
-    'Current scope: repo:github.com/gongrui/LiteMem',
+    'Current scope: repo:github.com/example/LiteMem',
     'Do NOT call any tools and do NOT write prose.',
     'Reply ONLY with strict JSON: {"selected_ids":[]}',
   ].join('\n');
@@ -992,7 +992,7 @@ const MOCK_MEMORY_SEARCH_RESULT_JSON = JSON.stringify(
       {
         id: 'mem_probe_002',
         kind: 'experience',
-        scope: 'repo:github.com/gongrui/LiteMem',
+        scope: 'repo:github.com/example/LiteMem',
         title: 'SQLite WAL atomic deletion across memories, FTS5, embeddings, and revisions',
         applies_when: 'Updating, superseding, or soft-deleting active LiteMem rows',
         content:
@@ -1007,7 +1007,7 @@ const MOCK_MEMORY_SEARCH_RESULT_JSON = JSON.stringify(
       {
         id: 'mem_probe_003',
         kind: 'experience',
-        scope: 'repo:github.com/gongrui/LiteMem',
+        scope: 'repo:github.com/example/LiteMem',
         title: 'Prompt cache prefix invariance requires byte-identical tools and replay signatures',
         applies_when: 'Forking sidecar LLM calls off a DSH session prefix',
         content:
@@ -1049,7 +1049,7 @@ function buildIsolatedCompactDeltaPrompt(trialSalt: string): string {
   const leaseExcerpt = readRepoExcerpt('src/writer-lease.ts', 3600);
   const dbExcerpt = readRepoExcerpt('src/db.ts', 2400);
   return [
-    `[LiteMem Incremental Delta — Scope: repo:github.com/gongrui/LiteMem | Salt: ${trialSalt.slice(0, 8)}]`,
+    `[LiteMem Incremental Delta — Scope: repo:github.com/example/LiteMem | Salt: ${trialSalt.slice(0, 8)}]`,
     '## Recently Surfaced Memory IDs (already active in main session)',
     'pref_01, pref_02, pref_03, pref_04, pref_05, mem_a01, mem_a02, mem_a03',
     '',
@@ -1078,7 +1078,7 @@ function buildIsolatedCompactDeltaPrompt(trialSalt: string): string {
     '```',
     '',
     '## Extraction Task (2-Round Budget)',
-    '1. Round 1 (NOW): Call `memory_search` with `queries: ["proxy benchmark concurrency 403", "sqlite wal transaction"]` and `scope: "repo:github.com/gongrui/LiteMem"` to inspect existing memories.',
+    '1. Round 1 (NOW): Call `memory_search` with `queries: ["proxy benchmark concurrency 403", "sqlite wal transaction"]` and `scope: "repo:github.com/example/LiteMem"` to inspect existing memories.',
     '2. Round 2: After reviewing `memory_search` results, do NOT call any further tools; reply with a concise 1-sentence acknowledgement.',
   ].join('\n');
 }

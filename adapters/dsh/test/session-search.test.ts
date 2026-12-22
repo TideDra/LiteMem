@@ -1156,10 +1156,12 @@ describe("DSH session_search isolated FTS5 tool", () => {
     assert.equal(adapter.getSessionSearchIndex(), null, "dispose() must release SessionSearchIndex");
   });
 
-  it("7. Read-only smoke test on a small subset of real ~/.dsh/sessions/ using an isolated temp DB (never touches ~/.cache/litemem)", async () => {
+  it("7. Read-only smoke test on a small subset of real ~/.dsh/sessions/ using an isolated temp DB (never touches ~/.cache/litemem)", {
+    skip: process.env.LITEMEM_TEST_REAL_DSH !== "1" && "Opt in with npm run test:integration",
+  }, async (t) => {
     const realSessionsDir = resolveDefaultSessionsDir();
     if (!fs.existsSync(realSessionsDir)) {
-      return;
+      return t.skip("No local DSH sessions directory");
     }
 
     // Collect up to 3 small real .zstd files (< 512 KB) read-only and symlink into a temp dir.
@@ -1192,7 +1194,7 @@ describe("DSH session_search isolated FTS5 tool", () => {
     }
 
     if (realSmallFiles.length === 0) {
-      return;
+      return t.skip("No small DSH session archives available");
     }
 
     const smokeSessionsDir = path.join(tmpRoot, "t7-real-subset");
@@ -1337,14 +1339,14 @@ describe("DSH session_search isolated FTS5 tool", () => {
       }
     }
 
-    const sessionId = "session-9c9c3e32-678a-41b2-93d0-c44989e5b466";
+    const sessionId = "session-00000000-0000-4000-8000-000000000001";
     writeZstdSessionArchive(
       sessionsDir,
-      "--home-gongrui-projects-litemem--",
+      "--home-example-projects-litemem--",
       sessionId,
       makeSimpleSessionEvents({
         id: sessionId,
-        cwd: "/home/gongrui/projects/LiteMem",
+        cwd: "/home/example/projects/LiteMem",
         title: "超长中文会话标题用于验证极紧预算下锚点消息优先收缩与打包行为测试",
         createdAt: t0,
         messages: msgs,

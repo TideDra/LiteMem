@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-litemem-manager",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "description": "Standalone global Memory & Skill Manager Web UI plugin for DeepSeek Harness (DSH) backed by LiteMem",
   "type": "module",
   "icon": "./icon.svg",

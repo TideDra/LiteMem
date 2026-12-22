@@ -2622,7 +2622,9 @@ describe("Autonomous Background Global Consolidator, Guardrails, and Usage-Hit W
     }
   });
 
-  it("19. Real @deepseek-ai/cordis Context provides litememConsolidator to sibling scope, unregisters cleanly on dispose(), and supports HMR re-mount", async () => {
+  it("19. Real @deepseek-ai/cordis Context provides litememConsolidator to sibling scope, unregisters cleanly on dispose(), and supports HMR re-mount", {
+    skip: process.env.LITEMEM_TEST_REAL_DSH !== "1" && "Opt in with npm run test:integration",
+  }, async () => {
     function findCordisEntry(): string | null {
       const candidates: string[] = [];
       if (process.env["DSH_CORDIS_PATH"]) {

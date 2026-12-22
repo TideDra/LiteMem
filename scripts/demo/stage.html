@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<meta charset="UTF-8">
+<title>LiteMem · Example conversation</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: Inter, system-ui, sans-serif; color: #1c2940;
+    --dsw-alias-label-primary: #16253c;
+    --dsw-alias-label-secondary: #435873;
+    --dsw-alias-label-tertiary: #667991;
+    --dsw-alias-border-l3: #d9e2ee;
+    --dsw-alias-brand-primary: #116a77;
+    --dsw-alias-bg-layer-1: #fff;
+  }
+  #stage { display: flex; align-items: center; justify-content: space-between;
+    background: radial-gradient(ellipse at 86% 10%, #175361, #142943 54%, #0b1126);
+    height: 100vh; padding: 32px 38px 32px 42px;
+  }
+  aside { display: flex; flex-direction: column; justify-content: space-between;
+    width: 306px; height: 490px; color: #f4faff; }
+  #logo { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 25px;
+    letter-spacing: -.8px; }
+  #logo svg { width: 32px; color: #78f5d7; }
+  #label { font-size: 13px; color: #78f5d7; letter-spacing: 2px; font-weight: 600; }
+  #title { margin: 18px 0; font-size: 35px; letter-spacing: -1.35px; line-height: 1.17; }
+  #explain { margin: 0; font-size: 17px; line-height: 1.55; color: #c5d6ec; }
+  #progress { display: flex; gap: 6px; }
+  #progress span { width: 53px; height: 4px; border-radius: 5px; background: #355273; }
+  #progress span.done { background: #78f5d7; }
+  article { width: 650px; min-height: 240px; background: white; border-radius: 16px;
+    padding: 20px 25px; overflow: hidden; }
+  header { font-weight: 600; font-size: 14px; display: flex; justify-content: space-between;
+    padding-bottom: 16px; border-bottom: 1px solid #d9e2ee;}
+  header span { color: #65758c; font-size: 13px; font-weight: 400; }
+  #request { text-align: right; margin: 17px 0; }
+  #request span { font-size: 15px; display: inline-block; padding: 9px 14px; border-radius: 13px;
+    background: #e4f7f3; color: #154348; }
+  #run { padding: 13px 16px; background: #12223a; border-radius: 8px; color: #f3f7ff;
+    font: 14px/1.7 "DejaVu Sans Mono", monospace; }
+  #run b { color: #78f5d7; }
+  #error { color: #fdb7b0; }
+  #answer { font-size: 15px; margin: 14px 0; line-height: 1.5; }
+  #activity { margin-top: 15px; }
+  #manager { height: 100vh; }
+</style>
+<div id="stage">
+  <aside>
+    <div id="logo">{{icon}}LiteMem</div>
+    <section>
+      <div id="label"></div><h1 id="title"></h1><p id="explain"></p>
+    </section>
+    <div id="progress"><span></span><span></span><span></span><span></span></div>
+  </aside>
+  <article>
+    <header>DSH · Parallel tests<span>Example conversation</span></header>
+    <div id="request"><span>Find out why CI is flaky.</span></div>
+    <div id="run"><b>$</b> npm test<div id="error" hidden>SQLITE_BUSY: database is locked</div></div>
+    <div id="answer"></div>
+    <div id="activity"></div>
+  </article>
+</div>
+<div id="manager"></div>
+<script>
+  const modules = new Map();
+  window.__ModuleLoader__ = { load: e => modules.set(e.chunk || e.id, e) };
+  function load(name) {
+    const entry = modules.get(name.replace(/^\.\//, ""));
+    return entry.exports ??= entry.factory(load);
+  }
+</script>
+</html>

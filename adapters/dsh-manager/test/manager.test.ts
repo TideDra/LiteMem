@@ -1289,10 +1289,7 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
     ).memory!;
 
     const missingLocalPath = path.join(
-      os.homedir(),
-      ".local",
-      "share",
-      "litemem",
+      store.config.skillAssetsDir,
       "__nonexistent_manager_test_dir__",
       "helper.sh",
     );
@@ -2363,9 +2360,9 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       });
       assert.equal(patchMethod.status, 405);
 
-      // Seed a real dead-path candidate in SQLite (inside os.homedir() per extractLocalDeadPaths)
+      // Use a path Doctor can inspect even when HOME is temporary.
       const missingScriptPath = path.join(
-        os.homedir(),
+        store.config.skillAssetsDir,
         ".litemem-nonexistent-manager-cd-test",
         "run.sh",
       );
@@ -2586,7 +2583,7 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
         })
       ).memory!;
       const missingDeployPath = path.join(
-        os.homedir(),
+        store.config.skillAssetsDir,
         ".litemem-nonexistent-ui-cooldown-test",
         "deploy.sh",
       );
@@ -2842,7 +2839,7 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
 
     try {
       const missingPath = path.join(
-        os.homedir(),
+        store.config.skillAssetsDir,
         ".litemem-nonexistent-f4-rapid-nav",
         "check.sh",
       );

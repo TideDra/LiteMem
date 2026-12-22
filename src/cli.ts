@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { runMcpStdio } from "./mcp-stdio.ts";
 import { startHttpServer } from "./server.ts";
+import { setupDsh } from "./setup.ts";
 import { MemoryStore } from "./store.ts";
 import type { MemoryKind, MemoryStatus, PartialLiteMemConfig } from "./types.ts";
 
@@ -14,6 +15,7 @@ Usage:
   litemem <command> [options]
 
 Commands:
+  setup       Install the DSH adapter and check the service and embeddings
   serve       Start local HTTP + Streamable HTTP MCP server (default 127.0.0.1:1940)
   mcp-stdio   Run MCP over stdio (local SQLite or --url HTTP proxy)
   reindex     Rebuild FTS5 and vector embedding indexes for active memories
@@ -31,6 +33,11 @@ Common Options:
   -h, --help                 Show this help
 
 Command-Specific Options:
+  setup:
+    --profile <directory>    Existing DSH profile (default $DSH_HOME/profiles/web)
+    --with-manager           Also install the DSH Web memory manager
+    --json                   Output raw JSON, including service status (env: LITEMEM_URL)
+
   serve:
     --host <host>            Bind host (default 127.0.0.1, env: LITEMEM_HOST)
     --port <port>            Bind port (default 1940, env: LITEMEM_PORT)
@@ -101,6 +108,8 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
     strict: true,
     allowPositionals: command === "restore",
     options: {
+      profile: { type: "string" },
+      "with-manager": { type: "boolean" },
       db: { type: "string" },
       host: { type: "string" },
       port: { type: "string" },
@@ -132,6 +141,27 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
   const configOverrides = buildConfigOverrides(values);
 
   switch (command) {
+    case "setup": {
+      const result = await setupDsh({ profile: values.profile, withManager: values["with-manager"] });
+      if (values.json) {
+        process.stdout.write(JSON.stringify(result, null, 2) + "\n");
+      } else {
+        const { profile, changed, plugins, backup, service } = result;
+        console.log(`DSH profile ${profile} (${changed ? "updated" : "unchanged"})`);
+        console.log(`Plugins: ${plugins.join(", ")}`);
+        if (backup) console.log(`Original manifest: ${backup}`);
+        if (service.status === "ready") {
+          console.log(`Embedding check passed: ${service.model} (${service.dims} dimensions)`);
+        } else if (service.status === "unavailable") {
+          console.warn("LiteMem is unavailable. Start the service with serve and check LITEMEM_URL.");
+        } else {
+          console.warn(`Embedding check: ${service.status}. Verify the running service's embedding configuration.`);
+        }
+        if (changed) console.log("Restart DSH to load the plugins.");
+      }
+      return 0;
+    }
+
     case "serve": {
       const store = new MemoryStore({
         config: configOverrides,
