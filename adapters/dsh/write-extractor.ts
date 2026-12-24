@@ -366,6 +366,11 @@ export class SessionWriteExtractor {
     };
   }
 
+  /** Content after a mid-turn extraction still needs an idle or exit flush. */
+  noteAdditionalContent(): void {
+    this.dirtySinceCursor = true;
+  }
+
   noteUserTurn(): void {
     this.cancelIdleTimer();
     this.userTurnsSinceCursor++;
@@ -1303,6 +1308,7 @@ export class SessionWriteExtractor {
           snapshot,
           prefixMessages,
           forkPrompt: prompt,
+          incrementalFrom: cursorFromMessageIndex,
           purpose: "litemem-fork-write-extractor",
           maxRounds: this.opts.maxRounds,
           timeoutMs: this.opts.timeoutMs,
@@ -1343,7 +1349,8 @@ export class SessionWriteExtractor {
           frozen.cursorFromMessageIndex,
           Math.min(
             frozen.prefixMessages.length + frozen.truncatedMessages.length,
-            processedThroughMessageIndex,
+            // A native loop cannot acknowledge a partially completed snapshot.
+            llm.runNativeFork ? frozen.cursorFromMessageIndex : processedThroughMessageIndex,
           ),
         );
         this.retainFailedFrozen(

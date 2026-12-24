@@ -5,7 +5,8 @@ import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { runMcpStdio } from "./mcp-stdio.ts";
 import { startHttpServer } from "./server.ts";
-import { setupDsh } from "./setup.ts";
+import { installCodex, CODEX_TRUST_NOTICE } from "../adapters/codex/setup.ts";
+import { checkService, runtimeFiles, setupDsh } from "./setup.ts";
 import { MemoryStore } from "./store.ts";
 import type { MemoryKind, MemoryStatus, PartialLiteMemConfig } from "./types.ts";
 
@@ -15,7 +16,7 @@ Usage:
   litemem <command> [options]
 
 Commands:
-  setup       Install the DSH adapter and check the service and embeddings
+  setup       Install the DSH or Codex adapter and check embeddings
   serve       Start local HTTP + Streamable HTTP MCP server (default 127.0.0.1:1940)
   mcp-stdio   Run MCP over stdio (local SQLite or --url HTTP proxy)
   reindex     Rebuild FTS5 and vector embedding indexes for active memories
@@ -34,8 +35,10 @@ Common Options:
 
 Command-Specific Options:
   setup:
-    --profile <directory>    Existing DSH profile (default $DSH_HOME/profiles/web)
-    --with-manager           Also install the DSH Web memory manager
+    --harness <dsh|codex>    Target harness (default dsh)
+    --profile <directory>    DSH profile or CODEX_HOME for the selected harness
+    --with-manager           Install the DSH Web memory manager (DSH only)
+    --uninstall              Remove LiteMem entries from the Codex configuration
     --json                   Output raw JSON, including service status (env: LITEMEM_URL)
 
   serve:
@@ -109,6 +112,8 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
     allowPositionals: command === "restore",
     options: {
       profile: { type: "string" },
+      harness: { type: "string" },
+      uninstall: { type: "boolean" },
       "with-manager": { type: "boolean" },
       db: { type: "string" },
       host: { type: "string" },
@@ -142,12 +147,25 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
 
   switch (command) {
     case "setup": {
-      const result = await setupDsh({ profile: values.profile, withManager: values["with-manager"] });
+      const target = values.harness ?? "dsh";
+      if (target !== "codex" && target !== "dsh") throw new Error("Unknown harness: " + target);
+      if (values.uninstall && target !== "codex") throw new Error("--uninstall requires --harness codex");
+      if (target === "codex" && values["with-manager"]) throw new Error("--with-manager is only available for DSH");
+      const codex = target === "codex"
+        ? installCodex({ profile: values.profile, uninstall: values.uninstall }, runtimeFiles(true))
+        : undefined;
+      const result = codex
+        ? { ...codex, serviceUrl: undefined, service: values.uninstall ? {status: "skipped"} as const : await checkService(codex.serviceUrl) }
+        : await setupDsh({ profile: values.profile, withManager: values["with-manager"] });
       if (values.json) {
         process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       } else {
         const { profile, changed, plugins, backup, service } = result;
-        console.log(`DSH profile ${profile} (${changed ? "updated" : "unchanged"})`);
+        console.log(`${target === "codex" ? "Codex" : "DSH"} profile ${profile} (${changed ? "updated" : "unchanged"})`);
+        if (values.uninstall) {
+          console.log("LiteMem removed from Codex configuration. Restart Codex.");
+          return 0;
+        }
         console.log(`Plugins: ${plugins.join(", ")}`);
         if (backup) console.log(`Original manifest: ${backup}`);
         if (service.status === "ready") {
@@ -157,7 +175,10 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
         } else {
           console.warn(`Embedding check: ${service.status}. Verify the running service's embedding configuration.`);
         }
-        if (changed) console.log("Restart DSH to load the plugins.");
+        if (target === "codex") {
+          console.log(CODEX_TRUST_NOTICE);
+          console.log("Start codex normally. Prediction Forks use the shared local Codex App Server.");
+        } else if (changed) console.log("Restart DSH to load the plugins.");
       }
       return 0;
     }

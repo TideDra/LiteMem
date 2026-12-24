@@ -1,12 +1,12 @@
 # LiteMem core API guide
 
-[Back to the DSH quickstart](../README.md#dsh-quickstart)
+[Start the memory service](../README.md#start-the-memory-service) · [DSH](setup.md#dsh) · [Codex CLI](setup.md#codex-cli)
 
 ## Try the core locally
 
 **To try the local core on its own**, follow the example below. It demonstrates storage and recall over HTTP. The Watcher, extraction, and automatic consolidation run in the adapter.
 
-Use Node.js 26+, npm, and Git with port 1940 free. The SQLite core has zero runtime npm dependencies. Use the local Ollama model from the quickstart. This demo uses a fresh temporary directory.
+Use Node.js 26+, npm, and Git with port 1940 free. Use the local Ollama model from the quickstart. This demo uses a fresh temporary directory.
 
 ```sh
 export LITEMEM_EMBEDDING_URL=http://127.0.0.1:11434/v1
@@ -43,7 +43,7 @@ Stop the demo with **Ctrl+C**. For everyday use, run `npx github:TideDra/LiteMem
 
 ## Access the core over MCP
 
-Other clients can read and write local memories through MCP, HTTP, or the [TypeScript API](../src/index.ts). Connecting over MCP alone does not activate the DSH Watcher, background extraction, or automatic consolidation.
+Other clients can read and write local memories through MCP, HTTP, or the [TypeScript API](../src/index.ts). Connecting over MCP alone does not activate the Watcher, background extraction, or automatic consolidation.
 
 | Client | Connection |
 | --- | --- |
@@ -54,6 +54,14 @@ Other clients can read and write local memories through MCP, HTTP, or the [TypeS
 The [MCP tools](../src/mcp.ts) are `memory_search`, `memory_get`, `memory_create`, `memory_update`, and `memory_delete`. The client decides when to call them. To try the demo from a connected agent, keep the demo server running and use HTTP or the stdio proxy.
 
 > Search memory in scope `repo:/work/shop` for `SQLITE_BUSY`. What fixed our CI failures last time?
+
+## Codex CLI and the Core
+
+Use the [Codex setup](setup.md#codex-cli) to register its dedicated MCP gateway. The generic MCP endpoints above allow direct mutations and bypass the adapter’s role checks. Keep them out of the Codex profile.
+
+The main Codex thread can use `memory_search`, `memory_get` and `session_search`. When the local worker confirms a writable parent on Codex’s shared App Server, the main thread can call `trigger_memory_update` to ask the extractor to review new evidence. The adapter checks the calling thread, turn and tool call before accepting writes. The Watcher has read access to memory search and retrieval only. The extractor and consolidator share the Core's writer lease through the same HTTP service. The `SessionStart` hook starts or reuses the worker. It manages temporary Prediction Forks independently of `serve`. Without a verified parent, the adapter retains read access only.
+
+`session_search` uses a local Codex history index separate from both the DSH index and the Core memory database. Use `query` to find a conversation, `session_id` such as `codex:<threadId>` to read it, or add `around_seq` to inspect the neighborhood of a match. Omit both query and ID to browse recent sessions.
 
 ## How recall works
 

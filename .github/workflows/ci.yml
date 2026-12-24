@@ -29,7 +29,10 @@ jobs:
           LITEMEM_URL: http://127.0.0.1:0
         run: |
           package="git+file://${GITHUB_WORKSPACE}#${GITHUB_SHA}"
-          npx --yes --offline "$package" stats --db :memory: --json
+          npx --yes --prefer-offline "$package" stats --db :memory: --json
+          export CODEX_HOME="$(mktemp -d)"
+          npx --yes --offline "$package" setup --harness codex
+          npx --yes --offline "$package" setup --harness codex --uninstall
           cd "$(mktemp -d)"
           echo '{"dsh":{"profile":{"bundles":[]}}}' > package.json
           npx --yes --offline "$package" setup --profile "$PWD" --with-manager

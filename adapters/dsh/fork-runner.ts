@@ -29,6 +29,7 @@ export interface ForkLoopParams {
   forkPrompt: string;
   purpose: string;
   maxRounds: number;
+  incrementalFrom?: number;
   timeoutMs: number;
   signal?: AbortSignal;
   onInvalidToolArguments?: (
@@ -81,6 +82,7 @@ export interface SidecarLoopParams {
   userMessage: DshMessage;
   purpose: string;
   maxRounds: number;
+  incrementalFrom?: number;
   timeoutMs: number;
   signal?: AbortSignal;
   budgetLabel?: string;
@@ -681,6 +683,7 @@ function truncateToolOutputToTokenBudget(text: string, maxTokens: number): strin
 }
 
 export async function runSidecarLlmLoop(params: SidecarLoopParams): Promise<SidecarLoopResult> {
+  if (params.llm.runNativeFork) return params.llm.runNativeFork(params);
   if (params.signal?.aborted) {
     return {
       completed: false,
@@ -1121,6 +1124,7 @@ export async function runForkLlmLoop(params: ForkLoopParams): Promise<ForkLoopRe
     baseMessages: params.prefixMessages,
     enforcePairedPrefix: true,
     userMessage: forkUserMsg,
+    incrementalFrom: params.incrementalFrom,
     purpose: params.purpose,
     maxRounds: params.maxRounds,
     timeoutMs: params.timeoutMs,

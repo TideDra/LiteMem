@@ -306,6 +306,8 @@ export type SessionSearchResponse =
 export interface SessionSearchIndexOptions {
   sessionsDir: string;
   dbPath: string;
+  /** Other hosts can supply an authorized catalogue in place of local DSH archives. */
+  discoverArchives?: (signal?: AbortSignal) => Promise<DiscoveredArchive[]>;
   defaultMaxTokens?: number;
   syncBudgetMs?: number;
   log?: (message: string) => void;
@@ -437,6 +439,13 @@ function capHeadTail(text: string, maxChars: number): string {
   return `${text.slice(0, safeHeadEnd)}\n...[truncated ${omitted} chars]...\n${text.slice(safeTailStart)}`;
 }
 
+/** Apply the same storage budget to normalized messages from other hosts. */
+export function boundSessionContent(text: string, role: SessionMessageRole, toolCall = false): string {
+  const max = role !== "tool" ? MAX_STORED_USER_ASSISTANT_CHARS
+    : toolCall ? MAX_STORED_TOOL_CALL_ARGS_CHARS : MAX_STORED_TOOL_RESULT_CHARS;
+  return capHeadTail(text, max);
+}
+
 function adjustSurrogateStart(text: string, idx: number): number {
   if (idx <= 0 || idx >= text.length) return Math.max(0, Math.min(text.length, idx));
   const code = text.charCodeAt(idx);
@@ -527,7 +536,7 @@ interface ParsedSessionMeta {
   preview: string;
 }
 
-interface ParsedSessionMessage {
+export interface ParsedSessionMessage {
   seq: number;
   turn: number;
   role: SessionMessageRole;
@@ -544,7 +553,7 @@ export interface ParsedCompactionEvent {
   summaryText: string;
 }
 
-type ParseArchiveResult =
+export type ParseArchiveResult =
   | {
       ok: true;
       skippedSubagent: true;
@@ -1911,10 +1920,12 @@ function isNonZeroFiniteVector(vec: Float32Array): boolean {
 // Discovered File & DB Row Types
 // ---------------------------------------------------------------------------
 
-interface DiscoveredArchive {
+export interface DiscoveredArchive {
   filePath: string;
   mtimeMs: number;
   sizeBytes: number;
+  sessionId?: string;
+  parse?: typeof parseSessionArchiveFile;
 }
 
 interface IndexedSessionRow {
@@ -2069,6 +2080,7 @@ function toSessionMeta(row: IndexedSessionRow, includePreview: boolean): Session
 // ---------------------------------------------------------------------------
 
 export class SessionSearchIndex {
+  private readonly discoverArchives?: SessionSearchIndexOptions["discoverArchives"];
   readonly sessionsDir: string;
   readonly dbPath: string;
   readonly defaultMaxTokens: number;
@@ -2097,6 +2109,7 @@ export class SessionSearchIndex {
   private lastKnownPending = 0;
 
   constructor(options: SessionSearchIndexOptions) {
+    this.discoverArchives = options.discoverArchives;
     this.sessionsDir = options.sessionsDir;
     this.dbPath = options.dbPath;
     this.defaultMaxTokens = clampInt(
@@ -2981,7 +2994,7 @@ export class SessionSearchIndex {
     }
 
     // Fast path for Read/Scroll when targetSessionId is already known in DB!
-    if (targetSessionId) {
+    if (targetSessionId && !this.discoverArchives) {
       const known = bySessionId.get(targetSessionId);
       if (known) {
         try {
@@ -3021,7 +3034,9 @@ export class SessionSearchIndex {
       }
     }
 
-    const discovered = await discoverZstdArchives(this.sessionsDir, options.signal);
+    const discovered = this.discoverArchives
+      ? await this.discoverArchives(options.signal)
+      : await discoverZstdArchives(this.sessionsDir, options.signal);
     if (this.disposed) {
       return { indexed_sessions: 0, pending_sessions: 0, syncing: false };
     }
@@ -3057,7 +3072,7 @@ export class SessionSearchIndex {
       const prev = byPath.get(archive.filePath);
       const isTarget =
         Boolean(targetSessionId) &&
-        (prev?.session_id === targetSessionId ||
+        (archive.sessionId === targetSessionId || prev?.session_id === targetSessionId ||
           fileMatchesTargetSessionId(archive.filePath, targetSessionId!));
 
       const unchanged =
@@ -3188,7 +3203,7 @@ export class SessionSearchIndex {
     },
     signal?: AbortSignal,
   ): Promise<string | null> {
-    const parsed = await parseSessionArchiveFile(archive.filePath, archive.mtimeMs, {
+    const parsed = await (archive.parse ?? parseSessionArchiveFile)(archive.filePath, archive.mtimeMs, {
       forceIndexSubagent: existing.origin === "subagent",
       signal,
     });
@@ -3229,7 +3244,7 @@ export class SessionSearchIndex {
     forceIndexSubagent: boolean,
     signal?: AbortSignal,
   ): Promise<string | null> {
-    const parsed = await parseSessionArchiveFile(archive.filePath, archive.mtimeMs, {
+    const parsed = await (archive.parse ?? parseSessionArchiveFile)(archive.filePath, archive.mtimeMs, {
       forceIndexSubagent,
       signal,
     });

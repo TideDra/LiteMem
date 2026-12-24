@@ -15,5 +15,5 @@
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "adapters/dsh-manager/**/*.ts"]
+  "include": ["src/**/*.ts", "test/**/*.ts", "adapters/dsh-manager/**/*.ts", "adapters/codex/**/*.ts"]
 }

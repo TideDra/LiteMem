@@ -3,6 +3,7 @@ import {
   lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync,
   realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { resolveConfig } from "./config.ts";
@@ -33,16 +34,29 @@ function directory(path: string) {
 
 // npx may discard its checkout. Keep the original relative imports between
 // adapters and src, outside node_modules so Node can execute their TypeScript.
-export function runtimeFiles() {
+export function runtimeFiles(codex = false) {
   const root = resolve(import.meta.dirname, "..");
   const files = new Map<string, Buffer>();
   files.set("package.json", readFileSync(join(root, "package.json")));
   const hash = createHash("sha256");
-  for (const dir of ["src", ...plugins.map(p => `adapters/${p.dir}`)]) {
+  for (const dir of ["src", "adapters/dsh", codex ? "adapters/codex" : "adapters/dsh-manager"]) {
     for (const name of readdirSync(join(root, dir)).sort()) {
       if (!name.endsWith(".ts") && !["client.js", "icon.svg", "cordis.patch.yml", "package.json"].includes(name)) continue;
       const relative = join(dir, name);
       files.set(relative, readFileSync(join(root, relative)));
+    }
+  }
+  // npm may hoist these outside this package. Materialize the runtime modules
+  // with their licenses so installed commands do not depend on the npx cache.
+  if (codex) {
+    const ws = dirname(fileURLToPath(import.meta.resolve("ws")));
+    const toml = dirname(dirname(fileURLToPath(import.meta.resolve("smol-toml"))));
+    for (const [name, dir, sub] of [["ws", ws, "lib"], ["smol-toml", toml, "dist"]] as const) {
+      const code = readdirSync(join(dir, sub)).filter(f => /\.c?js$/.test(f)).map(f => join(sub, f));
+      if (name === "ws") code.push("index.js", "wrapper.mjs");
+      for (const file of ["package.json", "LICENSE", ...code]) {
+        files.set(join("node_modules", name, file), readFileSync(join(dir, file)));
+      }
     }
   }
   for (const [relative, data] of files) {
@@ -154,9 +168,9 @@ function install(options: SetupOptions) {
   return { profile, plugins: selected.map(p => p.name), changed: updateManifest || links.length > 0, backup };
 }
 
-async function checkService(): Promise<SetupCheck> {
+export async function checkService(url?:string): Promise<SetupCheck> {
   const config = resolveConfig();
-  const base = process.env.LITEMEM_URL?.trim().replace(/\/+$/, "") || "http://127.0.0.1:1940";
+  const base = (url || process.env.LITEMEM_URL)?.trim().replace(/\/+$/, "") || "http://127.0.0.1:1940";
   const options = () => ({ signal: AbortSignal.timeout(config.embedding.timeoutMs), redirect: "error" as const });
   let model: string | undefined;
   try {

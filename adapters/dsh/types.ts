@@ -322,6 +322,8 @@ export interface DshObservedUsage {
 }
 
 export interface DshLlmLike {
+  /** Native harnesses may own the generation/tool loop while reusing the memory executors. */
+  runNativeFork?(params: import("./fork-runner.ts").SidecarLoopParams): Promise<import("./fork-runner.ts").SidecarLoopResult>;
   stream(options: DshGenerateOptions): AsyncIterable<DshStreamChunk>;
   /**
    * Optional DSH `LlmRuntime.resolveModelInfo(provider, model, signal)` hook used

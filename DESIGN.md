@@ -1,7 +1,7 @@
 # LiteMem 架构设计定稿
 
-> 本地优先的主动记忆系统。当前仅 DeepSeek Harness（DSH）支持完整的旁路记忆流程，其他 Harness 适配仍在开发中。
-> 设计原则：**后台对人完全透明、单文件 SQLite 零外部容器、服务端纯 CRUD + 混合检索（零对话 LLM）、Harness 侧按模型缓存特性双模路由（前缀共享 Fork / 独立持久化 Parallel Shadow）并严格单一写入者。**
+> 本地优先的主动记忆系统。当前支持 DeepSeek Harness（DSH）和实验性的[原版 Codex CLI 适配器](docs/codex-cli-plan.zh-CN.md)。
+> 设计原则：**后台对人完全透明、单文件 SQLite 零外部容器、服务端纯 CRUD + 混合检索（零对话 LLM）、DSH 支持共享前缀 Fork 和独立 Parallel Shadow，Codex CLI 仅使用临时 Prediction Fork。后台写入由提取器和整理器串行执行。**
 
 ---
 
@@ -11,7 +11,7 @@
 - **存储与检索**：Node 原生 `node:sqlite`（WAL + FTS5）+ 内存 `Float32Array` 精确余弦扫描 + RRF (`k=60`)
 - **网络与协议**：Node 原生 `node:http`（Streamable HTTP MCP `/mcp` + 轻量 HTTP `/v1/*`）+ stdio MCP 桥接
 - **Embedding**：标准 OpenAI `/v1/embeddings`（原生 `fetch`，固定发送 `input: string[]` 兼容 `copilot-api` 等上游）
-- **测试与类型检查**：Node 原生 `node:test` + `tsc --noEmit`（零生产依赖）
+- **测试与类型检查**：Node 原生 `node:test` + `tsc --noEmit`（Codex 适配器使用 `ws` 与 `smol-toml`）
 
 ---
 
@@ -79,7 +79,7 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
    - **乐观锁 CAS**：外部无锁客户端（如直接调用 MCP/CLI 的写者）与 Lease 写者并发修改同一记忆时，通过 `expected_updated_at` 返回 `409 CONFLICT` 与最新 `current` 快照供合并重试，彻底避免覆盖丢更新。
    - **跨进程 `PRAGMA data_version` 同步**：每次读/写与健康检查前检查 SQLite `PRAGMA data_version`，当其他连接/进程（如独立 `litemem reindex` 或 CLI 进程）提交写入后，自动重载内存 `VectorCache`，消除多进程向量缓存陈旧问题。
 3. **`POST /mcp`**（Streamable HTTP MCP，同时提供 `npx github:TideDra/LiteMem mcp-stdio` 桥接）：
-   - 供 Claude Code / Codex CLI 等外部 MCP 客户端零代码直连，薄封装 5 个标准工具（`memory_search`、`memory_get`、`memory_create`、`memory_update`、`memory_delete`，支持 `kind='skill'`、显式 `content_mode` 摘要投影与 `expected_updated_at` CAS 语义）。
+   - 供需要直接读写的通用 MCP 客户端接入，薄封装 5 个标准工具（`memory_search`、`memory_get`、`memory_create`、`memory_update`、`memory_delete`，支持 `kind='skill'`、显式 `content_mode` 摘要投影与 `expected_updated_at` CAS 语义）。
 4. **`POST /v1/bootstrap`**：
    - 默认预算 `5000` tokens（可通过 `LITEMEM_BOOTSTRAP_MAX_TOKENS` 覆写；`titleMapReservedTokens` 默认 `1000`，动态受限于 `Math.floor(maxTokens * 0.3)`）：**严格仅将 `pinned = true` 的活跃 `preference`（`current_scope + global`）装入正文**（绝不将 `skill` 全文注入 `preferences`），按 `current_repo > global, origin='user' > 'agent', last_confirmed_at DESC, updated_at DESC` 顺序装入（任一偏好超出剩余预算即 `break`，禁止低优先级短条目跨级插队）；`title_map` 按严格优先级装入（全部排除在 `included_ids` 外且零重复）：(a) 溢出的 `pinned = 1` 偏好 → (b) `current_scope + global` 的 `pinned = 1` `skill`（按 `current_repo > global, origin='user' > 'agent', last_confirmed_at DESC, updated_at DESC`）→ (c) 当前作用域非置顶 `skill`、非置顶 `preference` 与 `experience`/`fact`。非 `pinned` `global` 偏好与非 `pinned` `global` `skill` 均绝不占用无关仓库的 Bootstrap 正文或 `title_map`（`scope="global"` 时正常列入全局 `title_map`），交由 `/v1/recall` 与 Read Watcher 按需召回。
 5. **`POST /v1/recall`**：
@@ -91,6 +91,7 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
 
 ### 3.2 CLI 命令
 - `npx github:TideDra/LiteMem setup [--profile PATH] [--with-manager]` — 安装 DSH 适配器并验证向量服务
+- `npx github:TideDra/LiteMem setup --harness codex` — 安装 Codex 的命令钩子和专用 MCP 网关。在官方 `/hooks` 审核后，日常直接运行 `codex`
 - `npx github:TideDra/LiteMem serve` — 启动本地 HTTP + MCP 服务
 - `npx github:TideDra/LiteMem mcp-stdio` — stdio MCP 模式（供仅支持 stdio 的客户端使用）
 - `litemem reindex` — 重建 FTS5 与向量索引
@@ -99,6 +100,15 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
 - `litemem restore <id> [--reason <text>] [--json]` — 无损恢复被误删或被覆盖的记忆并重建检索索引
 
 ---
+
+### 3.3 原版 Codex CLI 的接入边界
+
+[Codex 适配器](docs/codex-cli-plan.zh-CN.md)使用官方交互终端与共享 App Server。受信任的 `SessionStart` 按需拉起或复用独立的 LiteMem 工作进程。同一配置目录的会话默认共享该进程，按父线程、轮次和调用 ID 隔离任务。工作进程异常退出后可由后续钩子重新拉起，空闲时自动退出。`serve` 仍单独负责数据存取和检索。
+
+- 工作进程通过独立连接确认当前父线程已在本机 App Server 加载。无法确认时保留 Bootstrap、快速召回和主动读取。后台模型任务只使用临时 Prediction Fork，沿用父线程模型配置和权限。
+- 工具钩子记录调用和结果。`PreModelRequest` 仅在有未完成记录时触发按需回查。Watcher 的结果由同轮后续同步工具钩子投递。轮次结束时丢弃迟到结果。
+- 终端关闭和 `SessionEnd` 可能相隔一段时间。若父线程先被卸载，最后一次提取可能失败。保留未处理增量，恢复同一会话时重试。提取器与整理器通过专用 MCP 网关和 Core 写租约限制写入。
+- 非交互 `codex exec`、`--no-daemon` 和指定命名配置的会话无法保证有可访问的共享父线程。接入方式、权限限制和实测边界见[安装说明](docs/setup.zh-CN.md#codex-cli)。
 
 ## 4. Harness 侧设计（首发 DSH 适配器 `adapters/dsh/`）
 

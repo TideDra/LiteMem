@@ -8,6 +8,7 @@
   <a href="README.zh-CN.md">简体中文</a> ·
   <a href="#proactive-memory">Watcher</a> ·
   <a href="#dsh-quickstart">DSH quickstart</a> ·
+  <a href="#codex-cli-quickstart">Codex CLI quickstart</a> ·
   <a href="#how-recall-works">Retrieval</a> ·
   <a href="docs/benchmark.md">Benchmark</a> ·
   <a href="DESIGN.md">Architecture (中文)</a>
@@ -22,7 +23,7 @@
 > [!NOTE]
 > **LiteMem is experimental.** APIs, configuration, and memory management behavior may change between versions. Back up your memory database before upgrading.
 
-**LiteMem requires a native integration with the harness that runs the agent.** [DeepSeek Harness (DSH)](adapters/dsh/) is currently the only fully supported harness. Adapters for other harnesses are in development.
+**Proactive memory needs access to the agent loop.** [DeepSeek Harness (DSH)](adapters/dsh/) integrates directly with that loop. The experimental [Codex CLI adapter](adapters/codex/) uses the official TUI, hooks and Prediction Forks on Unix. Both can share a LiteMem service.
 
 ## Proactive memory
 
@@ -58,11 +59,9 @@ The [DSH adapter](adapters/dsh/runtime.ts) waits for the tool batch to finish, t
 
 In the CI example, the first memory might be a single warning about shared files. Later fixes could turn it into a reusable **parallel test setup** skill covering worker IDs, database creation, teardown, and a check for isolation.
 
-## DSH quickstart
+## Start the memory service
 
-You’ll need Node.js 26+, npm, Git, and a DSH profile with a chat model. This example uses a local Ollama instance with `qwen3-embedding:0.6b`.
-
-**1. Configure embeddings and start hybrid retrieval**
+Both quickstarts use Node.js 26+, npm, Git, and a local Ollama instance with `qwen3-embedding:0.6b`. Start the service once and leave it running.
 
 BM25 matches identifiers like `SQLITE_BUSY`. Embeddings can connect “workers competing for the same data” with “give each test worker its own database.” LiteMem combines both rankings.
 
@@ -77,9 +76,30 @@ export LITEMEM_EMBEDDING_QUERY_INSTRUCTION='Given a web search query, retrieve r
 npx github:TideDra/LiteMem serve
 ```
 
-**2. Install the DSH plugins in another terminal**
+> [!IMPORTANT]
+> Keep the service on loopback. The HTTP API has no built-in authentication. Anyone with access can read and change memories. Scopes guide retrieval and provide no access control. The embedding service can receive memories, queries and redacted history excerpts.
 
-Start DSH Web once to create its profile. Leave LiteMem running and install the proactive memory adapter and web manager.
+## Codex CLI quickstart
+
+Use the official Codex CLI **0.180.0** on Unix with a working model configuration. [Start the memory service](#start-the-memory-service), then install the adapter in a second terminal.
+
+```sh
+npx github:TideDra/LiteMem setup --harness codex
+```
+
+Open `codex`, review the LiteMem commands in `/hooks` and trust them if they match your installation. Start a new session in your project. **The everyday command stays the same.**
+
+```sh
+codex
+```
+
+On a normal interactive session, the `SessionStart` hook starts or reuses a local LiteMem worker. The worker connects to Codex’s shared App Server and uses temporary Prediction Forks for the Watcher, extraction and automatic consolidation. Your model configuration stays unchanged. Forks inherit the parent’s permissions and consume additional tokens.
+
+If the shared App Server cannot confirm the active thread, LiteMem falls back to startup context, prompt recall and explicit reads. A short turn may end before the Watcher can deliver a memory. See [supported sessions, tool restrictions and uninstall instructions](docs/setup.md#codex-cli).
+
+## DSH quickstart
+
+Configure a chat model in DSH and start DSH Web once to create its profile. [Start the memory service](#start-the-memory-service) and install the adapter and web manager in another terminal.
 
 ```sh
 npx github:TideDra/LiteMem setup --with-manager
@@ -87,7 +107,7 @@ npx github:TideDra/LiteMem setup --with-manager
 
 Setup backs up the profile before editing it and sends a test query to the running service. Look for `Embedding check passed` and the vector dimension, then restart DSH. If you use another embedding service, adjust the model, URL, key, and query instruction. See [custom profiles, checks, and rollback](docs/setup.md).
 
-**3. Inspect memory activity in DSH Web**
+**Inspect memory activity in DSH Web**
 
 Tell the agent a lasting preference, such as “When fixing a bug, add a regression test,” and ask it to remember. Once you see the write in the turn’s memory activity, open a new session in the same project and work on a related issue. Expand memory activity to see what was recalled.
 
@@ -99,10 +119,7 @@ Tell the agent a lasting preference, such as “When fixing a bug, add a regress
 
 </details>
 
-The embedding service receives memory text and queries. The sidecar uses model calls through DSH and may send conversation and tool context to its configured provider.
-
-> [!IMPORTANT]
-> Keep the service on loopback. The HTTP API has no built-in authentication. Anyone with access can read and change memories. Scopes guide retrieval and provide no access control.
+The sidecar uses model calls through DSH and may send conversation and tool context to its configured provider.
 
 ## How recall works
 
@@ -140,7 +157,7 @@ In one 36-task MemoryBench comparison, DSH passed **35 tasks with LiteMem** and 
 
 ## Development
 
-For a new harness adapter, see the [DSH runtime hooks](adapters/dsh/runtime.ts) and the [core API guide](docs/core.md). Registering MCP tools alone cannot observe the agent loop or inject memories between reasoning steps.
+For a new harness adapter, see the [DSH runtime hooks](adapters/dsh/runtime.ts), [Codex event handling](adapters/codex/runtime.ts) and [core API guide](docs/core.md). Registering MCP tools alone cannot observe the agent loop or inject memories between reasoning steps.
 
 ```sh
 npm ci

@@ -1,7 +1,7 @@
 {
   "name": "litemem",
   "version": "0.1.0-alpha.1",
-  "description": "Proactive memory for DeepSeek Harness with a background Watcher, hybrid retrieval, and incremental learning.",
+  "description": "Proactive memory for Codex CLI and DeepSeek Harness with a background Watcher, hybrid retrieval, and incremental learning.",
   "type": "module",
   "bin": {
     "litemem": "bin/litemem.mjs"
@@ -19,11 +19,12 @@
     "build:binary": "node scripts/build-binary.mjs",
     "start": "node src/cli.ts serve",
     "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.ts adapters/dsh/test/*.test.ts adapters/dsh-manager/test/*.test.ts bench/memorybench/test/*.test.ts",
+    "test": "node --test test/*.test.ts adapters/codex/test/*.test.ts adapters/dsh/test/*.test.ts adapters/dsh-manager/test/*.test.ts bench/memorybench/test/*.test.ts",
     "test:integration": "LITEMEM_TEST_REAL_DSH=1 npm test"
   },
   "devDependencies": {
     "@types/node": "^25.0.0",
+    "@types/ws": "^8.18.2",
     "typescript": "^5.8.0"
   },
   "license": "MIT",
@@ -34,7 +35,12 @@
   "files": [
     "bin/*.mjs",
     "src/*.ts",
+    "adapters/codex/*.*",
     "adapters/dsh/*.*",
     "adapters/dsh-manager/*.*"
-  ]
+  ],
+  "dependencies": {
+    "smol-toml": "^1.9.1",
+    "ws": "^8.23.4"
+  }
 }

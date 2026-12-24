@@ -8,6 +8,7 @@
   <a href="README.md">English</a> ·
   <a href="#主动记忆">Watcher</a> ·
   <a href="#dsh-快速开始">DSH 快速开始</a> ·
+  <a href="#codex-cli-快速开始">Codex CLI 快速开始</a> ·
   <a href="#召回原理">召回原理</a> ·
   <a href="docs/benchmark.md">评测</a> ·
   <a href="DESIGN.md">架构设计</a>
@@ -22,7 +23,7 @@
 > [!NOTE]
 > **LiteMem 目前处于实验阶段。** 接口、配置和记忆管理行为可能随版本调整。升级前建议备份记忆数据库。
 
-**完整的 LiteMem 需要在 Harness 层接入智能体的执行循环。** 目前只有 [DeepSeek Harness（DSH）](adapters/dsh/) 提供完整的原生支持，其他 Harness 的适配仍在开发中。
+**主动记忆需要接入智能体的执行循环。** [DeepSeek Harness（DSH）](adapters/dsh/) 提供原生接入。[Codex CLI 实验适配器](adapters/codex/) 在 Unix 上通过官方 TUI、Hooks 和 Prediction Fork 接入。两者可以共用同一个 LiteMem 服务。
 
 ## 主动记忆
 
@@ -58,11 +59,9 @@
 
 回到 CI 的例子，最初的记忆可能只有一句“别让测试进程共用数据库”。随着更多修复得到验证，它可以逐步演化成一份**并行测试环境搭建指南**，写清如何分配进程标识、创建独立数据库、清理临时文件，以及验证进程之间确实互不干扰。
 
-## DSH 快速开始
+## 启动记忆服务
 
-准备好 Node.js 26+、npm、Git 和已配置对话模型的 DSH。示例使用本机运行的 Ollama 和 `qwen3-embedding:0.6b`。
-
-**1. 配置 Embedding，启动混合检索**
+两种接入方式都需要 Node.js 26+、npm 和 Git。示例使用本机运行的 Ollama 和 `qwen3-embedding:0.6b`。启动一次服务后保持运行。
 
 BM25 能精确匹配 `SQLITE_BUSY`，Embedding 则能把“多个进程争用同一份数据”与“每个测试进程使用独立数据库”联系起来。LiteMem 会合并两路结果。
 
@@ -77,9 +76,30 @@ export LITEMEM_EMBEDDING_QUERY_INSTRUCTION='Given a web search query, retrieve r
 npx github:TideDra/LiteMem serve
 ```
 
-**2. 在另一个终端安装 DSH 插件**
+> [!IMPORTANT]
+> 建议只监听本机回环地址。HTTP API 未内置身份验证，能访问服务的人都可以读写记忆。作用域用于控制检索范围，不提供访问权限隔离。Embedding 服务可能收到记忆文本、查询和脱敏后的会话片段。
 
-先启动过一次 DSH Web，让它创建默认配置。保持 LiteMem 服务运行，执行以下命令安装主动记忆和网页管理插件。
+## Codex CLI 快速开始
+
+在 Unix 上使用已配置好模型的官方 Codex CLI **0.180.0**。[启动记忆服务](#启动记忆服务)后，在第二个终端安装适配器。
+
+```sh
+npx github:TideDra/LiteMem setup --harness codex
+```
+
+打开 `codex`，在 `/hooks` 中核对并信任本次安装的 LiteMem 命令。然后在项目目录新开会话。**以后照常运行原来的命令。**
+
+```sh
+codex
+```
+
+普通交互会话的 `SessionStart` 钩子会按需启动或复用本机 LiteMem 工作进程。它连接 Codex 的共享 App Server，通过临时 Prediction Fork 运行 Watcher、增量提取和自动整理。无需修改模型配置。Fork 继承父线程权限，会额外消耗 token。
+
+若无法通过共享 App Server 确认当前线程，LiteMem 回退到启动上下文、用户消息快速召回和主动读取。短任务可能在 Watcher 送达记忆前结束。详见[适用会话、工具限制和卸载说明](docs/setup.zh-CN.md#codex-cli)。
+
+## DSH 快速开始
+
+配置 DSH 对话模型并启动一次 DSH Web，让它创建默认配置。[启动记忆服务](#启动记忆服务)后，在另一个终端安装主动记忆和网页管理插件。
 
 ```sh
 npx github:TideDra/LiteMem setup --with-manager
@@ -87,7 +107,7 @@ npx github:TideDra/LiteMem setup --with-manager
 
 安装程序会备份原配置，并向正在运行的服务发送一条测试查询。确认输出中有 `Embedding check passed` 和模型维度，再重启 DSH。若使用其他向量服务，请按模型要求调整地址、密钥和查询指令。详见[自定义配置、检查与回退](docs/setup.zh-CN.md)。
 
-**3. 在 DSH Web 中查看记忆活动**
+**在 DSH Web 中查看记忆活动**
 
 在项目会话中告诉智能体一条长期偏好，例如“修复 bug 后请补一条回归测试”，并请它记住。确认本轮出现写入记录后，在同一项目新开会话，继续处理一个相关问题。展开记忆活动查看召回了哪些记录。
 
@@ -99,10 +119,7 @@ npx github:TideDra/LiteMem setup --with-manager
 
 </details>
 
-Embedding 服务会收到记忆文本和查询。旁路任务通过 DSH 调用模型，可能将对话和工具上下文发送给所配置的模型服务。
-
-> [!IMPORTANT]
-> 建议只监听本机回环地址。HTTP API 未内置身份验证，能访问服务的人都可以读写记忆。作用域用于控制检索范围，不提供访问权限隔离。
+旁路任务通过 DSH 调用模型，可能将对话和工具上下文发送给所配置的模型服务。
 
 ## 召回原理
 
@@ -140,7 +157,7 @@ LiteMem 采用软删除，已被新记录取代的记忆也可以恢复。服务
 
 ## 本地开发
 
-开发新 Harness 适配器时，可参考 [DSH 执行钩子](adapters/dsh/runtime.ts)和[核心接口指南](docs/core.zh-CN.md)。仅注册 MCP 工具无法观察智能体执行过程，也无法在推理步骤之间主动注入记忆。
+开发新 Harness 适配器时，可参考 [DSH 执行钩子](adapters/dsh/runtime.ts)、[Codex 事件处理](adapters/codex/runtime.ts)和[核心接口指南](docs/core.zh-CN.md)。仅注册 MCP 工具无法观察智能体执行过程，也无法在推理步骤之间主动注入记忆。
 
 ```sh
 npm ci

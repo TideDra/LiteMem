@@ -1,6 +1,55 @@
-# DSH setup
+# Install a LiteMem adapter
 
-[简体中文](setup.zh-CN.md) · [Quickstart](../README.md#dsh-quickstart)
+[简体中文](setup.zh-CN.md) · [Start the memory service](../README.md#start-the-memory-service) · [Codex CLI](#codex-cli) · [DSH](#dsh)
+
+## Codex CLI
+
+The experimental integration targets the official **0.180.0** interactive TUI on Unix. Use your existing Codex login and model configuration. Use the same `CODEX_HOME` for setup, hook review and daily use. It defaults to `~/.codex`.
+
+1. [Configure embeddings](../README.md#start-the-memory-service) and keep `npx github:TideDra/LiteMem serve` running.
+2. In another terminal run `npx github:TideDra/LiteMem setup --harness codex`. Check the embedding result. For a custom service, set `LITEMEM_URL` before setup.
+3. Open `codex`. Choose **Review hooks** if prompted or run `/hooks`. This version registers ten events with the same Node command. Verify the command against your installation before trusting it. Setup cannot grant trust. Review changed commands again after an upgrade.
+4. Start a fresh session by running `codex` in your project. Continue to use this command for everyday work.
+
+To check the write path, ask Codex to remember a durable preference with `trigger_memory_update`. **`completed` means the extraction finished.** Inspect `createdIds` and `updatedIds` to see which records changed. If both are empty, the extractor created or updated nothing. It may have found an existing rule. In a fresh session in the same project, ask Codex to verify the content with `memory_search`.
+
+### When background tasks run
+
+A trusted `SessionStart` hook starts a local LiteMem worker on demand. Sessions in the same Codex home normally share it. After an unexpected exit, a subsequent session hook can restart the worker. Once no watched threads or tasks remain, it exits after an hour of inactivity by default. Set `LITEMEM_CODEX_IDLE_MS` to adjust this delay in milliseconds. The worker also exits when the App Server disconnects or the adapter is uninstalled. Keep the memory service running independently. The worker manages Codex sessions and model calls, while `serve` provides storage and retrieval.
+
+The default interactive `codex` command can use the official local App Server daemon. The worker checks that the daemon has the current parent thread loaded. If it cannot verify that parent, LiteMem retains Bootstrap, Fast Recall and explicit reads. The Watcher, `trigger_memory_update`, automatic extraction and consolidation require a verified parent.
+
+- `codex exec` is non-interactive. `codex --no-daemon` uses an embedded server. A named Codex profile (`codex --profile NAME`) or launch-specific overrides may also select an embedded server. Do not count on Forks in these modes, even if another terminal has a running daemon.
+- LiteMem’s `setup --harness codex --profile PATH` chooses a Codex home directory for installation. Set `CODEX_HOME` to that directory when using Codex. The CLI’s own `--profile NAME` selects named configuration.
+- Closing the TUI can leave the thread loaded. Codex may send `SessionEnd` later, and the thread may unload before final extraction starts. Use `trigger_memory_update` during the conversation and check its result when a write needs confirmation.
+- If the worker disconnects during startup or prompt submission, LiteMem tries to read Bootstrap or Fast Recall directly from Core. It does not replay write requests.
+
+### What changes in Codex
+
+- Setup adds command hooks to `hooks.json` and a dedicated stdio MCP server named `litemem` to `config.toml`. It stages a versioned runtime under `$CODEX_HOME/litemem/runtime/`, tracks the installation in `litemem/install.json` and backs up changed files under `litemem/backup-*`. Protect this directory as you would the original configuration. Resolve a conflicting `mcp_servers.litemem` entry before retrying.
+- Each background task creates a temporary Prediction Fork of a live parent thread. This uses your existing Codex login and model configuration. No separate sidecar API key is needed. The provider can receive conversation and tool context. Forks consume additional tokens and prompt cache hits are not guaranteed.
+- If a tool result is missing or a shell exit status needs checking, `PreModelRequest` signals the worker to look it up. The worker can retry a missing result once at the next sampling request in the same turn. Only a later synchronous tool hook can deliver the Watcher’s findings. A short turn may end before delivery. LiteMem discards late results without requesting another turn.
+- Pending extraction data and consolidation status live in `$CODEX_HOME/litemem/state/`. Protect that directory even after uninstall. The Codex and DSH adapters keep their own consolidation counters. If both use the same Core, set `LITEMEM_AUTO_CONSOLIDATION=false` when launching one of them to avoid duplicate checks.
+- When resuming, LiteMem looks for previously delivered memories after the latest compaction. An unreadable, ambiguous or oversized transcript can lead to repeated recall. The lookup reads at most the configured `LITEMEM_MAX_BODY_BYTES` budget.
+- `session_search` reads local history and builds a separate SQLite cache under `$XDG_CACHE_HOME/litemem/codex/` (default `~/.cache/litemem/codex/`). When connected to the local daemon, the adapter uses the App Server’s thread list and requests current-account filtering for ChatGPT. Local file discovery without a socket is scoped to `CODEX_HOME`. Keep separate homes for separate accounts in that mode. History IDs look like `codex:<threadId>`. Embeddings may send redacted history excerpts to the configured endpoint. Redaction cannot identify every secret.
+
+### Tool permissions and failure behavior
+
+Forks inherit the parent’s permissions. Setup configures automatic approval for the LiteMem MCP tools. The gateway checks the caller's role on execution. The main thread may request extraction, the Watcher may only search and read, and authorized extractor and consolidator tasks perform mutations under a writer lease. Do not also attach the unrestricted [core MCP server](core.md#access-the-core-over-mcp) to this profile.
+
+Review your existing shell, network and MCP permissions first. LiteMem uses `PreToolUse` to deny unrelated tools to background tasks. These hooks provide no additional sandbox isolation. An untrusted hook may be skipped and an empty successful response can allow a call. Conversely, `onFailure: "block"` can block a matching main-thread command when a hook crashes, times out or emits invalid JSON. If regular tools stop working, check `/hooks`, the installed runtime and Node.js path. Reinstall or uninstall the integration before resuming work.
+
+### Uninstall from Codex
+
+Close the interactive sessions using this installation and use the same Codex home as setup.
+
+```sh
+npx github:TideDra/LiteMem setup --harness codex --uninstall
+```
+
+This removes LiteMem's managed hooks and MCP configuration. Restart Codex. The memory database, history cache, runtime files and backups remain on disk.
+
+## DSH
 
 Start DSH once to initialize its profile. Follow the quickstart to launch LiteMem with your embedding settings. In another terminal, install the proactive memory adapter into the DSH Web profile.
 
@@ -8,20 +57,20 @@ Start DSH once to initialize its profile. Follow the quickstart to launch LiteMe
 npx github:TideDra/LiteMem setup
 ```
 
-Restart DSH to load the new bundle. To add the web manager or select a different profile, pass the directory containing the profile's `package.json`.
+Restart DSH to load the new bundle. The `--with-manager` option is exclusive to DSH and adds the web manager. To select a different profile, pass the directory containing its `package.json`.
 
 ```sh
 npx github:TideDra/LiteMem setup --profile "$HOME/.dsh/profiles/web" --with-manager
 ```
 
-## What changes
+### What changes in DSH
 
 - The default profile is `$DSH_HOME/profiles/web`, falling back to `~/.dsh/profiles/web`. Setup checks that `package.json` contains an array at `dsh.profile.bundles`.
 - Setup copies the plugins and their shared TypeScript sources into a versioned directory under the profile's `.litemem/`. The plugins continue to load after the npx cache is cleared.
 - It links the selected plugins into `node_modules/@local/`, adds matching `link:` dependencies and appends missing bundle names. The adapter is `@local/dsh-litemem-memory`. The optional manager is `@local/dsh-litemem-manager`.
 - Before editing the manifest, setup saves its exact contents to a private backup under `.litemem/` and prints the path. Repeating setup with the same files keeps the manifest intact. An existing manual installation is left untouched and reported as a conflict.
 
-## Service check
+### Service check
 
 Setup checks the running service at `LITEMEM_URL` (default `http://127.0.0.1:1940`). It requests `/v1/health`, then sends the synthetic text `LiteMem setup` to `/v1/embed` in query mode. This can incur a provider request. Setup never stores provider credentials or writes a memory. Keep your embedding configuration in the environment that runs the service. When using a custom service address, provide the same `LITEMEM_URL` to DSH and setup.
 
@@ -34,6 +83,6 @@ Pass `--json` to inspect `service.status`. The command exits successfully if the
 | `disabled` | Restart the service with embeddings enabled. |
 | `embedding_failed` | Check the service's model, provider URL, credentials and timeout. |
 
-## Roll back
+### Roll back DSH
 
 Stop DSH before editing the profile. If you have made no other edits since setup, restore the backup as `package.json`. Otherwise merge just the affected entries from the backup into `dependencies` and `dsh.profile.bundles`. Remove only the symlinks created by setup under `node_modules/@local/`. When reverting to an earlier installation, point those links at the previous `link:` paths from the backup. Restart DSH. Keep older copies under `.litemem/` while any profile link or backup still depends on them.

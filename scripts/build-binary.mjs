@@ -13,7 +13,13 @@ try {
   const output = join(stage, name);
   const config = join(stage, "sea.json");
   // Include the same plugin and shared source tree that setup installs.
-  const assets = Object.fromEntries([...runtimeFiles().files.keys()].map(file => [file.replaceAll("\\", "/"), file]));
+  const assets = {};
+  for (const [file, data] of [...runtimeFiles().files, ...runtimeFiles(true).files]) {
+    const dest = join(stage, "assets", file);
+    mkdirSync(resolve(dest, ".."), { recursive: true });
+    writeFileSync(dest, data);
+    assets[file.replaceAll("\\", "/")] = dest;
+  }
   writeFileSync(main, `import { runCli } from "./src/cli.ts";
 try {
   process.exitCode = await runCli();
