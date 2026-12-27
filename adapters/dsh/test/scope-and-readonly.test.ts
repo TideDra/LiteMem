@@ -510,6 +510,16 @@ describe("DSH Read-Only Temporary Session Enforcement", () => {
           `${scenario.label}: Write Extractor LLM call must NEVER execute in a read-only session`,
         );
 
+        if (options.purpose === "litemem-recall-gate") {
+          yield {
+            type: "text-delta",
+            index: 0,
+            text: JSON.stringify({ selected_ids: [recallMemoryId] }),
+          };
+          yield { type: "finish", reason: { kind: "stop" } };
+          return;
+        }
+
         watcherLlmRound++;
         if (watcherLlmRound === 1) {
           yield {

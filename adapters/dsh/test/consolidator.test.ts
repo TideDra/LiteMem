@@ -905,7 +905,10 @@ describe("Autonomous Background Global Consolidator, Guardrails, and Usage-Hit W
       });
 
       let watcherStep = 0;
-      h.host.llmHandler = () => {
+      h.host.llmHandler = (opts) => {
+        if (opts.purpose === "litemem-recall-gate") {
+          return makeStopTurn('{"selected_ids":[]}');
+        }
         watcherStep++;
         if (watcherStep === 1) {
           return makeToolCallTurn([

@@ -3,6 +3,9 @@ import type {
   BootstrapResponse,
   CreateParams,
   CreateResponse,
+  D2dCalibrationFeedbackEvent,
+  D2dCalibrationState,
+  D2dFeedbackResponse,
   DeleteDoctorCooldownsResponse,
   DeleteParams,
   DeleteResponse,
@@ -409,6 +412,71 @@ export class LiteMemClient {
       totalRecorded += Number(res?.recorded ?? 0);
     }
     return { recorded: totalRecorded };
+  }
+
+  async reportD2dFeedback(
+    events: readonly D2dCalibrationFeedbackEvent[],
+    signalOrOptions?: AbortSignal | LiteMemRequestOptions,
+  ): Promise<D2dFeedbackResponse> {
+    if (!Array.isArray(events) || events.length === 0) {
+      return { recorded: 0, calibrated: false, state: null };
+    }
+    const sanitized: D2dCalibrationFeedbackEvent[] = [];
+    for (const ev of events) {
+      if (!ev || typeof ev !== "object") continue;
+      if (
+        ev.task !== "conflict_guard" &&
+        ev.task !== "near_duplicate" &&
+        ev.task !== "skill_promote" &&
+        ev.task !== "skill_absorb"
+      ) {
+        continue;
+      }
+      if (typeof ev.cosine !== "number" || !Number.isFinite(ev.cosine) || ev.cosine < -1 || ev.cosine > 1) {
+        continue;
+      }
+      if (ev.label !== 0 && ev.label !== 1) continue;
+      const clean: D2dCalibrationFeedbackEvent = {
+        task: ev.task,
+        cosine: ev.cosine,
+        label: ev.label,
+        ...(typeof ev.weight === "number" && Number.isFinite(ev.weight) && ev.weight > 0 && ev.weight <= 10
+          ? { weight: ev.weight }
+          : {}),
+        ...(ev.source === "write_extractor" || ev.source === "consolidator" || ev.source === "manual"
+          ? { source: ev.source }
+          : {}),
+        ...(typeof ev.pair_key === "string" && ev.pair_key.trim().length > 0
+          ? { pair_key: ev.pair_key.trim().slice(0, 256) }
+          : {}),
+      };
+      sanitized.push(clean);
+    }
+    if (sanitized.length === 0) {
+      return { recorded: 0, calibrated: false, state: null };
+    }
+
+    const opts = normalizeRequestOptions(signalOrOptions);
+    let totalRecorded = 0;
+    let calibrated = false;
+    let state: D2dCalibrationState | null = null;
+    for (let i = 0; i < sanitized.length; i += 100) {
+      const chunk = sanitized.slice(i, i + 100);
+      const res = await this.requestJson<D2dFeedbackResponse>(
+        "POST",
+        "/v1/calibration/d2d-feedback",
+        { events: chunk },
+        opts,
+      );
+      totalRecorded += Number(res?.recorded ?? 0);
+      if (typeof res?.calibrated === "boolean") {
+        calibrated = res.calibrated;
+      }
+      if (res && "state" in res) {
+        state = res.state ?? null;
+      }
+    }
+    return { recorded: totalRecorded, calibrated, state };
   }
 
   async getDoctor(

@@ -22,6 +22,8 @@ import {
   type ConsolidatorTrigger,
   type CreateParams,
   type CreateResponse,
+  type D2dCalibrationFeedbackEvent,
+  type D2dCalibrationTask,
   type DeleteParams,
   type DeleteResponse,
   type DoctorColdStaleFact,
@@ -145,6 +147,89 @@ function getWorkItemCooldownTarget(item: ConsolidationWorkItem): {
         memberIds: [item.fact.memory.id],
       };
   }
+}
+
+function extractClusterCosine(cluster: {
+  min_cosine?: number;
+  avg_cosine?: number;
+  max_similarity: number;
+}): number | null {
+  for (const raw of [cluster.min_cosine, cluster.avg_cosine, cluster.max_similarity]) {
+    if (typeof raw === "number" && Number.isFinite(raw) && raw >= -1 && raw <= 1) {
+      return raw;
+    }
+  }
+  return null;
+}
+
+/**
+ * Build D2D calibration feedback events from resolved consolidator work items:
+ * - `near_duplicate` -> task `"near_duplicate"`
+ * - `skill_promotion` (`promote_new` -> `"skill_promote"`, `absorb_into_skill` -> `"skill_absorb"`)
+ * - Positive (`label: 1`) when any cluster member was actually mutated/merged/promoted/absorbed.
+ * - Negative (`label: 0`) when the cluster was explicitly dismissed into `doctor_cooldowns`.
+ * - Uses cluster `min_cosine` (falling back to `avg_cosine`, then `max_similarity`) and
+ *   deterministic `pair_key = cluster.fingerprint`.
+ */
+export function buildConsolidatorD2dFeedbackEvents(
+  workItems: readonly ConsolidationWorkItem[],
+  mutatedIds: ReadonlySet<string>,
+  cooledFingerprints: ReadonlySet<string>,
+): D2dCalibrationFeedbackEvent[] {
+  const events: D2dCalibrationFeedbackEvent[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const item of workItems) {
+    if (item.category !== "near_duplicate" && item.category !== "skill_promotion") {
+      continue;
+    }
+
+    const task: D2dCalibrationTask =
+      item.category === "near_duplicate"
+        ? "near_duplicate"
+        : item.cluster.type === "absorb_into_skill"
+          ? "skill_absorb"
+          : "skill_promote";
+
+    const cluster = item.cluster as {
+      fingerprint: string;
+      min_cosine?: number;
+      avg_cosine?: number;
+      max_similarity: number;
+    };
+    const fingerprint =
+      typeof cluster.fingerprint === "string" ? cluster.fingerprint.trim() : "";
+    if (!fingerprint || seenKeys.has(fingerprint)) continue;
+
+    const cosine = extractClusterCosine(cluster);
+    if (cosine === null) continue;
+
+    const { memberIds } = getWorkItemCooldownTarget(item);
+    const wasMutated = memberIds.some((mid) => mutatedIds.has(mid));
+    const wasCooled = cooledFingerprints.has(fingerprint);
+
+    if (wasMutated) {
+      seenKeys.add(fingerprint);
+      events.push({
+        task,
+        cosine,
+        label: 1,
+        source: "consolidator",
+        pair_key: fingerprint,
+      });
+    } else if (wasCooled) {
+      seenKeys.add(fingerprint);
+      events.push({
+        task,
+        cosine,
+        label: 0,
+        source: "consolidator",
+        pair_key: fingerprint,
+      });
+    }
+  }
+
+  return events;
 }
 
 /**
@@ -1477,6 +1562,13 @@ export class GlobalConsolidator {
           ? Math.min(MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS, Math.floor(this.opts.reviewCooldownMs))
           : DEFAULT_CONSOLIDATE_REVIEW_COOLDOWN_MS;
 
+      const mutatedIds = new Set<string>([
+        ...createdIds,
+        ...updatedIds,
+        ...supersededIds,
+        ...deletedIds,
+      ]);
+      const cooledFingerprints = new Set<string>();
       let cooledCount = 0;
       if (
         succeeded &&
@@ -1485,12 +1577,6 @@ export class GlobalConsolidator {
         deletesUsed < maxDeletesPerRun &&
         reviewCooldownMs > 0
       ) {
-        const mutatedIds = new Set<string>([
-          ...createdIds,
-          ...updatedIds,
-          ...supersededIds,
-          ...deletedIds,
-        ]);
         const cooldownBatch: RecordDoctorCooldownInput[] = [];
         for (const item of workItems) {
           const { fingerprint, category, memberIds } = getWorkItemCooldownTarget(item);
@@ -1515,11 +1601,39 @@ export class GlobalConsolidator {
               leaseToken,
             });
             cooledCount = Number(coolRes?.recorded ?? 0);
+            if (Array.isArray(coolRes?.items) && coolRes.items.length > 0) {
+              for (const rec of coolRes.items) {
+                if (typeof rec?.fingerprint === "string" && rec.fingerprint.trim().length > 0) {
+                  cooledFingerprints.add(rec.fingerprint.trim());
+                }
+              }
+            } else if (cooledCount > 0) {
+              for (const cooledItem of cooldownBatch) {
+                cooledFingerprints.add(cooledItem.fingerprint);
+              }
+            }
           } catch (err) {
             this.opts.log?.(
               `consolidator best-effort cooldown recording failed: ${err instanceof Error ? err.message : String(err)}`,
             );
           }
+        }
+      }
+
+      if (leaseLostReason === null) {
+        const d2dEvents = buildConsolidatorD2dFeedbackEvents(
+          workItems,
+          mutatedIds,
+          cooledFingerprints,
+        );
+        if (d2dEvents.length > 0) {
+          void this.opts.client
+            .reportD2dFeedback(d2dEvents, controller.signal)
+            .catch((err) => {
+              this.opts.log?.(
+                `consolidator best-effort d2d-feedback reporting failed: ${err instanceof Error ? err.message : String(err)}`,
+              );
+            });
         }
       }
 

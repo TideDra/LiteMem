@@ -115,6 +115,14 @@ export interface EmbedResponse {
 export type AdapterRole = "main" | "fork_read_watcher" | "fork_write_extractor";
 
 /**
+ * Per-turn Layer 2 recall mode on the DSH read path:
+ * - `"session_gate"`: default synchronous single-shot LLM Recall Gate over `/v1/search` candidates.
+ * - `"heuristic"`: legacy `/v1/recall` rule-based threshold gate.
+ * - `"off"`: disable Layer 2 per-turn recall completely.
+ */
+export type RecallMode = "session_gate" | "heuristic" | "off";
+
+/**
  * Dual-Mode Sidecar routing strategy:
  * - `"auto"`: route models matching `parallelShadowModelPatterns` (e.g. Gemini) to
  *   the persistent append-only Parallel Shadow Memory Agent, and keep shared-prefix Fork
@@ -477,8 +485,20 @@ export interface LiteMemDshConfig {
   bootstrapMaxTokens: number;
   /** Bootstrap title map limit. Default: 18 */
   bootstrapTitleMapLimit: number;
-  /** Max items per /v1/recall injection. Default: 5 */
+  /** Max items per /v1/recall or Session Recall Gate injection. Default: 5 */
   recallLimit: number;
+  /** Per-turn Layer 2 recall mode (env: `LITEMEM_RECALL_MODE`). Default: `"session_gate"` */
+  recallMode: RecallMode;
+  /** Top-K candidates fetched from `/v1/search` for Session Recall Gate (env: `LITEMEM_RECALL_GATE_CANDIDATE_LIMIT`). Default: 10 */
+  recallGateCandidateLimit: number;
+  /** Hard wall-clock timeout in ms for Session Recall Gate LLM call (env: `LITEMEM_RECALL_GATE_TIMEOUT_MS`). Default: 15000 */
+  recallGateTimeoutMs: number;
+  /** Optional explicit provider override for Session Recall Gate (env: `LITEMEM_RECALL_GATE_PROVIDER`). */
+  recallGateProvider?: string;
+  /** Optional explicit model override for Session Recall Gate (env: `LITEMEM_RECALL_GATE_MODEL`). */
+  recallGateModel?: string;
+  /** Optional explicit reasoningEffort override for Session Recall Gate (env: `LITEMEM_RECALL_GATE_REASONING_EFFORT`). */
+  recallGateReasoningEffort?: string;
   /** Mid-turn Fork Read Watcher cadence in tool steps (DESIGN.md §4.2: default K=4). */
   readWatcherStepInterval: number;
   /** Max tool-call rounds inside Fork Read Watcher. Default: 3 */
@@ -806,4 +826,80 @@ export interface LiteMemConsolidatorService {
   getActiveStartedAt(): number | null;
   getState(): ConsolidatorState;
   triggerManualRun(): ManualConsolidationTriggerResult;
+}
+
+export type D2dCalibrationTask =
+  | "conflict_guard"
+  | "near_duplicate"
+  | "skill_promote"
+  | "skill_absorb";
+
+export type D2dCalibrationFeedbackSource = "write_extractor" | "consolidator" | "manual";
+
+export interface D2dCalibrationFeedbackEvent {
+  task: D2dCalibrationTask;
+  cosine: number;
+  label: 0 | 1;
+  weight?: number;
+  source?: D2dCalibrationFeedbackSource;
+  pair_key?: string;
+}
+
+export type D2dCalibrationMode = "auto" | "off";
+
+export type D2dCalibrationStateSource =
+  | "default"
+  | "corpus_baseline"
+  | "online_calibrated"
+  | "disabled";
+
+export interface D2dThresholds {
+  conflict_guard: number;
+  near_duplicate: number;
+  skill_promote: number;
+  skill_absorb: number;
+}
+
+export interface D2dCorpusBaseline {
+  vector_count: number;
+  pair_count: number;
+  p50: number;
+  p90: number;
+  p95: number;
+  p98: number;
+  p99: number;
+  computed_at: number;
+}
+
+export interface D2dTaskStats {
+  event_count: number;
+  effective_pos: number;
+  effective_neg: number;
+  n_eff: number;
+  fitted_threshold: number;
+  prior_threshold: number;
+  calibrated_threshold: number;
+  applied_threshold: number;
+  overridden: boolean;
+}
+
+export interface D2dCalibrationState {
+  mode: D2dCalibrationMode;
+  model: string;
+  dim: number;
+  source: D2dCalibrationStateSource;
+  thresholds: D2dThresholds;
+  effective_thresholds: D2dThresholds;
+  overridden_tasks: D2dCalibrationTask[];
+  corpus_baseline: D2dCorpusBaseline | null;
+  tasks: Record<D2dCalibrationTask, D2dTaskStats>;
+  total_events: number;
+  refit_count: number;
+  updated_at: number;
+}
+
+export interface D2dFeedbackResponse {
+  recorded: number;
+  calibrated: boolean;
+  state: D2dCalibrationState | null;
 }

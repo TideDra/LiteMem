@@ -261,6 +261,13 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
         if (values.json) {
           process.stdout.write(`${JSON.stringify(stats, null, 2)}\n`);
         } else {
+          const cal = stats.d2d_calibration;
+          const calLine = cal
+            ? `  D2D calibration:   mode=${cal.mode} source=${cal.source} (${cal.model}/${cal.dim}d) ` +
+              `effective={cg=${cal.effective_thresholds.conflict_guard}, nd=${cal.effective_thresholds.near_duplicate}, ` +
+              `sp=${cal.effective_thresholds.skill_promote}, sa=${cal.effective_thresholds.skill_absorb}} ` +
+              `events=${cal.total_events} refits=${cal.refit_count}\n`
+            : "";
           process.stdout.write(
             `LiteMem Stats:\n` +
               `  DB path:           ${stats.db_path}\n` +
@@ -271,7 +278,8 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
               `  Active by scope:   ${JSON.stringify(stats.by_scope)}\n` +
               `  Active embeddings: ${stats.active_embeddings}\n` +
               `  Embedding models:  ${JSON.stringify(stats.embedding_models)}\n` +
-              `  Revisions:         ${stats.revisions_count}\n`,
+              `  Revisions:         ${stats.revisions_count}\n` +
+              calLine,
           );
         }
       } finally {
@@ -336,6 +344,12 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
           process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
         } else {
           const s = report.summary;
+          const cal = report.d2d_calibration;
+          const calLine = cal
+            ? `  D2D calibration:          mode=${cal.mode} source=${cal.source} ` +
+              `(cg=${cal.effective_thresholds.conflict_guard}, nd=${cal.effective_thresholds.near_duplicate}, ` +
+              `sp=${cal.effective_thresholds.skill_promote}, sa=${cal.effective_thresholds.skill_absorb})\n`
+            : "";
           process.stdout.write(
             `LiteMem Doctor:\n` +
               `  Active memories:          ${s.total_active} (${JSON.stringify(s.by_kind)})\n` +
@@ -345,7 +359,8 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
               `  Skill promotion clusters: ${report.skill_promotion_clusters.length}\n` +
               `  Dead path candidates:     ${report.dead_path_candidates.length}\n` +
               `  Cold stale facts (>${report.stale_fact_days}d): ${report.cold_stale_facts.length}\n` +
-              `  Needs consolidation:      ${report.needs_consolidation ? "yes" : "no"}\n`,
+              `  Needs consolidation:      ${report.needs_consolidation ? "yes" : "no"}\n` +
+              calLine,
           );
         }
       } finally {

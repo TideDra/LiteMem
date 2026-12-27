@@ -45,8 +45,8 @@ function makeTempDb(): { dir: string; dbPath: string } {
 }
 
 describe("Doctor SQLite v4 migration, self-invalidating fingerprints, and review cooldowns", () => {
-  it("migrates SQLite v3 -> v4 idempotently, preserves all existing rows, and passes integrity checks", async () => {
-    assert.equal(SCHEMA_VERSION, 4);
+  it("migrates SQLite v3 -> v5 idempotently, preserves all existing rows, and passes integrity checks", async () => {
+    assert.equal(SCHEMA_VERSION, 5);
     const { dir, dbPath } = makeTempDb();
 
     // 1. Create a genuine v3 database (4 tables, user_version=3, no doctor_cooldowns)
@@ -153,7 +153,7 @@ describe("Doctor SQLite v4 migration, self-invalidating fingerprints, and review
     });
     try {
       const uv = store.db.prepare("PRAGMA user_version").get() as { user_version: number };
-      assert.equal(uv.user_version, 4);
+      assert.equal(uv.user_version, 5);
 
       const quickCheck = store.db.prepare("PRAGMA quick_check").get() as { quick_check: string };
       assert.equal(quickCheck.quick_check, "ok");
@@ -168,7 +168,15 @@ describe("Doctor SQLite v4 migration, self-invalidating fingerprints, and review
         .all() as Array<{ name: string }>;
       assert.deepEqual(
         tables.map((t) => t.name),
-        ["doctor_cooldowns", "memories", "memories_fts", "memory_embeddings", "memory_revisions"],
+        [
+          "d2d_calibration_events",
+          "d2d_calibration_state",
+          "doctor_cooldowns",
+          "memories",
+          "memories_fts",
+          "memory_embeddings",
+          "memory_revisions",
+        ],
       );
 
       const idx = store.db
@@ -212,7 +220,7 @@ describe("Doctor SQLite v4 migration, self-invalidating fingerprints, and review
     });
     try {
       const uv = reopened.db.prepare("PRAGMA user_version").get() as { user_version: number };
-      assert.equal(uv.user_version, 4);
+      assert.equal(uv.user_version, 5);
       const quickCheck = reopened.db.prepare("PRAGMA quick_check").get() as { quick_check: string };
       assert.equal(quickCheck.quick_check, "ok");
       const fkCheck = reopened.db.prepare("PRAGMA foreign_key_check").all();

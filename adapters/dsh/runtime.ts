@@ -28,6 +28,12 @@ import {
 } from "./fork-runner.ts";
 import { runForkReadWatcher } from "./read-watcher.ts";
 import {
+  DEFAULT_RECALL_GATE_CANDIDATE_LIMIT,
+  DEFAULT_RECALL_GATE_TIMEOUT_MS,
+  runRecallGate,
+  type RecallGateRoute,
+} from "./recall-gate.ts";
+import {
   gateReply,
   hasReminderContext,
   type ReminderActivityEvent,
@@ -99,8 +105,10 @@ import {
   type MemoryKind,
   type PartialLiteMemDshConfig,
   type ReadWatcherResult,
+  type RecallMode,
   type SearchParams,
   type SearchResponse,
+  type SearchResultItem,
   type SessionMemoryActivityResponse,
   type SessionRevisionItem,
   type SidecarMode,
@@ -143,6 +151,9 @@ export const DEFAULT_LITEMEM_DSH_CONFIG: LiteMemDshConfig = {
   bootstrapMaxTokens: 5000,
   bootstrapTitleMapLimit: 18,
   recallLimit: 5,
+  recallMode: "session_gate",
+  recallGateCandidateLimit: DEFAULT_RECALL_GATE_CANDIDATE_LIMIT,
+  recallGateTimeoutMs: DEFAULT_RECALL_GATE_TIMEOUT_MS,
   readWatcherStepInterval: 4,
   readWatcherMaxRounds: 3,
   readWatcherMaxSelected: 3,
@@ -184,6 +195,14 @@ export const DEFAULT_LITEMEM_DSH_CONFIG: LiteMemDshConfig = {
 function parseSidecarModeEnv(raw: string | undefined): SidecarMode | undefined {
   const trimmed = raw?.trim().toLowerCase();
   if (trimmed === "auto" || trimmed === "fork" || trimmed === "parallel_shadow") {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function parseRecallModeEnv(raw: string | undefined): RecallMode | undefined {
+  const trimmed = raw?.trim().toLowerCase();
+  if (trimmed === "session_gate" || trimmed === "heuristic" || trimmed === "off") {
     return trimmed;
   }
   return undefined;
@@ -270,6 +289,16 @@ export function resolveAdapterConfig(
 ): LiteMemDshConfig {
   const envUrl = env["LITEMEM_URL"]?.trim();
   const envBootstrapMaxTokens = parsePositiveIntOption(env["LITEMEM_BOOTSTRAP_MAX_TOKENS"]);
+  const envRecallMode = parseRecallModeEnv(env["LITEMEM_RECALL_MODE"]);
+  const envRecallGateCandidateLimit = parsePositiveIntOption(
+    env["LITEMEM_RECALL_GATE_CANDIDATE_LIMIT"],
+  );
+  const envRecallGateTimeoutMs = parsePositiveIntOption(
+    env["LITEMEM_RECALL_GATE_TIMEOUT_MS"],
+  );
+  const envRecallGateProvider = env["LITEMEM_RECALL_GATE_PROVIDER"]?.trim();
+  const envRecallGateModel = env["LITEMEM_RECALL_GATE_MODEL"]?.trim();
+  const envRecallGateReasoningEffort = env["LITEMEM_RECALL_GATE_REASONING_EFFORT"]?.trim();
   const envSidecarMode = parseSidecarModeEnv(env["LITEMEM_SIDECAR_MODE"]);
   const envShadowProvider = env["LITEMEM_SHADOW_PROVIDER"]?.trim();
   const envShadowModel = env["LITEMEM_SHADOW_MODEL"]?.trim();
@@ -401,11 +430,35 @@ export function resolveAdapterConfig(
     ...DEFAULT_LITEMEM_DSH_CONFIG,
     ...(envUrl ? { baseUrl: envUrl } : {}),
     ...(envBootstrapMaxTokens !== undefined ? { bootstrapMaxTokens: envBootstrapMaxTokens } : {}),
+    ...(envRecallMode ? { recallMode: envRecallMode } : {}),
+    ...(envRecallGateCandidateLimit !== undefined
+      ? { recallGateCandidateLimit: envRecallGateCandidateLimit }
+      : {}),
+    ...(envRecallGateTimeoutMs !== undefined
+      ? { recallGateTimeoutMs: envRecallGateTimeoutMs }
+      : {}),
+    ...(envRecallGateProvider ? { recallGateProvider: envRecallGateProvider } : {}),
+    ...(envRecallGateModel ? { recallGateModel: envRecallGateModel } : {}),
+    ...(envRecallGateReasoningEffort
+      ? { recallGateReasoningEffort: envRecallGateReasoningEffort }
+      : {}),
     ...(envSidecarMode ? { sidecarMode: envSidecarMode } : {}),
     ...(envShadowProvider ? { shadowProvider: envShadowProvider } : {}),
     ...(envShadowModel ? { shadowModel: envShadowModel } : {}),
     ...(envShadowReasoningEffort ? { shadowReasoningEffort: envShadowReasoningEffort } : {}),
     ...input,
+    recallMode:
+      (input.recallMode !== undefined ? parseRecallModeEnv(input.recallMode) : undefined) ??
+      envRecallMode ??
+      DEFAULT_LITEMEM_DSH_CONFIG.recallMode,
+    recallGateCandidateLimit:
+      parsePositiveIntOption(input.recallGateCandidateLimit) ??
+      envRecallGateCandidateLimit ??
+      DEFAULT_LITEMEM_DSH_CONFIG.recallGateCandidateLimit,
+    recallGateTimeoutMs:
+      parsePositiveIntOption(input.recallGateTimeoutMs) ??
+      envRecallGateTimeoutMs ??
+      DEFAULT_LITEMEM_DSH_CONFIG.recallGateTimeoutMs,
     enableReminder: input.enableReminder ?? parseBooleanEnv(env["LITEMEM_REMINDER_ENABLED"]) ??
       DEFAULT_LITEMEM_DSH_CONFIG.enableReminder,
     reminderTimeoutMs: parsePositiveIntOption(input.reminderTimeoutMs) ??
@@ -2420,16 +2473,14 @@ export class LiteMemDshAdapter {
         // - Fast Recall excludes union(fullSurfacedIds, hintedSkillIds) so hints never repeat.
         // - Read Watcher excludes ONLY fullSurfacedIds so it can upgrade a hinted skill to full body,
         //   while skipping any skill the Main Agent already fetched via memory_get(id).
-        const activeMessages = [
-          ...st.session.deriveMessages(),
-          ...decision.messages,
-          ...extraMessages,
-        ];
+        const sessionMessages = st.session.deriveMessages();
+        const stepMessages = [...decision.messages, ...extraMessages];
+        const activeMessages = [...sessionMessages, ...stepMessages];
         const { fullSurfacedIds, hintedSkillIds } = extractSurfacedMemoryIds(activeMessages);
         const fullSurfacedSet = new Set<string>(fullSurfacedIds);
         const recallExcludeSet = new Set<string>([...fullSurfacedIds, ...hintedSkillIds]);
 
-        // 5c. Layer 2: New human user message -> fast /v1/recall
+        // 5c. Layer 2: New human user message -> Session Recall Gate (default) | heuristic /v1/recall | off
         const humanPrompt = extractHumanPromptText(decision.messages);
         if (humanPrompt.length > 0) {
           for (const msg of decision.messages) {
@@ -2437,70 +2488,142 @@ export class LiteMemDshAdapter {
               this.countUserMessageOnce(st, msg);
             }
           }
-          try {
-            const recallRes = await this.client.recall(
-              {
-                query: humanPrompt,
-                scope: st.scope,
-                exclude_ids: [...recallExcludeSet],
-                limit: this.config.recallLimit,
-              },
-              payload.signal,
-            );
-            const freshRecallHits = recallRes.results.filter(
-              (r) => !recallExcludeSet.has(r.memory.id),
-            );
+
+          const injectRecallHits = (
+            hits: readonly SearchResultItem[],
+            reportHits: boolean,
+          ): void => {
+            if (hits.length === 0 || payload.signal.aborted) return;
             const nowMs = this.config.now();
-            const rendered = renderRecallBlock(freshRecallHits, "recall", nowMs);
-            if (rendered && !payload.signal.aborted) {
-              extraMessages.push(
-                createAdapterUserMessage(rendered, "recall", { stage: "recall" }),
-              );
-              for (const hit of freshRecallHits) {
-                recallExcludeSet.add(hit.memory.id);
-                const isSummaryOnly =
-                  hit.memory.kind === "skill" && hit.content_mode === "summary";
-                if (!isSummaryOnly) {
-                  fullSurfacedSet.add(hit.memory.id);
-                }
+            const rendered = renderRecallBlock(hits, "recall", nowMs);
+            if (!rendered || payload.signal.aborted) return;
+
+            extraMessages.push(
+              createAdapterUserMessage(rendered, "recall", { stage: "recall" }),
+            );
+            for (const hit of hits) {
+              recallExcludeSet.add(hit.memory.id);
+              const isSummaryOnly =
+                hit.memory.kind === "skill" && hit.content_mode === "summary";
+              if (!isSummaryOnly) {
+                fullSurfacedSet.add(hit.memory.id);
               }
-              this.recordTurnReads(
-                st.sessionId,
-                this.activeTurnNumber(st),
-                freshRecallHits.map((r) => {
-                  const vectorScore =
-                    typeof r.vector_score === "number" && Number.isFinite(r.vector_score)
-                      ? r.vector_score
-                      : undefined;
-                  const channels = normalizeRetrievalChannels(r.channels);
-                  return {
-                    source: "recall" as const,
-                    id: r.memory.id,
-                    kind: r.memory.kind,
-                    scope: r.memory.scope,
-                    title: r.memory.title,
-                    ...(r.memory.applies_when.trim().length > 0
-                      ? { appliesWhen: r.memory.applies_when }
-                      : {}),
-                    content: r.memory.content,
-                    ...(r.content_mode ? { contentMode: r.content_mode } : {}),
-                    ...(typeof r.total_chars === "number" ? { totalChars: r.total_chars } : {}),
-                    ...(Array.isArray(r.sections) && r.sections.length > 0
-                      ? { sections: [...r.sections] }
-                      : {}),
-                    score: r.score,
-                    ...(vectorScore !== undefined ? { vectorScore } : {}),
-                    ...(channels !== undefined ? { channels } : {}),
-                    query: humanPrompt,
-                    timestamp: nowMs,
-                  };
-                }),
+            }
+            this.recordTurnReads(
+              st.sessionId,
+              this.activeTurnNumber(st),
+              hits.map((r) => {
+                const vectorScore =
+                  typeof r.vector_score === "number" && Number.isFinite(r.vector_score)
+                    ? r.vector_score
+                    : undefined;
+                const channels = normalizeRetrievalChannels(r.channels);
+                return {
+                  source: "recall" as const,
+                  id: r.memory.id,
+                  kind: r.memory.kind,
+                  scope: r.memory.scope,
+                  title: r.memory.title,
+                  ...(r.memory.applies_when.trim().length > 0
+                    ? { appliesWhen: r.memory.applies_when }
+                    : {}),
+                  content: r.memory.content,
+                  ...(r.content_mode ? { contentMode: r.content_mode } : {}),
+                  ...(typeof r.total_chars === "number" ? { totalChars: r.total_chars } : {}),
+                  ...(Array.isArray(r.sections) && r.sections.length > 0
+                    ? { sections: [...r.sections] }
+                    : {}),
+                  score: r.score,
+                  ...(vectorScore !== undefined ? { vectorScore } : {}),
+                  ...(channels !== undefined ? { channels } : {}),
+                  query: humanPrompt,
+                  timestamp: nowMs,
+                };
+              }),
+            );
+            if (reportHits) {
+              const selectedIds = hits.map((h) => h.memory.id);
+              void this.client.reportUsageHits(selectedIds).catch((err) => {
+                this.log(
+                  `recall-gate usage-hits report failed (non-blocking): ${err instanceof Error ? err.message : String(err)}`,
+                );
+              });
+            }
+          };
+
+          if (this.config.recallMode === "heuristic") {
+            try {
+              const recallRes = await this.client.recall(
+                {
+                  query: humanPrompt,
+                  scope: st.scope,
+                  exclude_ids: [...recallExcludeSet],
+                  limit: this.config.recallLimit,
+                },
+                payload.signal,
+              );
+              const freshRecallHits = recallRes.results.filter(
+                (r) => !recallExcludeSet.has(r.memory.id),
+              );
+              injectRecallHits(freshRecallHits, false);
+            } catch (err) {
+              this.log(
+                `recall failed (non-blocking): ${err instanceof Error ? err.message : String(err)}`,
               );
             }
-          } catch (err) {
-            this.log(
-              `recall failed (non-blocking): ${err instanceof Error ? err.message : String(err)}`,
-            );
+          } else if (this.config.recallMode === "session_gate") {
+            try {
+              const searchRes = await this.client.search(
+                {
+                  query: humanPrompt,
+                  scope: st.scope,
+                  exclude_ids: [...recallExcludeSet],
+                  limit: this.config.recallGateCandidateLimit,
+                },
+                payload.signal,
+              );
+              const candidates = (searchRes.results ?? []).filter(
+                (r) =>
+                  r?.memory?.id &&
+                  r.memory.status === "active" &&
+                  !recallExcludeSet.has(r.memory.id),
+              );
+              if (candidates.length > 0 && !payload.signal.aborted) {
+                const llm = this.resolveLlm(st);
+                if (llm) {
+                  const snapshot = this.resolveForkSnapshot(st);
+                  const fallbackRoute = this.resolveTurnOneFallbackRoute(payload);
+                  const gateResult = await runRecallGate({
+                    llm,
+                    config: this.config,
+                    sessionId: st.sessionId,
+                    scope: st.scope,
+                    humanPrompt,
+                    sessionMessages,
+                    stepMessages,
+                    candidates,
+                    maxSelected: this.config.recallLimit,
+                    timeoutMs: this.config.recallGateTimeoutMs,
+                    snapshot,
+                    hasMainSnapshot: st.lastMainRequestSnapshot !== null,
+                    fallbackRoute,
+                    shadowSession: st.shadowSession,
+                    expectedGeneration: st.shadowSession.getGeneration(),
+                    systemInHistory:
+                      st.session.requestContext?.()?.systemPromptUpdate === "in-history",
+                    signal: payload.signal,
+                    log: (msg) => this.log(msg),
+                  });
+                  injectRecallHits(gateResult.selectedItems, true);
+                } else {
+                  this.log("recall-gate skipped (no LLM service available; fail-closed)");
+                }
+              }
+            } catch (err) {
+              this.log(
+                `recall-gate failed (non-blocking, fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
           }
         }
 
@@ -2876,6 +2999,44 @@ export class LiteMemDshAdapter {
 
   private resolveLlm(st: SessionRuntimeState): DshLlmLike | undefined {
     return st.agent?.ctx?.llm ?? this.ctx.llm;
+  }
+
+  private resolveTurnOneFallbackRoute(payload: DshPreStepPayload): RecallGateRoute | undefined {
+    const sel = payload.modelSelection;
+    if (sel?.provider?.trim() && sel?.model?.trim()) {
+      const effort = sel.reasoningEffort?.trim();
+      return {
+        provider: sel.provider.trim(),
+        model: sel.model.trim(),
+        ...(effort ? { reasoningEffort: effort } : {}),
+      };
+    }
+    try {
+      const defaultModelSvc = this.ctx.get?.("agentDefaultModel") as
+        | {
+            currentSelection?():
+              | { provider?: unknown; model?: unknown; reasoningEffort?: unknown }
+              | undefined;
+          }
+        | undefined;
+      const selection = defaultModelSvc?.currentSelection?.();
+      const provider = typeof selection?.provider === "string" ? selection.provider.trim() : "";
+      const model = typeof selection?.model === "string" ? selection.model.trim() : "";
+      const reasoningEffort =
+        typeof selection?.reasoningEffort === "string" && selection.reasoningEffort.trim()
+          ? selection.reasoningEffort.trim()
+          : undefined;
+      if (provider && model) {
+        return {
+          provider,
+          model,
+          ...(reasoningEffort ? { reasoningEffort } : {}),
+        };
+      }
+    } catch {
+      // Ignore unavailable or throwing agentDefaultModel service.
+    }
+    return undefined;
   }
 
   /**

@@ -626,6 +626,7 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
     const host = new FakeDshHost();
     const adapter = new LiteMemDshAdapter(host.ctx, {
       baseUrl,
+      recallMode: "heuristic",
       now: () => fourDaysLater,
     });
     adapter.mount();

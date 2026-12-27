@@ -665,6 +665,20 @@ export interface ShadowSessionOptions {
 
 export type ShadowRouteConfig = Extract<ResolvedSidecarRoute, { mode: "parallel_shadow" }>;
 
+/**
+ * Strictly read-only transient branch snapshot of Parallel Shadow's cached prefix
+ * used by synchronous single-shot callers (such as Session Recall Gate).
+ * Never mutates Shadow's persistent `conversation[]` or `ingestedMessageIndex`.
+ */
+export interface ShadowTransientBranchSnapshot {
+  readonly sessionId: string;
+  readonly route: ShadowRouteConfig;
+  readonly tools: readonly DshToolSchema[];
+  readonly prefixMessages: readonly DshMessage[];
+  readonly ingestedMessageIndex: number;
+  readonly maxToolResultChars: number;
+}
+
 export interface ShadowTurnParams {
   llm: DshLlmLike;
   route: ShadowRouteConfig;
@@ -1385,6 +1399,54 @@ export class ParallelShadowSession {
 
   getConversationSnapshot(): DshMessage[] {
     return [...this.conversation];
+  }
+
+  /** Returns true when a `[WATCH]` or `[EXTRACT]` turn currently holds Shadow's serialization lock. */
+  isBusy(): boolean {
+    return this.activeLock !== null;
+  }
+
+  /**
+   * Capture a strictly read-only snapshot of Shadow's warm cached prefix for a
+   * non-mutating transient 1-shot branch (e.g. synchronous Session Recall Gate).
+   *
+   * Returns `null` (caller should fall back to stateless 1-shot) whenever:
+   * - Shadow's lock is currently busy (never waits on the lock),
+   * - Shadow has no cached turns yet (`conversation.length <= 1`),
+   * - compaction generation or route does not match Shadow's cached prefix, or
+   * - `mainMessages` shrank or diverged from `ingestedMessageIds`.
+   */
+  getTransientBranchSnapshot(params: {
+    route: ShadowRouteConfig;
+    mainMessages: readonly DshMessage[];
+    expectedGeneration?: number;
+  }): ShadowTransientBranchSnapshot | null {
+    if (this.activeLock !== null) return null;
+    if (this.conversation.length <= 1) return null;
+    if (params.expectedGeneration !== undefined && params.expectedGeneration !== this.generation) {
+      return null;
+    }
+
+    const effectiveRoute = this.applyShadowReasoningGuard(params.route, this.resolvedModelInfo);
+    if (
+      this.routeKey !== null &&
+      makeRouteKey(params.route) !== this.routeKey &&
+      makeRouteKey(effectiveRoute) !== this.routeKey
+    ) {
+      return null;
+    }
+
+    if (params.mainMessages.length < this.ingestedMessageIndex) return null;
+    if (this.hasPrefixDivergence(params.mainMessages)) return null;
+
+    return {
+      sessionId: this.shadowSessionId,
+      route: effectiveRoute,
+      tools: [...this.toolSchemas],
+      prefixMessages: [...this.conversation],
+      ingestedMessageIndex: this.ingestedMessageIndex,
+      maxToolResultChars: this.maxToolResultChars,
+    };
   }
 
   getState(): {

@@ -301,6 +301,100 @@ export const DOCTOR_COOLDOWN_SOURCES: readonly DoctorCooldownSource[] = [
 export const DEFAULT_DOCTOR_COOLDOWN_TTL_MS = 30 * 24 * 3_600_000;
 export const MAX_DOCTOR_COOLDOWN_TTL_MS = 365 * 24 * 3_600_000;
 
+export type D2dCalibrationMode = "auto" | "off";
+export type D2dCalibrationTask =
+  | "conflict_guard"
+  | "near_duplicate"
+  | "skill_promote"
+  | "skill_absorb";
+export type D2dCalibrationFeedbackSource = "write_extractor" | "consolidator" | "manual";
+export type D2dCalibrationStateSource =
+  | "default"
+  | "corpus_baseline"
+  | "online_calibrated"
+  | "disabled";
+
+export const D2D_CALIBRATION_MODES: readonly D2dCalibrationMode[] = ["auto", "off"] as const;
+export const D2D_CALIBRATION_TASKS: readonly D2dCalibrationTask[] = [
+  "conflict_guard",
+  "near_duplicate",
+  "skill_promote",
+  "skill_absorb",
+] as const;
+export const D2D_CALIBRATION_SOURCES: readonly D2dCalibrationFeedbackSource[] = [
+  "write_extractor",
+  "consolidator",
+  "manual",
+] as const;
+export const MAX_D2D_FEEDBACK_BATCH = 100;
+export const MAX_D2D_FEEDBACK_WEIGHT = 10;
+export const MAX_D2D_PAIR_KEY_CHARS = 256;
+
+export interface D2dThresholds {
+  conflict_guard: number;
+  near_duplicate: number;
+  skill_promote: number;
+  skill_absorb: number;
+}
+
+export interface D2dCorpusBaseline {
+  vector_count: number;
+  pair_count: number;
+  p50: number;
+  p75?: number;
+  p90: number;
+  p95: number;
+  p98: number;
+  p99: number;
+  computed_at: number;
+}
+
+export interface D2dTaskStats {
+  event_count: number;
+  effective_pos: number;
+  effective_neg: number;
+  n_eff: number;
+  fitted_threshold: number;
+  prior_threshold: number;
+  calibrated_threshold: number;
+  applied_threshold: number;
+  overridden: boolean;
+}
+
+export interface D2dCalibrationState {
+  mode: D2dCalibrationMode;
+  model: string;
+  dim: number;
+  source: D2dCalibrationStateSource;
+  thresholds: D2dThresholds;
+  effective_thresholds: D2dThresholds;
+  overridden_tasks: D2dCalibrationTask[];
+  corpus_baseline: D2dCorpusBaseline | null;
+  tasks: Record<D2dCalibrationTask, D2dTaskStats>;
+  total_events: number;
+  refit_count: number;
+  updated_at: number;
+}
+
+export interface D2dCalibrationFeedbackEvent {
+  task: D2dCalibrationTask;
+  cosine: number;
+  label: 0 | 1;
+  weight?: number;
+  source?: D2dCalibrationFeedbackSource;
+  pair_key?: string;
+}
+
+export interface RecordD2dFeedbackParams {
+  events: D2dCalibrationFeedbackEvent[];
+}
+
+export interface RecordD2dFeedbackResponse {
+  recorded: number;
+  calibrated: boolean;
+  state: D2dCalibrationState | null;
+}
+
 export interface DoctorCooldownRecord {
   fingerprint: string;
   category: DoctorCooldownCategory;
@@ -346,6 +440,8 @@ export interface DoctorNearDuplicateCluster {
   kind: MemoryKind;
   scopes: string[];
   max_similarity: number;
+  min_cosine?: number;
+  avg_cosine?: number;
   members: DoctorMemoryBrief[];
   all_member_ids: string[];
 }
@@ -356,6 +452,8 @@ export interface DoctorSkillPromotionCluster {
   scope: string;
   target_skill?: DoctorMemoryBrief;
   max_similarity: number;
+  min_cosine?: number;
+  avg_cosine?: number;
   total_content_chars: number;
   total_recall_count: number;
   members: DoctorMemoryBrief[];
@@ -397,6 +495,7 @@ export interface DoctorReport {
   suppressed_count: number;
   suppressed_candidates: DoctorSuppressedCandidate[];
   needs_consolidation: boolean;
+  d2d_calibration?: D2dCalibrationState;
 }
 
 export interface GetMemoryResponse {
@@ -499,6 +598,7 @@ export interface StatsResponse {
   active_embeddings: number;
   embedding_models: Record<string, number>;
   revisions_count: number;
+  d2d_calibration?: D2dCalibrationState;
 }
 
 export interface ListParams {
@@ -607,6 +707,17 @@ export interface ConsolidationConfig {
   usageFlushIntervalMs: number;
 }
 
+export interface D2dCalibrationConfig {
+  mode: D2dCalibrationMode;
+}
+
+export interface ExplicitD2dOverrides {
+  conflictGuardCosine: boolean;
+  nearDuplicateCosine: boolean;
+  skillPromoteCosine: boolean;
+  skillAbsorbCosine: boolean;
+}
+
 export interface LiteMemConfig {
   dbPath: string;
   skillAssetsDir: string;
@@ -619,6 +730,8 @@ export interface LiteMemConfig {
   recall: RecallConfig;
   bootstrap: BootstrapConfig;
   consolidation: ConsolidationConfig;
+  d2dCalibration: D2dCalibrationConfig;
+  explicitOverrides: ExplicitD2dOverrides;
 }
 
 export interface PartialLiteMemConfig {
@@ -633,4 +746,5 @@ export interface PartialLiteMemConfig {
   recall?: Partial<RecallConfig>;
   bootstrap?: Partial<BootstrapConfig>;
   consolidation?: Partial<ConsolidationConfig>;
+  d2dCalibration?: Partial<D2dCalibrationConfig>;
 }

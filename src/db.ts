@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS memories (
@@ -78,6 +78,38 @@ CREATE TABLE IF NOT EXISTS doctor_cooldowns (
 
 CREATE INDEX IF NOT EXISTS idx_doctor_cooldowns_expires_at
   ON doctor_cooldowns (expires_at);
+
+CREATE TABLE IF NOT EXISTS d2d_calibration_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  model TEXT NOT NULL,
+  dim INTEGER NOT NULL CHECK (dim >= 0),
+  task TEXT NOT NULL CHECK (task IN ('conflict_guard', 'near_duplicate', 'skill_promote', 'skill_absorb')),
+  cosine REAL NOT NULL CHECK (cosine >= -1.0 AND cosine <= 1.0),
+  label INTEGER NOT NULL CHECK (label IN (0, 1)),
+  weight REAL NOT NULL DEFAULT 1.0 CHECK (weight > 0.0 AND weight <= 10.0),
+  source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('write_extractor', 'consolidator', 'manual')),
+  pair_key TEXT,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_d2d_calibration_events_model_dim_time
+  ON d2d_calibration_events (model, dim, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_d2d_calibration_events_model_dim_task
+  ON d2d_calibration_events (model, dim, task, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS d2d_calibration_state (
+  model TEXT NOT NULL,
+  dim INTEGER NOT NULL CHECK (dim >= 0),
+  thresholds_json TEXT NOT NULL,
+  corpus_baseline_json TEXT,
+  tasks_json TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('default', 'corpus_baseline', 'online_calibrated', 'disabled')),
+  total_events INTEGER NOT NULL DEFAULT 0,
+  refit_count INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (model, dim)
+);
 `;
 
 function migrateV1ToV2(db: DatabaseSync): void {
@@ -213,6 +245,61 @@ function migrateV3ToV4(db: DatabaseSync): void {
   });
 }
 
+function migrateV4ToV5(db: DatabaseSync): void {
+  withTransaction(db, () => {
+    // Re-check user_version inside BEGIN IMMEDIATE for cross-process idempotency.
+    const uvRow = db.prepare("PRAGMA user_version").get() as
+      | { user_version?: number }
+      | undefined;
+    if (Number(uvRow?.user_version ?? 0) >= 5) {
+      return;
+    }
+
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS d2d_calibration_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        model TEXT NOT NULL,
+        dim INTEGER NOT NULL CHECK (dim >= 0),
+        task TEXT NOT NULL CHECK (task IN ('conflict_guard', 'near_duplicate', 'skill_promote', 'skill_absorb')),
+        cosine REAL NOT NULL CHECK (cosine >= -1.0 AND cosine <= 1.0),
+        label INTEGER NOT NULL CHECK (label IN (0, 1)),
+        weight REAL NOT NULL DEFAULT 1.0 CHECK (weight > 0.0 AND weight <= 10.0),
+        source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('write_extractor', 'consolidator', 'manual')),
+        pair_key TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_d2d_calibration_events_model_dim_time
+        ON d2d_calibration_events (model, dim, created_at DESC, id DESC);
+
+      CREATE INDEX IF NOT EXISTS idx_d2d_calibration_events_model_dim_task
+        ON d2d_calibration_events (model, dim, task, created_at DESC, id DESC);
+
+      CREATE TABLE IF NOT EXISTS d2d_calibration_state (
+        model TEXT NOT NULL,
+        dim INTEGER NOT NULL CHECK (dim >= 0),
+        thresholds_json TEXT NOT NULL,
+        corpus_baseline_json TEXT,
+        tasks_json TEXT NOT NULL,
+        source TEXT NOT NULL CHECK (source IN ('default', 'corpus_baseline', 'online_calibrated', 'disabled')),
+        total_events INTEGER NOT NULL DEFAULT 0,
+        refit_count INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (model, dim)
+      );
+    `);
+
+    const fkViolations = db.prepare("PRAGMA foreign_key_check").all();
+    if (fkViolations.length > 0) {
+      throw new Error(
+        `SQLite v4->v5 migration failed foreign_key_check with ${fkViolations.length} violation(s)`,
+      );
+    }
+
+    db.exec("PRAGMA user_version = 5;");
+  });
+}
+
 export function openDatabase(dbPath: string): DatabaseSync {
   if (dbPath !== ":memory:" && !dbPath.startsWith("file:")) {
     const dir = path.dirname(path.resolve(dbPath));
@@ -252,6 +339,9 @@ export function openDatabase(dbPath: string): DatabaseSync {
     }
     if (currentVersion < 4) {
       migrateV3ToV4(db);
+    }
+    if (currentVersion < 5) {
+      migrateV4ToV5(db);
     }
     db.exec(SCHEMA_SQL);
   }

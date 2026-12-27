@@ -433,9 +433,16 @@ describe("HTTP server, Streamable HTTP MCP, bootstrap, recall, stdio bridge, and
         [CLI_PATH, "stats", "--db", dbPath, "--no-embedding", "--json"],
         { encoding: "utf8" },
       );
-      const stats = JSON.parse(statsOut) as { total_memories: number; by_status: Record<string, number> };
+      const stats = JSON.parse(statsOut) as {
+        total_memories: number;
+        by_status: Record<string, number>;
+        d2d_calibration?: { mode: string; source: string; effective_thresholds: Record<string, number> };
+      };
       assert.equal(stats.total_memories, 1);
       assert.equal(stats.by_status.active, 1);
+      assert.equal(stats.d2d_calibration?.mode, "auto");
+      assert.equal(stats.d2d_calibration?.source, "default");
+      assert.equal(stats.d2d_calibration?.effective_thresholds.conflict_guard, 0.84);
 
       // 3. CLI list --query --json
       const listOut = execFileSync(

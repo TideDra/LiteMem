@@ -1,6 +1,6 @@
 import os from "node:os";
 import path from "node:path";
-import type { LiteMemConfig, PartialLiteMemConfig } from "./types.ts";
+import type { D2dCalibrationMode, LiteMemConfig, PartialLiteMemConfig } from "./types.ts";
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
@@ -32,6 +32,32 @@ function parseBool(raw: string | undefined, fallback: boolean): boolean {
   if (lowered === "false" || lowered === "0" || lowered === "no" || lowered === "off") return false;
   if (lowered === "true" || lowered === "1" || lowered === "yes" || lowered === "on") return true;
   return fallback;
+}
+
+function parseD2dCalibrationMode(
+  raw: string | undefined,
+  fallback: D2dCalibrationMode,
+): D2dCalibrationMode {
+  if (raw === undefined || raw === "") return fallback;
+  const lowered = raw.trim().toLowerCase();
+  if (lowered === "auto" || lowered === "off") return lowered;
+  return fallback;
+}
+
+function hasExplicitFiniteNumber(
+  overrideValue: number | undefined,
+  envRaw: string | undefined,
+): boolean {
+  if (typeof overrideValue === "number" && Number.isFinite(overrideValue)) {
+    return true;
+  }
+  if (envRaw !== undefined && envRaw.trim().length > 0) {
+    const parsed = Number.parseFloat(envRaw);
+    if (Number.isFinite(parsed)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isConcreteDbFilePath(dbPath: string | undefined): dbPath is string {
@@ -210,6 +236,29 @@ export function resolveConfig(
       usageFlushIntervalMs:
         overrides.consolidation?.usageFlushIntervalMs ??
         parsePositiveInt(env.LITEMEM_USAGE_FLUSH_INTERVAL_MS, 5000),
+    },
+    d2dCalibration: {
+      mode:
+        overrides.d2dCalibration?.mode ??
+        parseD2dCalibrationMode(env.LITEMEM_D2D_CALIBRATION_MODE, "auto"),
+    },
+    explicitOverrides: {
+      conflictGuardCosine: hasExplicitFiniteNumber(
+        overrides.conflictGuard?.cosineThreshold,
+        env.LITEMEM_CONFLICT_COSINE,
+      ),
+      nearDuplicateCosine: hasExplicitFiniteNumber(
+        overrides.consolidation?.nearDuplicateCosine,
+        env.LITEMEM_CONSOLIDATE_NEAR_DUP_COSINE,
+      ),
+      skillPromoteCosine: hasExplicitFiniteNumber(
+        overrides.consolidation?.skillPromoteCosine,
+        env.LITEMEM_CONSOLIDATE_SKILL_PROMOTE_COSINE,
+      ),
+      skillAbsorbCosine: hasExplicitFiniteNumber(
+        overrides.consolidation?.skillAbsorbCosine,
+        env.LITEMEM_CONSOLIDATE_SKILL_ABSORB_COSINE,
+      ),
     },
   };
 }

@@ -86,7 +86,7 @@ function makeTempDbPath(): { dir: string; dbPath: string } {
 }
 
 describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search", () => {
-  it("initializes exact 5 SQLite tables, WAL mode, foreign_keys, and user_version=4", () => {
+  it("initializes exact 7 SQLite tables, WAL mode, foreign_keys, and user_version=5", () => {
     const { dir, dbPath } = makeTempDbPath();
     const store = new MemoryStore({
       config: { dbPath, embedding: { enabled: false } },
@@ -99,7 +99,15 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
         .all() as Array<{ name: string }>;
       assert.deepEqual(
         tables.map((t) => t.name),
-        ["doctor_cooldowns", "memories", "memories_fts", "memory_embeddings", "memory_revisions"],
+        [
+          "d2d_calibration_events",
+          "d2d_calibration_state",
+          "doctor_cooldowns",
+          "memories",
+          "memories_fts",
+          "memory_embeddings",
+          "memory_revisions",
+        ],
       );
 
       const jm = store.db.prepare("PRAGMA journal_mode").get() as { journal_mode: string };
@@ -109,7 +117,7 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
       assert.equal(fk.foreign_keys, 1);
 
       const uv = store.db.prepare("PRAGMA user_version").get() as { user_version: number };
-      assert.equal(uv.user_version, 4);
+      assert.equal(uv.user_version, 5);
 
       const cols = store.db.prepare("PRAGMA table_info(memories)").all() as Array<{ name: string }>;
       const colNames = new Set(cols.map((c) => c.name));
@@ -2255,14 +2263,14 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
     }, /CHECK constraint failed/i);
     v1.close();
 
-    // 2. Open with MemoryStore -> triggers lossless v1 -> v2 -> v3 -> v4 sequential migration
+    // 2. Open with MemoryStore -> triggers lossless v1 -> v2 -> v3 -> v4 -> v5 sequential migration
     const store = new MemoryStore({
       config: { dbPath },
       embeddingProvider: new MockEmbeddingProvider(),
     });
     try {
       const uv = store.db.prepare("PRAGMA user_version").get() as { user_version: number };
-      assert.equal(uv.user_version, 4);
+      assert.equal(uv.user_version, 5);
 
       const fk = store.db.prepare("PRAGMA foreign_keys").get() as { foreign_keys: number };
       assert.equal(fk.foreign_keys, 1);
@@ -2277,7 +2285,15 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
         .all() as Array<{ name: string }>;
       assert.deepEqual(
         tables.map((t) => t.name),
-        ["doctor_cooldowns", "memories", "memories_fts", "memory_embeddings", "memory_revisions"],
+        [
+          "d2d_calibration_events",
+          "d2d_calibration_state",
+          "doctor_cooldowns",
+          "memories",
+          "memories_fts",
+          "memory_embeddings",
+          "memory_revisions",
+        ],
       );
 
       const indexes = store.db
@@ -2375,7 +2391,7 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
     });
     try {
       const uv = reopened.db.prepare("PRAGMA user_version").get() as { user_version: number };
-      assert.equal(uv.user_version, 4);
+      assert.equal(uv.user_version, 5);
       assert.equal(reopened.vectorCache.size, 2);
       assert.ok(reopened.getById("m_pref_1"));
       assert.equal(reopened.getById("m_pref_1")?.recall_count, 0);
@@ -3203,7 +3219,7 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
     });
     try {
       const uv = store.db.prepare("PRAGMA user_version").get() as { user_version: number };
-      assert.equal(uv.user_version, 4);
+      assert.equal(uv.user_version, 5);
 
       const skill = store.getById("m_skill_v2");
       assert.ok(skill);
@@ -3221,14 +3237,14 @@ describe("MemoryStore storage, indexing, conflict guard, and hybrid RRF search",
       store.close();
     }
 
-    // Reopen: idempotent v4 open preserves persisted recall_count and updated_at untouched
+    // Reopen: idempotent v5 open preserves persisted recall_count and updated_at untouched
     const reopened = new MemoryStore({
       config: { dbPath },
       embeddingProvider: new MockEmbeddingProvider(),
     });
     try {
       const uv = reopened.db.prepare("PRAGMA user_version").get() as { user_version: number };
-      assert.equal(uv.user_version, 4);
+      assert.equal(uv.user_version, 5);
       const skill = reopened.getById("m_skill_v2");
       assert.ok(skill);
       assert.equal(skill.recall_count, 1);

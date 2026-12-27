@@ -458,7 +458,12 @@ describe("DSH Web Turn-Tail Memory Activity: Host Tracker, Persistence & SSE", (
       const SECRET_CREATED_BODY = "Local dev Redis runs on 6380 (unique-secret-body-1).";
       const SECRET_UPDATED_BODY = "Production HTTPS gateway listens on port 9443 with mTLS (unique-secret-body-2).";
 
-      const llm = createScriptedLlm((_opts, callIdx) => {
+      let writeCallIdx = 0;
+      const llm = createScriptedLlm((opts) => {
+        if (opts.purpose === "litemem-recall-gate") {
+          return textStopChunks(JSON.stringify({ selected_ids: [factRes.memory!.id] }));
+        }
+        const callIdx = writeCallIdx++;
         if (callIdx === 0) {
           return toolCallChunks([
             { id: "w_search_1", name: "memory_search", args: { query: "cache hint legacy" } },
@@ -3194,7 +3199,11 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
       assert.equal(created.status, "created");
       const memId = created.memory!.id;
 
-      const llm = createScriptedLlm(() => textStopChunks("ok"));
+      const llm = createScriptedLlm((opts) =>
+        opts.purpose === "litemem-recall-gate"
+          ? textStopChunks(JSON.stringify({ selected_ids: [memId] }))
+          : textStopChunks("ok"),
+      );
       const host = createMockHost({ llm, withConnection: true, useCordisInject: true });
       const client = new LiteMemClient({ baseUrl: srv.url });
       const adapter = new LiteMemDshAdapter(
@@ -3411,7 +3420,11 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
       });
       const skillId = created.memory!.id;
 
-      const llm = createScriptedLlm(() => textStopChunks("ok"));
+      const llm = createScriptedLlm((opts) =>
+        opts.purpose === "litemem-recall-gate"
+          ? textStopChunks(JSON.stringify({ selected_ids: [skillId] }))
+          : textStopChunks("ok"),
+      );
       const host = createMockHost({ llm, withConnection: true, useCordisInject: true });
       const client = new LiteMemClient({ baseUrl: srv.url, timeoutMs: 5_000 });
       let clock = 1_760_000_000_000;
@@ -4292,7 +4305,7 @@ describe("DSH Live Mid-Turn Memory Dock (conversation.input.dock) & Seamless Han
       const host = createMockHost({ llm, withConnection: true, useCordisInject: false });
       const adapter = new LiteMemDshAdapter(
         host.ctx,
-        { baseUrl: srv.url, activityStorePath, idleFlushMs: 0 },
+        { baseUrl: srv.url, recallMode: "heuristic", activityStorePath, idleFlushMs: 0 },
         hybridClient,
       );
       adapter.mount();

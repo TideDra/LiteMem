@@ -54,11 +54,11 @@ class RecordingEmbeddingProvider implements EmbeddingProvider {
 }
 
 describe("POST /v1/embed, MemoryStore.embedTexts, and LiteMemClient.embed()", () => {
-  it("exports expected embed constants and preserves SCHEMA_VERSION = 4", () => {
+  it("exports expected embed constants and preserves SCHEMA_VERSION = 5", () => {
     assert.deepEqual(EMBED_MODES, ["document", "query"]);
     assert.equal(MAX_EMBED_TEXTS_PER_REQUEST, 32);
     assert.equal(MAX_EMBED_TEXT_CHARS, 8192);
-    assert.equal(SCHEMA_VERSION, 4);
+    assert.equal(SCHEMA_VERSION, 5);
   });
 
   it("embeds document texts verbatim and applies queryInstruction ONLY for mode='query'", async () => {

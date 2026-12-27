@@ -24,6 +24,7 @@ export {
 } from "./client.ts";
 export {
   buildConsolidatorClusterPrompt,
+  buildConsolidatorD2dFeedbackEvents,
   buildConsolidatorSystemPrompt,
   CONSOLIDATOR_PURPOSE,
   DEFAULT_CONSOLIDATE_MAX_CLUSTERS_PER_RUN,
@@ -71,6 +72,20 @@ export {
   parseSelectedIdsJson,
   runForkReadWatcher,
 } from "./read-watcher.ts";
+export {
+  DEFAULT_RECALL_GATE_CANDIDATE_LIMIT,
+  DEFAULT_RECALL_GATE_TIMEOUT_MS,
+  formatRecallGateCandidates,
+  parseRecallGateSelectedIds,
+  RECALL_GATE_PURPOSE,
+  resolveRecallGateRoute,
+  runRecallGate,
+  type RecallGateExecutionPath,
+  type RecallGateParams,
+  type RecallGateResult,
+  type RecallGateRoute,
+  type RecallGateRoutingConfig,
+} from "./recall-gate.ts";
 export {
   createAdapterAssistantMessage,
   createAdapterToolResultMessage,
@@ -129,6 +144,7 @@ export {
   type ShadowModelLimitsResolver,
   type ShadowRouteConfig,
   type ShadowSessionOptions,
+  type ShadowTransientBranchSnapshot,
   type ShadowTurnParams,
   type ShadowTurnResult,
 } from "./shadow-session.ts";

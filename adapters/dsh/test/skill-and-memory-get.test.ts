@@ -547,6 +547,15 @@ describe("Stage 2: kind='skill', memory_get, Read Watcher hydration, separated d
     const host = new SkillTestHost();
     let watcherRound = 0;
     host.llmHandler = async function* (opts) {
+      if (opts.purpose === "litemem-recall-gate") {
+        yield {
+          type: "text-delta",
+          index: 0,
+          text: JSON.stringify({ selected_ids: [skId] }),
+        };
+        yield { type: "finish", reason: { kind: "stop" } };
+        return;
+      }
       if (opts.purpose === "litemem-fork-read-watcher") {
         watcherRound++;
         if (watcherRound % 2 === 1) {

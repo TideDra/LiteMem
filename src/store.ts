@@ -4,6 +4,20 @@ import os from "node:os";
 import path from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { resolveConfig } from "./config.ts";
+import {
+  buildDefaultD2dState,
+  computeCorpusD2dBaseline,
+  extractConfiguredD2dThresholds,
+  findLatestCalibratedDimForModel,
+  fitD2dCalibration,
+  hydratePersistedD2dState,
+  insertD2dEventsAndPrune,
+  loadD2dEvents,
+  loadPersistedD2dState,
+  savePersistedD2dState,
+  shouldRecomputeCorpusBaseline,
+  type NormalizedD2dFeedbackEvent,
+} from "./d2d-calibration.ts";
 import { openDatabase, withTransaction } from "./db.ts";
 import {
   blobToFloat32,
@@ -28,10 +42,15 @@ import {
   tokenizeForFts,
 } from "./tokenizer.ts";
 import {
+  D2D_CALIBRATION_SOURCES,
+  D2D_CALIBRATION_TASKS,
   DEFAULT_DOCTOR_COOLDOWN_TTL_MS,
   DOCTOR_COOLDOWN_CATEGORIES,
   DOCTOR_COOLDOWN_SOURCES,
   EMBED_MODES,
+  MAX_D2D_FEEDBACK_BATCH,
+  MAX_D2D_FEEDBACK_WEIGHT,
+  MAX_D2D_PAIR_KEY_CHARS,
   MAX_DOCTOR_COOLDOWN_TTL_MS,
   MAX_EMBED_TEXT_CHARS,
   MAX_EMBED_TEXTS_PER_REQUEST,
@@ -46,6 +65,10 @@ import {
   type BootstrapResponse,
   type CreateParams,
   type CreateResponse,
+  type D2dCalibrationFeedbackSource,
+  type D2dCalibrationState,
+  type D2dCalibrationTask,
+  type D2dThresholds,
   type DeleteDoctorCooldownsResponse,
   type DeleteParams,
   type DeleteResponse,
@@ -83,6 +106,8 @@ import {
   type RecallResponse,
   type RecentRevisionItem,
   type RecentRevisionSourceFilter,
+  type RecordD2dFeedbackParams,
+  type RecordD2dFeedbackResponse,
   type RecordDoctorCooldownInput,
   type RecordDoctorCooldownsResponse,
   type ReindexParams,
@@ -104,7 +129,7 @@ import {
   type WatchCandidatesParams,
   type WatchCandidatesResponse,
 } from "./types.ts";
-import { dotProduct, VectorCache } from "./vector-cache.ts";
+import { dotProduct, VectorCache, type VectorEntry } from "./vector-cache.ts";
 import { WriteQueue } from "./write-queue.ts";
 
 export class LiteMemError extends Error {
@@ -159,6 +184,141 @@ interface RawDoctorCooldownRow {
 const MAX_DOCTOR_COOLDOWN_BATCH = 50;
 const MAX_DOCTOR_COOLDOWN_FINGERPRINT_CHARS = 512;
 const MAX_DOCTOR_COOLDOWN_REASON_CHARS = 500;
+const CONFLICT_CANDIDATE_TTL_MS = 15 * 60 * 1000;
+const MAX_PENDING_CONFLICT_CANDIDATES = 200;
+
+interface PendingConflictGuardEntry {
+  scope: string;
+  contentHash: string;
+  sourceSession: string;
+  model: string;
+  dim: number;
+  candidates: Array<{ memoryId: string; cosine: number }>;
+  recordedAt: number;
+}
+
+function buildConflictPairKey(contentHash: string, candidateMemoryId: string): string {
+  return `cg:${sha256Hex(`${contentHash}:${candidateMemoryId}`).slice(0, 24)}`;
+}
+
+function validateD2dFeedbackEvents(params: unknown): NormalizedD2dFeedbackEvent[] {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    throw new LiteMemError("VALIDATION_ERROR", "Expected JSON object body with events array", 400);
+  }
+  const rawEvents = (params as { events?: unknown }).events;
+  if (!Array.isArray(rawEvents)) {
+    throw new LiteMemError("VALIDATION_ERROR", 'Field "events" must be an array', 400);
+  }
+  if (rawEvents.length < 1 || rawEvents.length > MAX_D2D_FEEDBACK_BATCH) {
+    throw new LiteMemError(
+      "VALIDATION_ERROR",
+      `Field "events" must contain between 1 and ${MAX_D2D_FEEDBACK_BATCH} items (got ${rawEvents.length})`,
+      400,
+    );
+  }
+
+  const normalized: NormalizedD2dFeedbackEvent[] = [];
+  for (let i = 0; i < rawEvents.length; i++) {
+    const raw = rawEvents[i];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new LiteMemError("VALIDATION_ERROR", `events[${i}] must be a JSON object`, 400);
+    }
+    const obj = raw as Record<string, unknown>;
+
+    const rawTask = obj["task"];
+    if (
+      typeof rawTask !== "string" ||
+      !(D2D_CALIBRATION_TASKS as readonly string[]).includes(rawTask)
+    ) {
+      throw new LiteMemError(
+        "VALIDATION_ERROR",
+        `events[${i}].task must be one of: ${D2D_CALIBRATION_TASKS.join(", ")}`,
+        400,
+      );
+    }
+
+    const rawCosine = obj["cosine"];
+    if (
+      typeof rawCosine !== "number" ||
+      !Number.isFinite(rawCosine) ||
+      rawCosine < -1 ||
+      rawCosine > 1
+    ) {
+      throw new LiteMemError(
+        "VALIDATION_ERROR",
+        `events[${i}].cosine must be a finite number in [-1, 1]`,
+        400,
+      );
+    }
+
+    const rawLabel = obj["label"];
+    if (rawLabel !== 0 && rawLabel !== 1) {
+      throw new LiteMemError("VALIDATION_ERROR", `events[${i}].label must be 0 or 1`, 400);
+    }
+
+    let weight = 1.0;
+    if (obj["weight"] !== undefined) {
+      const rawWeight = obj["weight"];
+      if (
+        typeof rawWeight !== "number" ||
+        !Number.isFinite(rawWeight) ||
+        rawWeight <= 0 ||
+        rawWeight > MAX_D2D_FEEDBACK_WEIGHT
+      ) {
+        throw new LiteMemError(
+          "VALIDATION_ERROR",
+          `events[${i}].weight must be a finite number in (0, ${MAX_D2D_FEEDBACK_WEIGHT}]`,
+          400,
+        );
+      }
+      weight = rawWeight;
+    }
+
+    let source: D2dCalibrationFeedbackSource = "manual";
+    if (obj["source"] !== undefined) {
+      const rawSource = obj["source"];
+      if (
+        typeof rawSource !== "string" ||
+        !(D2D_CALIBRATION_SOURCES as readonly string[]).includes(rawSource)
+      ) {
+        throw new LiteMemError(
+          "VALIDATION_ERROR",
+          `events[${i}].source must be one of: ${D2D_CALIBRATION_SOURCES.join(", ")}`,
+          400,
+        );
+      }
+      source = rawSource as D2dCalibrationFeedbackSource;
+    }
+
+    let pairKey: string | null = null;
+    if (obj["pair_key"] !== undefined && obj["pair_key"] !== null) {
+      const rawPairKey = obj["pair_key"];
+      if (typeof rawPairKey !== "string") {
+        throw new LiteMemError("VALIDATION_ERROR", `events[${i}].pair_key must be a string`, 400);
+      }
+      const trimmed = rawPairKey.trim();
+      if (trimmed.length > MAX_D2D_PAIR_KEY_CHARS) {
+        throw new LiteMemError(
+          "VALIDATION_ERROR",
+          `events[${i}].pair_key must be at most ${MAX_D2D_PAIR_KEY_CHARS} characters`,
+          400,
+        );
+      }
+      pairKey = trimmed.length > 0 ? trimmed : null;
+    }
+
+    normalized.push({
+      task: rawTask as D2dCalibrationTask,
+      cosine: rawCosine,
+      label: rawLabel,
+      weight,
+      source,
+      pair_key: pairKey,
+    });
+  }
+
+  return normalized;
+}
 
 function sha256Hex(payload: string): string {
   return createHash("sha256").update(payload, "utf8").digest("hex");
@@ -667,6 +827,9 @@ export class MemoryStore {
   private closed = false;
   private readonly pendingUsageHits = new Map<string, { count: number; lastAt: number }>();
   private usageFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly activeVectors = new Map<string, VectorEntry>();
+  private readonly d2dStateCache = new Map<string, D2dCalibrationState>();
+  private readonly pendingConflictCandidates = new Map<string, PendingConflictGuardEntry>();
 
   constructor(options: MemoryStoreOptions = {}) {
     this.config = resolveConfig(options.config);
@@ -700,8 +863,253 @@ export class MemoryStore {
       // Record version BEFORE loading so any external commit during loadVectorCacheFromDb
       // will still trigger a reload on the subsequent call.
       this.lastDataVersion = current;
+      this.d2dStateCache.clear();
       this.loadVectorCacheFromDb();
     }
+  }
+
+  private setCachedVector(entry: VectorEntry): void {
+    this.vectorCache.set(entry);
+    this.activeVectors.set(entry.memoryId, entry);
+  }
+
+  private deleteCachedVector(memoryId: string): void {
+    this.vectorCache.delete(memoryId);
+    this.activeVectors.delete(memoryId);
+  }
+
+  private d2dCacheKey(model: string, dim: number): string {
+    return `${model}\0${dim}`;
+  }
+
+  private resolveActiveDimForModel(model: string): number {
+    const dimCounts = new Map<number, number>();
+    for (const entry of this.activeVectors.values()) {
+      if (entry.model === model && entry.dim > 0) {
+        dimCounts.set(entry.dim, (dimCounts.get(entry.dim) ?? 0) + 1);
+      }
+    }
+    if (dimCounts.size > 0) {
+      let bestDim = 0;
+      let bestCount = -1;
+      for (const [dim, count] of dimCounts.entries()) {
+        if (count > bestCount || (count === bestCount && dim > bestDim)) {
+          bestDim = dim;
+          bestCount = count;
+        }
+      }
+      return bestDim;
+    }
+    return findLatestCalibratedDimForModel(this.db, model) ?? 0;
+  }
+
+  private getActiveVectorsForModelDim(
+    model: string,
+    dim: number,
+  ): Array<{ memoryId: string; vector: Float32Array }> {
+    if (dim <= 0) return [];
+    const out: Array<{ memoryId: string; vector: Float32Array }> = [];
+    for (const entry of this.activeVectors.values()) {
+      if (entry.model === model && entry.dim === dim) {
+        out.push({ memoryId: entry.memoryId, vector: entry.vector });
+      }
+    }
+    return out;
+  }
+
+  private prunePendingConflictCandidates(now: number): void {
+    for (const [key, entry] of this.pendingConflictCandidates.entries()) {
+      if (now - entry.recordedAt > CONFLICT_CANDIDATE_TTL_MS) {
+        this.pendingConflictCandidates.delete(key);
+      }
+    }
+    while (this.pendingConflictCandidates.size > MAX_PENDING_CONFLICT_CANDIDATES) {
+      const oldestKey = this.pendingConflictCandidates.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingConflictCandidates.delete(oldestKey);
+    }
+  }
+
+  /**
+   * Read the active D2D calibration state for `(model, dim)`, automatically syncing
+   * cross-connection updates via `PRAGMA data_version`, computing unsupervised corpus
+   * D2D warm baselines when sufficient active vectors exist (>= 15), and always
+   * enforcing explicit user config overrides and `LITEMEM_D2D_CALIBRATION_MODE`.
+   */
+  getD2dCalibrationState(options?: {
+    model?: string;
+    dim?: number;
+    now?: number;
+  }): D2dCalibrationState {
+    this.syncVectorCacheIfExternallyModified();
+    const model = options?.model ?? this.embeddingProvider.model;
+    const dim = options?.dim ?? this.resolveActiveDimForModel(model);
+    const now =
+      typeof options?.now === "number" && Number.isFinite(options.now) && options.now > 0
+        ? Math.floor(options.now)
+        : Date.now();
+    const configured = extractConfiguredD2dThresholds(this.config);
+
+    if (this.config.d2dCalibration.mode === "off") {
+      return buildDefaultD2dState({
+        model,
+        dim,
+        mode: "off",
+        configured,
+        explicitOverrides: this.config.explicitOverrides,
+        corpusBaseline: null,
+        now,
+      });
+    }
+
+    const cacheKey = this.d2dCacheKey(model, dim);
+    const activeVecs = this.getActiveVectorsForModelDim(model, dim);
+    const cached = this.d2dStateCache.get(cacheKey);
+    if (cached && !shouldRecomputeCorpusBaseline(cached.corpus_baseline, activeVecs.length)) {
+      return cached;
+    }
+
+    const persisted = loadPersistedD2dState(this.db, model, dim);
+    const existingBaseline = persisted?.corpus_baseline ?? null;
+    const needsBaseline = shouldRecomputeCorpusBaseline(existingBaseline, activeVecs.length);
+
+    if (persisted && !needsBaseline) {
+      const hydrated = hydratePersistedD2dState(
+        persisted,
+        this.config.d2dCalibration.mode,
+        configured,
+        this.config.explicitOverrides,
+      );
+      this.d2dStateCache.set(cacheKey, hydrated);
+      return hydrated;
+    }
+
+    const corpusBaseline = needsBaseline
+      ? computeCorpusD2dBaseline(activeVecs, now)
+      : existingBaseline;
+
+    if (!persisted && !corpusBaseline) {
+      const defState = buildDefaultD2dState({
+        model,
+        dim,
+        mode: this.config.d2dCalibration.mode,
+        configured,
+        explicitOverrides: this.config.explicitOverrides,
+        corpusBaseline: null,
+        now,
+      });
+      this.d2dStateCache.set(cacheKey, defState);
+      return defState;
+    }
+
+    const events =
+      persisted && persisted.total_events > 0 ? loadD2dEvents(this.db, model, dim) : [];
+    const fitRes = fitD2dCalibration({
+      model,
+      dim,
+      events,
+      corpusBaseline,
+      previousState: persisted,
+      configured,
+      explicitOverrides: this.config.explicitOverrides,
+      mode: this.config.d2dCalibration.mode,
+      now,
+    });
+    this.d2dStateCache.set(cacheKey, fitRes.state);
+    return fitRes.state;
+  }
+
+  private recordD2dFeedbackSyncInWriteQueue(
+    normalizedEvents: readonly NormalizedD2dFeedbackEvent[],
+    options: {
+      model: string;
+      dim: number;
+      now: number;
+      assertWriteAllowed?: () => void;
+    },
+  ): RecordD2dFeedbackResponse {
+    const { model, dim, now, assertWriteAllowed } = options;
+    const configured = extractConfiguredD2dThresholds(this.config);
+
+    if (this.config.d2dCalibration.mode === "off") {
+      return {
+        recorded: 0,
+        calibrated: false,
+        state: buildDefaultD2dState({
+          model,
+          dim,
+          mode: "off",
+          configured,
+          explicitOverrides: this.config.explicitOverrides,
+          corpusBaseline: null,
+          now,
+        }),
+      };
+    }
+
+    return withTransaction(this.db, () => {
+      assertWriteAllowed?.();
+      this.syncVectorCacheIfExternallyModified();
+      const recorded = insertD2dEventsAndPrune(this.db, model, dim, normalizedEvents, now);
+      const allEvents = loadD2dEvents(this.db, model, dim);
+      const previousState = loadPersistedD2dState(this.db, model, dim);
+      const activeVecs = this.getActiveVectorsForModelDim(model, dim);
+      const corpusBaseline = shouldRecomputeCorpusBaseline(
+        previousState?.corpus_baseline ?? null,
+        activeVecs.length,
+      )
+        ? computeCorpusD2dBaseline(activeVecs, now)
+        : (previousState?.corpus_baseline ?? null);
+
+      const fitRes = fitD2dCalibration({
+        model,
+        dim,
+        events: allEvents,
+        corpusBaseline,
+        previousState,
+        configured,
+        explicitOverrides: this.config.explicitOverrides,
+        mode: this.config.d2dCalibration.mode,
+        now,
+      });
+
+      savePersistedD2dState(this.db, fitRes.state);
+      this.d2dStateCache.set(this.d2dCacheKey(model, dim), fitRes.state);
+
+      return {
+        recorded,
+        calibrated: fitRes.committed,
+        state: fitRes.state,
+      };
+    });
+  }
+
+  /**
+   * Record 1..100 labeled D2D cosine feedback events for the active `(model, dim)`,
+   * prune to the sliding window, and run the online MAP + PAVA calibrator.
+   */
+  async recordD2dFeedback(
+    params: RecordD2dFeedbackParams,
+    options?: WriteFenceOptions & { model?: string; dim?: number; now?: number },
+  ): Promise<RecordD2dFeedbackResponse> {
+    const normalizedEvents = validateD2dFeedbackEvents(params);
+
+    return this.writeQueue.enqueue(() => {
+      options?.assertWriteAllowed?.();
+      this.syncVectorCacheIfExternallyModified();
+      const model = options?.model ?? this.embeddingProvider.model;
+      const dim = options?.dim ?? this.resolveActiveDimForModel(model);
+      const now =
+        typeof options?.now === "number" && Number.isFinite(options.now) && options.now > 0
+          ? Math.floor(options.now)
+          : Date.now();
+      return this.recordD2dFeedbackSyncInWriteQueue(normalizedEvents, {
+        model,
+        dim,
+        now,
+        assertWriteAllowed: options?.assertWriteAllowed,
+      });
+    });
   }
 
   private warn(message: string, err?: unknown): void {
@@ -742,6 +1150,10 @@ export class MemoryStore {
       }
     }
     this.vectorCache.loadAll(entries);
+    this.activeVectors.clear();
+    for (const entry of entries) {
+      this.activeVectors.set(entry.memoryId, entry);
+    }
   }
 
   private clearUsageFlushTimer(): void {
@@ -866,6 +1278,9 @@ export class MemoryStore {
       }
       this.closed = true;
       this.pendingUsageHits.clear();
+      this.pendingConflictCandidates.clear();
+      this.d2dStateCache.clear();
+      this.activeVectors.clear();
       this.vectorCache.clear();
       this.db.close();
     }
@@ -1947,11 +2362,16 @@ export class MemoryStore {
 
       // 2b. <1ms in-memory vector Conflict Guard scan
       if (!force && vector !== null && this.vectorCache.size > 0) {
+        const effectiveConflictCosine = this.getD2dCalibrationState({
+          model: this.embeddingProvider.model,
+          dim: vector.length,
+          now,
+        }).effective_thresholds.conflict_guard;
         const vecHits = this.vectorCache.search(vector, {
           topK: this.config.conflictGuard.maxSimilar,
           model: this.embeddingProvider.model,
           allowedScopes: new Set<string>(["global", scope]),
-          minScore: this.config.conflictGuard.cosineThreshold,
+          minScore: effectiveConflictCosine,
         });
         if (vecHits.length > 0) {
           const memMap = this.loadActiveMemoriesByIds(vecHits.map((h) => h.memoryId));
@@ -1967,6 +2387,23 @@ export class MemoryStore {
             }
           }
           if (similar.length > 0) {
+            if (this.config.d2dCalibration.mode !== "off") {
+              const pendingKey = `${scope}\0${sourceSession}\0${contentHash}`;
+              this.pendingConflictCandidates.delete(pendingKey);
+              this.pendingConflictCandidates.set(pendingKey, {
+                scope,
+                contentHash,
+                sourceSession,
+                model: this.embeddingProvider.model,
+                dim: vector.length,
+                candidates: similar.map((s) => ({
+                  memoryId: s.memory.id,
+                  cosine: Math.max(-1, Math.min(1, s.similarity)),
+                })),
+                recordedAt: now,
+              });
+              this.prunePendingConflictCandidates(now);
+            }
             return {
               status: "similar_exists",
               similar,
@@ -2044,7 +2481,7 @@ export class MemoryStore {
       });
 
       if (vector !== null) {
-        this.vectorCache.set({
+        this.setCachedVector({
           memoryId: record.id,
           scope: record.scope,
           kind: record.kind,
@@ -2052,6 +2489,40 @@ export class MemoryStore {
           dim: vector.length,
           vector,
         });
+      }
+
+      // Auto-capture Conflict Guard negative feedback (label=0) when force=true overrides a prior vector interception
+      if (force && this.config.d2dCalibration.mode !== "off") {
+        this.prunePendingConflictCandidates(now);
+        const pendingKey = `${scope}\0${sourceSession}\0${contentHash}`;
+        const pending = this.pendingConflictCandidates.get(pendingKey);
+        if (
+          pending &&
+          pending.sourceSession === sourceSession &&
+          pending.model === this.embeddingProvider.model &&
+          (vector === null || pending.dim === vector.length)
+        ) {
+          this.pendingConflictCandidates.delete(pendingKey);
+          const feedbackEvents: NormalizedD2dFeedbackEvent[] = pending.candidates.map((cand) => ({
+            task: "conflict_guard",
+            cosine: cand.cosine,
+            label: 0,
+            weight: 1.0,
+            source: "write_extractor",
+            pair_key: buildConflictPairKey(pending.contentHash, cand.memoryId),
+          }));
+          if (feedbackEvents.length > 0) {
+            try {
+              this.recordD2dFeedbackSyncInWriteQueue(feedbackEvents, {
+                model: pending.model,
+                dim: pending.dim,
+                now,
+              });
+            } catch (err) {
+              this.warn("Failed to record conflict-guard negative feedback", err);
+            }
+          }
+        }
       }
 
       return {
@@ -2183,6 +2654,7 @@ export class MemoryStore {
 
       let updated!: MemoryRecord;
       let updatedRevisionId = 0;
+      let hasSubstantiveContentChange = false;
       const supersededIds: string[] = [];
       const supersededRevisionIds: Record<string, number> = {};
 
@@ -2258,6 +2730,11 @@ export class MemoryStore {
         // Monotonic updated_at guarantees every update strictly advances the CAS version even within the same millisecond
         const now = Math.max(Date.now(), freshPrev.updated_at + 1);
         const lastConfirmedAt = Math.max(now, freshPrev.last_confirmed_at);
+        hasSubstantiveContentChange =
+          nextTitle !== freshPrev.title ||
+          nextAppliesWhen !== freshPrev.applies_when ||
+          nextContent !== freshPrev.content ||
+          nextKeywords !== freshPrev.keywords;
         updated = {
           ...freshPrev,
           kind: nextKind,
@@ -2350,7 +2827,7 @@ export class MemoryStore {
 
       // Synchronize in-memory VectorCache after successful commit
       if (newVector !== null) {
-        this.vectorCache.set({
+        this.setCachedVector({
           memoryId: updated.id,
           scope: updated.scope,
           kind: updated.kind,
@@ -2359,11 +2836,11 @@ export class MemoryStore {
           vector: newVector,
         });
       } else if (embeddingInputsChanged) {
-        this.vectorCache.delete(updated.id);
+        this.deleteCachedVector(updated.id);
       } else {
         const existingVec = this.vectorCache.get(updated.id);
         if (existingVec) {
-          this.vectorCache.set({
+          this.setCachedVector({
             ...existingVec,
             scope: updated.scope,
             kind: updated.kind,
@@ -2372,8 +2849,73 @@ export class MemoryStore {
       }
 
       for (const sid of supersededIds) {
-        this.vectorCache.delete(sid);
+        this.deleteCachedVector(sid);
         this.pendingUsageHits.delete(sid);
+      }
+
+      // Auto-capture Conflict Guard positive feedback (label=1) when update() substantively merges or supersedes a recent conflict candidate
+      if (
+        this.config.d2dCalibration.mode !== "off" &&
+        this.pendingConflictCandidates.size > 0 &&
+        (hasSubstantiveContentChange || supersededIds.length > 0)
+      ) {
+        this.prunePendingConflictCandidates(updated.updated_at);
+        const updateCallerSession = (params.source_session ?? "").trim();
+        const supersededIdSet = new Set<string>(supersededIds);
+        const consumedKeys: string[] = [];
+        const eventsByModelDim = new Map<
+          string,
+          { model: string; dim: number; events: NormalizedD2dFeedbackEvent[] }
+        >();
+
+        for (const [key, entry] of this.pendingConflictCandidates.entries()) {
+          // Strictly correlate by source_session so unrelated sessions or untagged external edits
+          // never steal another session's pending conflict candidate.
+          if (entry.sourceSession !== updateCallerSession) {
+            continue;
+          }
+          const matchedCandidates = entry.candidates.filter(
+            (c) =>
+              supersededIdSet.has(c.memoryId) ||
+              (c.memoryId === updated.id &&
+                (hasSubstantiveContentChange || supersededIds.length > 0)),
+          );
+          if (matchedCandidates.length === 0) continue;
+          consumedKeys.push(key);
+          const groupKey = this.d2dCacheKey(entry.model, entry.dim);
+          let group = eventsByModelDim.get(groupKey);
+          if (!group) {
+            group = { model: entry.model, dim: entry.dim, events: [] };
+            eventsByModelDim.set(groupKey, group);
+          }
+          for (const cand of matchedCandidates) {
+            group.events.push({
+              task: "conflict_guard",
+              cosine: cand.cosine,
+              label: 1,
+              weight: 1.0,
+              source: "write_extractor",
+              pair_key: buildConflictPairKey(entry.contentHash, cand.memoryId),
+            });
+          }
+        }
+
+        for (const key of consumedKeys) {
+          this.pendingConflictCandidates.delete(key);
+        }
+
+        for (const group of eventsByModelDim.values()) {
+          if (group.events.length === 0) continue;
+          try {
+            this.recordD2dFeedbackSyncInWriteQueue(group.events, {
+              model: group.model,
+              dim: group.dim,
+              now: updated.updated_at,
+            });
+          } catch (err) {
+            this.warn("Failed to record conflict-guard positive feedback", err);
+          }
+        }
       }
 
       return {
@@ -2482,7 +3024,7 @@ export class MemoryStore {
         deletedRevisionId = this.insertRevisionRow(id, "delete", prev, reason, sourceSession, now);
       });
 
-      this.vectorCache.delete(id);
+      this.deleteCachedVector(id);
       this.pendingUsageHits.delete(id);
 
       return {
@@ -2669,7 +3211,7 @@ export class MemoryStore {
 
       this.pendingUsageHits.delete(restored.id);
       if (vector !== null) {
-        this.vectorCache.set({
+        this.setCachedVector({
           memoryId: restored.id,
           scope: restored.scope,
           kind: restored.kind,
@@ -2678,7 +3220,7 @@ export class MemoryStore {
           vector,
         });
       } else {
-        this.vectorCache.delete(restored.id);
+        this.deleteCachedVector(restored.id);
       }
 
       return {
@@ -3552,9 +4094,90 @@ export class MemoryStore {
         ? params.stale_fact_days
         : this.config.consolidation.staleFactDays;
     const staleWindowMs = staleFactDays * MS_PER_DAY;
-    const nearDupThreshold = this.config.consolidation.nearDuplicateCosine;
-    const skillPromoteThreshold = this.config.consolidation.skillPromoteCosine;
-    const skillAbsorbThreshold = this.config.consolidation.skillAbsorbCosine;
+    let d2dCalibration = this.getD2dCalibrationState({ now });
+
+    // Persist freshly computed unsupervised corpus warm baseline if not yet stored in SQLite.
+    // Always re-check persisted state and corpus baseline INSIDE WriteQueue + BEGIN IMMEDIATE
+    // so concurrent feedback refits (in-process or from another connection) can never be clobbered.
+    if (
+      this.config.d2dCalibration.mode !== "off" &&
+      d2dCalibration.dim > 0 &&
+      d2dCalibration.corpus_baseline !== null
+    ) {
+      const targetModel = d2dCalibration.model;
+      const targetDim = d2dCalibration.dim;
+      const prePersisted = loadPersistedD2dState(this.db, targetModel, targetDim);
+      const preNeedsPersist =
+        !prePersisted ||
+        !prePersisted.corpus_baseline ||
+        prePersisted.corpus_baseline.vector_count !== d2dCalibration.corpus_baseline.vector_count ||
+        prePersisted.corpus_baseline.p95 !== d2dCalibration.corpus_baseline.p95 ||
+        prePersisted.corpus_baseline.p98 !== d2dCalibration.corpus_baseline.p98;
+      if (preNeedsPersist) {
+        d2dCalibration = await this.writeQueue.enqueue(() => {
+          return withTransaction(this.db, () => {
+            this.syncVectorCacheIfExternallyModified();
+            const configured = extractConfiguredD2dThresholds(this.config);
+            const freshPersisted = loadPersistedD2dState(this.db, targetModel, targetDim);
+            const activeVecs = this.getActiveVectorsForModelDim(targetModel, targetDim);
+            const cacheKey = this.d2dCacheKey(targetModel, targetDim);
+
+            if (!shouldRecomputeCorpusBaseline(freshPersisted?.corpus_baseline ?? null, activeVecs.length)) {
+              const latest = freshPersisted
+                ? hydratePersistedD2dState(
+                    freshPersisted,
+                    this.config.d2dCalibration.mode,
+                    configured,
+                    this.config.explicitOverrides,
+                  )
+                : buildDefaultD2dState({
+                    model: targetModel,
+                    dim: targetDim,
+                    mode: this.config.d2dCalibration.mode,
+                    configured,
+                    explicitOverrides: this.config.explicitOverrides,
+                    corpusBaseline: null,
+                    now,
+                  });
+              this.d2dStateCache.set(cacheKey, latest);
+              return latest;
+            }
+
+            const freshBaseline = computeCorpusD2dBaseline(activeVecs, now);
+            const freshEvents = loadD2dEvents(this.db, targetModel, targetDim);
+            const fitNow = Math.max(now, (freshPersisted?.updated_at ?? 0) + 1);
+            const fitRes = fitD2dCalibration({
+              model: targetModel,
+              dim: targetDim,
+              events: freshEvents,
+              corpusBaseline: freshBaseline,
+              previousState: freshPersisted,
+              configured,
+              explicitOverrides: this.config.explicitOverrides,
+              mode: this.config.d2dCalibration.mode,
+              now: fitNow,
+            });
+            savePersistedD2dState(this.db, fitRes.state);
+            this.d2dStateCache.set(cacheKey, fitRes.state);
+            return fitRes.state;
+          });
+        });
+      }
+    }
+
+    const thresholdsByModelDim = new Map<string, D2dThresholds>();
+    thresholdsByModelDim.set(
+      this.d2dCacheKey(d2dCalibration.model, d2dCalibration.dim),
+      d2dCalibration.effective_thresholds,
+    );
+    const getThresholdsFor = (model: string, dim: number): D2dThresholds => {
+      const key = this.d2dCacheKey(model, dim);
+      const existing = thresholdsByModelDim.get(key);
+      if (existing) return existing;
+      const resolved = this.getD2dCalibrationState({ model, dim, now }).effective_thresholds;
+      thresholdsByModelDim.set(key, resolved);
+      return resolved;
+    };
 
     // Prune expired cooldown rows and load active cooldowns into a lookup Map.
     this.db.prepare("DELETE FROM doctor_cooldowns WHERE expires_at <= ?").run(now);
@@ -3669,6 +4292,7 @@ export class MemoryStore {
           const b = candidates[j]!;
           if (a.vec.model !== b.vec.model || a.vec.dim !== b.vec.dim) continue;
           if (!areScopesCompatible(a.mem.scope, b.mem.scope)) continue;
+          const nearDupThreshold = getThresholdsFor(a.vec.model, a.vec.dim).near_duplicate;
           const sim = dotProduct(a.vec.vector, b.vec.vector, a.vec.dim);
           if (sim >= nearDupThreshold) {
             uf.union(i, j);
@@ -3710,16 +4334,24 @@ export class MemoryStore {
         }
 
         let clusterMaxSim = 0;
+        let clusterMinSim = Infinity;
+        let clusterSimSum = 0;
+        let clusterEdgeCount = 0;
         for (let p = 0; p < selected.length; p++) {
           for (let q = p + 1; q < selected.length; q++) {
             const lo = Math.min(selected[p]!, selected[q]!);
             const hi = Math.max(selected[p]!, selected[q]!);
             const s = pairSims.get(`${lo}:${hi}`);
-            if (s !== undefined && s > clusterMaxSim) {
-              clusterMaxSim = s;
+            if (s !== undefined) {
+              if (s > clusterMaxSim) clusterMaxSim = s;
+              if (s < clusterMinSim) clusterMinSim = s;
+              clusterSimSum += s;
+              clusterEdgeCount++;
             }
           }
         }
+        const clusterAvgSim = clusterEdgeCount > 0 ? clusterSimSum / clusterEdgeCount : clusterMaxSim;
+        if (!Number.isFinite(clusterMinSim)) clusterMinSim = clusterMaxSim;
 
         const members = selected
           .map((idx) => candidates[idx]!.mem)
@@ -3735,6 +4367,8 @@ export class MemoryStore {
           kind,
           scopes,
           max_similarity: Number(clusterMaxSim.toFixed(4)),
+          min_cosine: Number(clusterMinSim.toFixed(4)),
+          avg_cosine: Number(clusterAvgSim.toFixed(4)),
           members: members.map(toDoctorBrief),
           all_member_ids: allMemberIds,
         });
@@ -3776,6 +4410,7 @@ export class MemoryStore {
         for (let j = i + 1; j < n; j++) {
           const b = withVec[j]!;
           if (a.vec.model !== b.vec.model || a.vec.dim !== b.vec.dim) continue;
+          const skillPromoteThreshold = getThresholdsFor(a.vec.model, a.vec.dim).skill_promote;
           const sim = dotProduct(a.vec.vector, b.vec.vector, a.vec.dim);
           if (sim >= skillPromoteThreshold) {
             uf.union(i, j);
@@ -3804,14 +4439,24 @@ export class MemoryStore {
         if (totalContentChars < 600 && totalRecallCount < 3) continue;
 
         let maxSim = 0;
+        let minSim = Infinity;
+        let simSum = 0;
+        let edgeCount = 0;
         for (let p = 0; p < indices.length; p++) {
           for (let q = p + 1; q < indices.length; q++) {
             const lo = Math.min(indices[p]!, indices[q]!);
             const hi = Math.max(indices[p]!, indices[q]!);
             const s = pairSims.get(`${lo}:${hi}`);
-            if (s !== undefined && s > maxSim) maxSim = s;
+            if (s !== undefined) {
+              if (s > maxSim) maxSim = s;
+              if (s < minSim) minSim = s;
+              simSum += s;
+              edgeCount++;
+            }
           }
         }
+        const avgSim = edgeCount > 0 ? simSum / edgeCount : maxSim;
+        if (!Number.isFinite(minSim)) minSim = maxSim;
 
         members.sort((a, b) => {
           if (b.recall_count !== a.recall_count) return b.recall_count - a.recall_count;
@@ -3824,6 +4469,8 @@ export class MemoryStore {
           type: "promote_new",
           scope,
           max_similarity: Number(maxSim.toFixed(4)),
+          min_cosine: Number(minSim.toFixed(4)),
+          avg_cosine: Number(avgSim.toFixed(4)),
           total_content_chars: totalContentChars,
           total_recall_count: totalRecallCount,
           members: members.map(toDoctorBrief),
@@ -3842,6 +4489,7 @@ export class MemoryStore {
       const skillVec = this.vectorCache.get(skill.id);
       if (!skillVec || skillVec.dim === 0) continue;
 
+      const skillAbsorbThreshold = getThresholdsFor(skillVec.model, skillVec.dim).skill_absorb;
       const matched: Array<{ mem: MemoryRecord; sim: number }> = [];
       for (const exp of activeExpWithVec) {
         if (exp.vec.model !== skillVec.model || exp.vec.dim !== skillVec.dim) continue;
@@ -3860,17 +4508,24 @@ export class MemoryStore {
         });
         let totalContentChars = 0;
         let totalRecallCount = 0;
+        let simSum = 0;
         for (const item of matched) {
           totalContentChars += item.mem.content.length;
           totalRecallCount += item.mem.recall_count;
+          simSum += item.sim;
         }
         const matchedMems = matched.map((item) => item.mem);
+        const maxSim = matched[0]!.sim;
+        const minSim = matched[matched.length - 1]!.sim;
+        const avgSim = simSum / matched.length;
         skillPromotionClusters.push({
           fingerprint: computeSkillPromotionFingerprint("absorb_into_skill", matchedMems, skill),
           type: "absorb_into_skill",
           scope: skill.scope,
           target_skill: toDoctorBrief(skill),
-          max_similarity: Number(matched[0]!.sim.toFixed(4)),
+          max_similarity: Number(maxSim.toFixed(4)),
+          min_cosine: Number(minSim.toFixed(4)),
+          avg_cosine: Number(avgSim.toFixed(4)),
           total_content_chars: totalContentChars,
           total_recall_count: totalRecallCount,
           members: matchedMems.map(toDoctorBrief),
@@ -4002,6 +4657,7 @@ export class MemoryStore {
       suppressed_count: suppressedCandidates.length,
       suppressed_candidates: suppressedCandidates,
       needs_consolidation: needsConsolidation,
+      d2d_calibration: d2dCalibration,
     };
   }
 
@@ -4085,6 +4741,7 @@ export class MemoryStore {
       active_embeddings: Number(embRow.c),
       embedding_models: embeddingModels,
       revisions_count: Number(revRow.c),
+      d2d_calibration: this.getD2dCalibrationState(),
     };
   }
 

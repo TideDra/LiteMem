@@ -19,6 +19,7 @@ import {
   type MemoryListStatusFilter,
   type RecallParams,
   type RecentRevisionSourceFilter,
+  type RecordD2dFeedbackParams,
   type RecordDoctorCooldownInput,
   type RestoreParams,
   type RevisionAction,
@@ -207,6 +208,42 @@ export function createHttpServer(
           return;
         }
         sendJson(res, 200, store.health());
+        return;
+      }
+
+      // 1-ii. GET /v1/stats (database statistics + active D2D calibration state)
+      if (pathname === "/v1/stats") {
+        if (method !== "GET") {
+          res.writeHead(405, { allow: "GET" });
+          res.end();
+          return;
+        }
+        sendJson(res, 200, store.stats());
+        return;
+      }
+
+      // 1-iii. POST /v1/calibration/d2d-feedback (online D2D cosine threshold calibration)
+      if (pathname === "/v1/calibration/d2d-feedback") {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        const writeFence = validateAndRenewLeaseFromHeader(req);
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "Expected JSON object body" });
+          return;
+        }
+        const result = await store.recordD2dFeedback(
+          parsed.value as RecordD2dFeedbackParams,
+          writeFence,
+        );
+        sendJson(res, 200, result);
         return;
       }
 

@@ -445,3 +445,92 @@ for (const incremental of [false, true]) {
   it("DSH pi-ai preserves writer checkpoint position on the wire, in-history=" + incremental,
     integration, t => checkResponses(t, incremental, "writer"));
 }
+
+it("DSH default session_gate Recall Gate runs stateless on Turn 1, Fork-branches with byte-identical prefix/tools on Turn 2, and never triggers Reminder", integration, async (t) => {
+  const { ctx, load, LlmAdapter, baseUrl } = await harness(t);
+  const { createUserMessage } = await load("dsh-llm");
+  const client = new liteMem.LiteMemClient({ baseUrl });
+  const exp1 = await client.create({
+    kind: "experience",
+    scope: "global",
+    title: "Canary deploy port 9443",
+    applies_when: "deploying canary service",
+    content: "Always connect to canary service on port 9443 with mTLS.",
+    keywords: "canary deploy port 9443 mtls",
+    origin: "agent",
+    force: true,
+  });
+  const exp2 = await client.create({
+    kind: "experience",
+    scope: "global",
+    title: "Canary rollback timeout 45s",
+    applies_when: "rolling back canary service",
+    content: "Wait 45 seconds for connection drain before canary rollback.",
+    keywords: "canary rollback timeout 45s drain",
+    origin: "agent",
+    force: true,
+  });
+  assert.ok(exp1.memory && exp2.memory);
+
+  const mainRequests: DshGenerateOptions[] = [];
+  const gateRequests: DshGenerateOptions[] = [];
+  const reminderRequests: DshGenerateOptions[] = [];
+
+  class GateModel extends LlmAdapter {
+    async *stream(options: DshGenerateOptions) {
+      if (options.purpose === liteMem.RECALL_GATE_PURPOSE) {
+        gateRequests.push(options);
+        const idToPick = gateRequests.length === 1 ? exp1.memory!.id : exp2.memory!.id;
+        yield* reply(JSON.stringify({ selected_ids: [idToPick] }));
+        return;
+      }
+      if (options.purpose === "litemem-fork-reminder") {
+        reminderRequests.push(options);
+        yield* reply(JSON.stringify({ decision: "pass", hint: null }));
+        return;
+      }
+      if (!options.purpose) {
+        mainRequests.push(options);
+      }
+      yield* reply(`Answered turn ${mainRequests.length}`);
+    }
+  }
+
+  ctx.llm.registerAdapter(["mock"], new GateModel());
+  const adapter = new liteMem.LiteMemDshAdapter(ctx, {
+    baseUrl,
+    sidecarMode: "fork",
+    readOnlyDirectories: [tmpdir()],
+    enableReminder: true,
+    writeThrottleUserTurns: 99,
+    idleFlushMs: 0,
+    enableSessionSearch: false,
+    enableAutoConsolidation: false,
+    activityStorePath: null,
+  });
+  adapter.mount();
+  t.after(() => adapter.dispose());
+
+  const agent = await ctx.agentLoop.create("recall-gate-test", { provider: "mock", model: "gate-model" }, { cwd: tmpdir() });
+  agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text: "Check canary deploy port 9443" }] }));
+  await agent.whenIdle();
+
+  agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text: "How long for canary rollback timeout drain?" }] }));
+  await agent.whenIdle();
+
+  assert.equal(gateRequests.length, 2);
+  assert.equal(mainRequests.length, 2);
+  assert.equal(reminderRequests.length, 2, "Reminder must gate Main replies only, never Recall Gate calls");
+
+  // Turn 1: stateless (tools: []) before main snapshot exists; Main receives selected exp1 verbatim
+  assert.deepEqual(gateRequests[0]!.tools, []);
+  assert.ok(mainRequests[0]!.messages.some((m) => liteMem.messageText(m).includes(exp1.memory!.content)));
+
+  // Turn 2: Fork branch shares byte-identical prefix + tools with Turn 1 Main request; Main receives exp2
+  assert.deepEqual(gateRequests[1]!.tools, mainRequests[0]!.tools);
+  assert.deepEqual(
+    gateRequests[1]!.messages.slice(0, mainRequests[0]!.messages.length),
+    mainRequests[0]!.messages,
+  );
+  assert.ok(mainRequests[1]!.messages.some((m) => liteMem.messageText(m).includes(exp2.memory!.content)));
+});
