@@ -360,13 +360,20 @@ export interface DshSessionLike {
   readonly header?: DshSessionHeader;
   readonly seq?: number;
   deriveMessages(): readonly DshMessage[];
+  append?(
+    type: "system/message" | "user/message",
+    data: { turn: number; step: number; message: DshMessage } | DshMessage,
+    intent: { surfaceOp: "append" },
+  ): unknown;
   requestHeader?(): DshEpochHeader | undefined;
+  requestContext?(): { readonly systemPromptUpdate?: "in-history" } | undefined;
   toolHistory?(): unknown;
 }
 
 export interface DshAgentLike {
   readonly id?: string;
   readonly status?: "idle" | "running";
+  readonly inbox?: { readonly nextStep: readonly DshMessage[] };
   readonly options?: {
     readonly provider?: string;
     readonly model?: string;
@@ -459,8 +466,8 @@ export interface LiteMemDshConfig {
   /** Skip memory hooks for subagent child sessions. Default: true */
   skipSubagentSessions: boolean;
   /**
-   * Directories whose sessions run in read-only memory mode (full read path with `global`
-   * scope; automatic and explicit write paths disabled).
+   * Directories whose sessions start in read-only memory mode (full read path with `global`
+   * scope, writes disabled until the user enables them for the active session).
    * Default: `[join(DSH_HOME || ~/.dsh, "temp-workspaces")]`.
    * Overridable via config or `LITEMEM_READ_ONLY_DIRS` (path-delimiter-separated; empty string disables).
    */
@@ -479,6 +486,12 @@ export interface LiteMemDshConfig {
   readWatcherMaxSelected: number;
   /** Timeout for a Fork Read Watcher LLM run in ms. Default: 25000 */
   readWatcherTimeoutMs: number;
+  /** Review pending main-agent replies against memories already in context. */
+  enableReminder: boolean;
+  /** Per-draft deadline for the single private review. */
+  reminderTimeoutMs: number;
+  /** Maximum times a reviewer can send the main agent back to work per user turn. */
+  reminderMaxContinuations: number;
   /** Max tool-call rounds inside Fork Write Extractor. Default: 5 */
   writeExtractorMaxRounds: number;
   /** Timeout for a Fork Write Extractor LLM run in ms. Default: 45000 */
@@ -686,6 +699,8 @@ export interface TurnMemoryActivity {
 }
 
 export interface SessionMemoryActivityResponse {
+  /** Absent for historical sessions without an active runtime. */
+  readonly readOnly?: boolean;
   readonly ok: true;
   readonly sessionId: string;
   readonly turns: readonly TurnMemoryActivity[];

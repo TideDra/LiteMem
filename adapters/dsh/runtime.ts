@@ -27,6 +27,7 @@ import {
   isInsideForkLlmCall,
 } from "./fork-runner.ts";
 import { runForkReadWatcher } from "./read-watcher.ts";
+import { gateReply, hasReminderContext } from "./reminder.ts";
 import {
   createAdapterUserMessage,
   extractAlreadySurfacedIds,
@@ -82,6 +83,7 @@ import {
   type DshPreToolDecision,
   type DshSessionEvent,
   type DshSessionLike,
+  type DshStreamChunk,
   type DshToolExecution,
   type DshToolRunContext,
   type DshToolSchema,
@@ -139,6 +141,9 @@ export const DEFAULT_LITEMEM_DSH_CONFIG: LiteMemDshConfig = {
   readWatcherMaxRounds: 3,
   readWatcherMaxSelected: 3,
   readWatcherTimeoutMs: 25_000,
+  enableReminder: true,
+  reminderTimeoutMs: 25_000,
+  reminderMaxContinuations: 2,
   writeExtractorMaxRounds: 5,
   writeExtractorTimeoutMs: 45_000,
   writerLeaseTtlMs: 60_000,
@@ -395,6 +400,13 @@ export function resolveAdapterConfig(
     ...(envShadowModel ? { shadowModel: envShadowModel } : {}),
     ...(envShadowReasoningEffort ? { shadowReasoningEffort: envShadowReasoningEffort } : {}),
     ...input,
+    enableReminder: input.enableReminder ?? parseBooleanEnv(env["LITEMEM_REMINDER_ENABLED"]) ??
+      DEFAULT_LITEMEM_DSH_CONFIG.enableReminder,
+    reminderTimeoutMs: parsePositiveIntOption(input.reminderTimeoutMs) ??
+      parsePositiveIntOption(env["LITEMEM_REMINDER_TIMEOUT_MS"]) ?? DEFAULT_LITEMEM_DSH_CONFIG.reminderTimeoutMs,
+    reminderMaxContinuations: parseNonNegativeIntOption(input.reminderMaxContinuations) ??
+      parseNonNegativeIntOption(env["LITEMEM_REMINDER_MAX_CONTINUATIONS"]) ??
+      DEFAULT_LITEMEM_DSH_CONFIG.reminderMaxContinuations,
     readOnlyDirectories: resolvedReadOnlyDirectories,
     shadowCompactionTriggerRatio: clampedRatios.triggerRatio,
     shadowCompactionTargetRatio: clampedRatios.targetRatio,
@@ -634,10 +646,12 @@ interface SessionRuntimeState {
   agent?: DshAgentLike;
   session: DshSessionLike;
   scope: string;
-  readonly readOnly: boolean;
+  readOnly: boolean;
   turnEpoch: number;
   lastSeenTurnNumber: number | null;
   turnAbortController: AbortController;
+  activeReply?: AbortController;
+  reminderContinuations: number;
   activeWatcherAbortController: AbortController | null;
   stepsSinceLastWatch: number;
   recentSuccessfulTools: Set<string>;
@@ -757,7 +771,8 @@ export class LiteMemDshAdapter {
 
   private isReadOnlySession(session: DshSessionLike | undefined): boolean {
     if (!session) return false;
-    return isReadOnlyDirectory(session.header?.cwd, this.config.readOnlyDirectories);
+    return this.sessions.get(session.id)?.readOnly ??
+      isReadOnlyDirectory(session.header?.cwd, this.config.readOnlyDirectories);
   }
 
   /** Inspect per-session state (for diagnostics & isolated verification). */
@@ -1250,9 +1265,13 @@ export class LiteMemDshAdapter {
       (t) => t.reads.length > 0 || t.writes.length > 0,
     );
 
+    const live = this.sessions.get(trimmed);
     return {
       ok: true,
       sessionId: trimmed,
+      ...(live && !live.disposed && live.session.header?.origin !== "subagent"
+        ? { readOnly: live.readOnly }
+        : {}),
       turns,
       unattributedWrites,
       updatedAt: latestUpdatedAt > 0 ? latestUpdatedAt : now,
@@ -1362,6 +1381,25 @@ export class LiteMemDshAdapter {
           ok: false,
           error: "sessionId query parameter is required",
         });
+      }
+      if (request.method === "PATCH") {
+        const body = await readOptionalJsonObjectBody(request, true);
+        if (!body.ok || body.value.readOnly !== false) {
+          return jsonHttpResponse(400, { ok: false, error: "Expected readOnly=false" });
+        }
+        const st = this.sessions.get(sessionId);
+        if (!st || st.disposed || this.disposing || st.session.header?.origin === "subagent") {
+          return jsonHttpResponse(404, { ok: false, error: "No active main session" });
+        }
+        if (st.readOnly) {
+          // Start at the current boundary. Retried requests must never skip new messages.
+          const count = st.session.deriveMessages().length;
+          st.writeExtractor.seedResumedCursor(count, st.session.seq ?? count);
+          st.readOnly = false;
+          this.markPendingBoundary(st);
+          this.emitSessionActivityEvent(sessionId, 0, this.config.now());
+        }
+        return jsonHttpResponse(200, { ok: true, sessionId, readOnly: false });
       }
       const rawLimit = url.searchParams.get("limit");
       let limit = 200;
@@ -1730,7 +1768,7 @@ export class LiteMemDshAdapter {
 
       const disposeActivity = conn.fetch.register({
         path: LITEMEM_SESSION_ACTIVITY_PATH,
-        methods: ["GET"],
+        methods: ["GET", "PATCH"],
         requestBody: "buffered",
         fetch: (request: Request) => this.handleSessionActivityRequest(request),
       });
@@ -2127,10 +2165,10 @@ export class LiteMemDshAdapter {
     );
     if (typeof offPreExec === "function") this.disposers.push(offPreExec);
 
-    // 3. Read-only tap on `llm/stream` with strict POSITIVE main-loop identification (audit D2)
+    // 3. Capture the main request and gate its final reply before DSH publishes chunks.
     const offLlmStream = this.ctx.on(
       "llm/stream",
-      (options: DshGenerateOptions, next: () => AsyncIterable<unknown>) => {
+      (options: DshGenerateOptions, next: () => AsyncIterable<DshStreamChunk>) => {
         if (options && options.sessionId) {
           const st = this.sessions.get(options.sessionId);
           if (st && this.isPositiveMainLoopRequest(options, st)) {
@@ -2157,6 +2195,34 @@ export class LiteMemDshAdapter {
                 ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
               };
               this.lastCapturedLlm = this.resolveLlm(st) ?? this.ctx.llm ?? null;
+            }
+            // A context overflow can retry the same step after compaction without
+            // another pre-step. The watcher signal may still be aborted then.
+            st.activeReply?.abort();
+            st.activeReply = undefined;
+            const agent = st.agent;
+            const llm = this.resolveLlm(st);
+            if (
+              this.config.enableReminder && agent && llm && !st.disposed &&
+              st.session.header?.origin !== "subagent" &&
+              st.reminderContinuations < this.config.reminderMaxContinuations &&
+              hasReminderContext(options.messages)
+            ) {
+              const reply = new AbortController();
+              st.activeReply = reply;
+              return gateReply(next(), {
+                request: options,
+                llm,
+                signal: options.signal ? AbortSignal.any([options.signal, reply.signal]) : reply.signal,
+                systemInHistory: st.session.requestContext?.()?.systemPromptUpdate === "in-history",
+                timeoutMs: this.config.reminderTimeoutMs,
+                hasNextStep: () => Boolean(agent.inbox?.nextStep.length),
+                inject: (message) => {
+                  agent.inject(message);
+                  st.reminderContinuations++;
+                },
+                log: (message) => this.log(message),
+              });
             }
           }
         }
@@ -2495,7 +2561,7 @@ export class LiteMemDshAdapter {
     const st = this.sessions.get(sessionId);
     if (!st || st.disposed) return null;
     st.disposed = true;
-    this.abortTurnWatchers(st, "Session ended");
+    this.abortTurnWork(st, "Session ended");
     let summary: WriteExtractionSummary;
     if (st.readOnly) {
       st.writeExtractor.cancelIdleTimer();
@@ -2518,6 +2584,7 @@ export class LiteMemDshAdapter {
       this.maybeTriggerAutoConsolidation(st);
     }
     this.sessions.delete(sessionId);
+    this.emitSessionActivityEvent(sessionId, 0, this.config.now());
     return summary;
   }
 
@@ -2573,6 +2640,7 @@ export class LiteMemDshAdapter {
       turnEpoch: 0,
       lastSeenTurnNumber: null,
       turnAbortController: new AbortController(),
+      reminderContinuations: 0,
       activeWatcherAbortController: null,
       stepsSinceLastWatch: 0,
       recentSuccessfulTools: new Set<string>(),
@@ -2606,6 +2674,10 @@ export class LiteMemDshAdapter {
         getLlm: () => this.resolveLlm(state),
         getSnapshot: () => this.resolveForkSnapshot(state),
         getPrefixMessages: () => state.session.deriveMessages(),
+        appendBoundary: (message) => {
+          if (state.readOnly || !state.session.append || state.disposed) return;
+          state.session.append("user/message", message, { surfaceOp: "append" });
+        },
         getCurrentSeq: () => state.session.seq ?? state.session.deriveMessages().length,
         getScope: () => state.scope,
         resolveSidecarRoute: (snap) => resolveSidecarRoute(this.config, snap),
@@ -2616,7 +2688,7 @@ export class LiteMemDshAdapter {
       writerLeaseTtlMs: this.config.writerLeaseTtlMs,
       writerLeaseWaitMs: this.config.writerLeaseWaitMs,
       throttleUserTurns: this.config.writeThrottleUserTurns,
-      idleFlushMs: readOnly ? 0 : this.config.idleFlushMs,
+      idleFlushMs: this.config.idleFlushMs,
       now: this.config.now,
       onExtractionSettled: (summary, meta) => {
         const writeCount =
@@ -2655,6 +2727,7 @@ export class LiteMemDshAdapter {
     });
 
     this.sessions.set(session.id, state);
+    this.emitSessionActivityEvent(session.id, 0, this.config.now());
     return state;
   }
 
@@ -2668,7 +2741,7 @@ export class LiteMemDshAdapter {
     st: SessionRuntimeState,
   ): boolean {
     if (options.sessionId !== st.sessionId) return false;
-    if (options.purpose !== undefined) return false;
+    if (options.purpose !== undefined || isInsideForkLlmCall()) return false;
 
     // 1. Explicit predicate injected via config (highest priority, testable)
     if (this.config.isAgentLoopRequest) {
@@ -2752,7 +2825,9 @@ export class LiteMemDshAdapter {
   }
 
   private beginNewTurn(st: SessionRuntimeState, turnNumber: number | null): void {
-    this.abortTurnWatchers(st, "New turn started");
+    this.abortTurnWork(st, "New turn started");
+    // Compaction can restart the watcher epoch in the same user turn.
+    if (turnNumber === null || turnNumber !== st.lastSeenTurnNumber) st.reminderContinuations = 0;
     st.turnAbortController = new AbortController();
     st.turnEpoch++;
     st.lastSeenTurnNumber = turnNumber;
@@ -2778,8 +2853,10 @@ export class LiteMemDshAdapter {
     }
   }
 
-  private abortTurnWatchers(st: SessionRuntimeState, reason: string): void {
+  private abortTurnWork(st: SessionRuntimeState, reason: string): void {
     const err = new Error(reason);
+    st.activeReply?.abort(err);
+    st.activeReply = undefined;
     if (!st.turnAbortController.signal.aborted) {
       st.turnAbortController.abort(err);
     }
@@ -2826,10 +2903,27 @@ export class LiteMemDshAdapter {
     }
   }
 
+  private markPendingBoundary(st: SessionRuntimeState): void {
+    if (st.readOnly || st.disposed || !st.session.append) return;
+    const snapshot = this.resolveForkSnapshot(st);
+    const isFork = snapshot
+      ? resolveSidecarRoute(this.config, snapshot).mode === "fork"
+      : this.config.sidecarMode !== "parallel_shadow";
+    if (isFork) {
+      st.writeExtractor.markPendingBoundary();
+    }
+  }
+
   private handleSessionEvent(st: SessionRuntimeState, event: DshSessionEvent): void {
     const data = event.data;
 
     switch (event.type) {
+      case "step/start": {
+        // DSH forbids reentrant append while publishing a session event. The next
+        // microtask runs before request assembly and before new input is committed.
+        if (st.writeExtractor.needsCheckpoint) queueMicrotask(() => this.markPendingBoundary(st));
+        break;
+      }
       case "turn/start": {
         const turnNum = typeof data?.["turn"] === "number" ? data["turn"] : null;
         if (turnNum === null || st.lastSeenTurnNumber !== turnNum) {
@@ -2936,7 +3030,7 @@ export class LiteMemDshAdapter {
       case "turn/end": {
         st.pendingToolBatchCallIds.clear();
         st.deferredWatcherTrigger = null;
-        this.abortTurnWatchers(st, "Turn ended");
+        this.abortTurnWork(st, "Turn ended");
         const endedTurn =
           typeof data?.["turn"] === "number" && data["turn"] > 0
             ? data["turn"]
@@ -2962,7 +3056,7 @@ export class LiteMemDshAdapter {
 
       case "compaction/start": {
         // Abort any active turn watcher before pre-compaction extraction runs.
-        this.abortTurnWatchers(st, "Compaction started");
+        this.abortTurnWork(st, "Compaction started");
         if (!st.readOnly) {
           // D4: Synchronously freeze pre-compaction snapshot & enqueue before history rewrites.
           void st.writeExtractor.onPreCompact(this.activeTurnNumber(st)).catch((err) => {

@@ -44,6 +44,72 @@
       const SAVED_NOTICE_MS = 2500;
 
       const CSS = `
+.litemem-session-mode { display: flex; flex: none; }
+.litemem-mode-trigger {
+  --mode-accent: var(--dsw-alias-state-success-primary, #15956a);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in srgb, var(--mode-accent) 32%, transparent);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--mode-accent) 10%, transparent);
+  color: var(--dsw-alias-label-primary, inherit);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.litemem-mode-trigger[data-read-only="true"] { --mode-accent: #d48a13; }
+.litemem-mode-trigger::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  background: var(--mode-accent);
+  border-radius: 50%;
+}
+.litemem-mode-trigger:is(:hover, :focus-visible), .litemem-session-mode:has(:popover-open) .litemem-mode-trigger {
+  background: color-mix(in srgb, var(--mode-accent) 19%, transparent);
+}
+@media (max-width: 480px) {
+  .litemem-mode-trigger { padding: 0 6px; gap: 4px; }
+}
+.litemem-mode-panel {
+  position: fixed;
+  inset: 48px auto auto 16px;
+  top: calc(anchor(bottom, 42px) + 6px);
+  left: clamp(12px, anchor(left, 16px), max(12px, 100vw - 264px));
+  box-sizing: border-box;
+  width: min(252px, 100vw - 24px);
+  max-height: calc(100dvh - 72px);
+  margin: 0;
+  padding: 14px;
+  border: 1px solid var(--dsw-alias-border-l1, #8883);
+  border-radius: 14px;
+  color: var(--dsw-alias-label-primary, CanvasText);
+  background: var(--dsw-specific-menu, Canvas);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  box-shadow: var(--dsw-elevation-prominent, 0 6px 24px #0002);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.litemem-mode-panel p { margin: 6px 0 0; color: var(--dsw-alias-label-secondary, inherit); }
+.litemem-mode-panel button {
+  width: 100%;
+  margin-top: 12px;
+  padding: 6px;
+  font: inherit;
+  color: inherit;
+  border: 0;
+  border-radius: 8px;
+  background: var(--dsw-alias-interactive-bg-hover, #8882);
+  cursor: pointer;
+}
+.litemem-mode-panel button:hover { background: color-mix(in srgb, currentColor 14%, transparent); }
+.litemem-mode-panel button:disabled { opacity: .6; cursor: wait; }
+
 /* ---- LiteMem per-turn memory activity (conversation.chat.turnTail) ------ */
 .litemem-tail {
   display: block;
@@ -522,6 +588,15 @@
 
       const STRINGS = {
         zh: {
+          badgeReadOnly: "记忆只读",
+          badgeWritable: "记忆读写",
+          modeReadOnly: "LiteMem · 只读",
+          modeWritable: "LiteMem · 读写",
+          enableWrites: "仅本会话切换为读写",
+          enablingWrites: "正在切换…",
+          modeFailed: "切换失败，请重试",
+          modeHint: "当前只读取记忆。开启后，将从此刻起自动提取并保存到全局记忆。",
+          modeEnabled: "本会话可以读取记忆，也可以自动提取和保存新记忆。",
           "pill.readOnly": "记忆活动 · 读 {reads} 条",
           "pill.writeOnly": "记忆活动 · 写 {writes} 条",
           "pill.both": "记忆活动 · 读 {reads} 条 · 写 {writes} 条",
@@ -603,6 +678,15 @@
           "crud.notFound": "未找到该记忆。",
         },
         en: {
+          badgeReadOnly: "Memory · Read-only",
+          badgeWritable: "Memory · Read/write",
+          modeReadOnly: "LiteMem · Read-only",
+          modeWritable: "LiteMem · Read/write",
+          enableWrites: "Enable writes for this session",
+          enablingWrites: "Enabling…",
+          modeFailed: "Could not enable writes. Please retry.",
+          modeHint: "This session only reads memories. Enable writes to save new memories globally from now on.",
+          modeEnabled: "This session can read memories and automatically save new ones.",
           "pill.readOnly": "Memory activity · {reads} read",
           "pill.writeOnly": "Memory activity · {writes} written",
           "pill.both": "Memory activity · {reads} read · {writes} written",
@@ -1753,6 +1837,29 @@
           return run;
         }
 
+        async function enableWrites(sessionId) {
+          const entry = entries.get(sessionId);
+          if (!fetchImpl || !entry || entry.data?.readOnly !== true) return false;
+          try {
+            const res = await fetchImpl(`${ACTIVITY_ENDPOINT}?sessionId=${encodeURIComponent(sessionId)}`, {
+              method: "PATCH",
+              credentials: "same-origin",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ readOnly: false }),
+            });
+            const data = await res.json();
+            if (!res.ok || !data.ok || data.sessionId !== sessionId || data.readOnly !== false) return false;
+            if (entries.get(sessionId) === entry) {
+              entry.data = { ...entry.data, readOnly: false };
+              notify(entry);
+              void refresh(sessionId, { force: true });
+            }
+            return true;
+          } catch {
+            return false;
+          }
+        }
+
         async function getMemory(id, signal, sessionId) {
           if (!fetchImpl) {
             return { ok: false, status: 0, error: "UNAVAILABLE", message: formatMessage("crud.loadError") };
@@ -1965,6 +2072,7 @@
         return {
           subscribe,
           getSnapshot,
+          enableWrites,
           refresh,
           getMemory,
           patchMemory,
@@ -3404,6 +3512,44 @@
         };
       }
 
+      function SessionMemoryMode({ sessionId, store = defaultStore }) {
+        useLocaleId();
+        const [data, setData] = React.useState(null);
+        const panelId = React.useId();
+        const anchor = "--litemem-" + panelId.replace(/[^a-z0-9_-]/gi, "");
+        const [status, setStatus] = React.useState("idle");
+        React.useEffect(() => {
+          if (!sessionId) return;
+          const sync = () => setData(store.getSnapshot(sessionId).data);
+          const unsubscribe = store.subscribe(sessionId, sync);
+          sync();
+          void store.refresh(sessionId);
+          return unsubscribe;
+        }, [sessionId, store]);
+        if (!sessionId || data?.sessionId !== sessionId || typeof data.readOnly !== "boolean") return null;
+        const pending = status === "pending";
+        const label = formatMessage(data.readOnly ? "modeReadOnly" : "modeWritable");
+        return h("div", { className: "litemem-session-mode" },
+          h("button", {
+            type: "button", className: "litemem-mode-trigger", title: label,
+            "aria-label": label, popoverTarget: panelId, style: { anchorName: anchor },
+            "data-read-only": String(data.readOnly),
+          }, formatMessage(data.readOnly ? "badgeReadOnly" : "badgeWritable")),
+          h("div", { id: panelId, popover: "auto", className: "litemem-mode-panel", style: { positionAnchor: anchor } },
+            h("strong", { role: "status" }, label),
+            h("p", null, formatMessage(data.readOnly ? "modeHint" : "modeEnabled")),
+            data.readOnly && h("button", {
+              type: "button", disabled: pending,
+              onClick: async () => {
+                setStatus("pending");
+                setStatus(await store.enableWrites(sessionId) ? "idle" : "failed");
+              },
+            }, formatMessage(pending ? "enablingWrites" : "enableWrites")),
+            data.readOnly && status === "failed" && h("p", { role: "alert" }, formatMessage("modeFailed")),
+          ),
+        );
+      }
+
       const TurnMemoryTail = createTurnMemoryTailComponent(defaultStore);
       const RunningTurnMemoryDock = createRunningTurnMemoryDockComponent(defaultStore);
 
@@ -3491,6 +3637,16 @@
                 ctx.logger.warn(`[litemem-memory] input.dock slot mount failed: ${err}`);
               }
             }
+
+            const disposeMode = slots.inject("conversation.session.header.actions", () =>
+              slots.register({
+                name: "conversation.session.header.actions",
+                id: "litemem-session-mode",
+                order: -5,
+                inject: (sessionId) => ({ sessionId }),
+              }, ({ sessionId }) => h(SessionMemoryMode, { key: sessionId, sessionId })),
+            );
+            if (typeof disposeMode === "function") disposers.push(disposeMode);
           }
 
           let tornDown = false;
@@ -3535,6 +3691,7 @@
           resolveReadScoreIndicator,
           formatScopeShort,
           formatPillLabel,
+          SessionMemoryMode,
           createSessionActivityStore,
           createTurnMemoryTailComponent,
           createRunningTurnMemoryDockComponent,

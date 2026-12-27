@@ -46,6 +46,31 @@ export function createAdapterUserMessage(
   );
 }
 
+/** Pure position marker for DSH Fork Write Extractor incremental windows. */
+export function writerBoundary(): DshMessage {
+  const id = randomUUID();
+  const shortId = id.slice(0, 8);
+  return deepFreeze({
+    id,
+    role: "user" as const,
+    source: {
+      kind: LITEMEM_MESSAGE_SOURCE_KIND,
+      plugin: "@litemem/dsh-adapter",
+      form: "notice",
+      stage: "checkpoint",
+      summary: `Checkpoint ${shortId}`,
+    },
+    content: [{ type: "text" as const, text: `<litemem-checkpoint id="${shortId}" />` }],
+  });
+}
+
+export function writerBoundaryId(message: DshMessage | undefined): string | undefined {
+  if (!message?.id || message.role !== "user") return;
+  if (message.source?.kind !== LITEMEM_MESSAGE_SOURCE_KIND || message.source.stage !== "checkpoint") return;
+  const shortId = message.id.slice(0, 8);
+  return messageText(message) === `<litemem-checkpoint id="${shortId}" />` ? shortId : undefined;
+}
+
 /** Construct an immutable DSH-compatible assistant message for private Fork loops. */
 export function createAdapterAssistantMessage(
   content: readonly DshContentBlock[],

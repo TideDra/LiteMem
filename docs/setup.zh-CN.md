@@ -63,6 +63,30 @@ npx github:TideDra/LiteMem setup
 npx github:TideDra/LiteMem setup --profile "$HOME/.dsh/profiles/web" --with-manager
 ```
 
+### 会话记忆模式
+
+DSH Web 在左上角的会话标题旁常驻显示 **记忆只读** 或 **记忆读写**，点击标签可查看详情。默认情况下，`$DSH_HOME/temp-workspaces`（通常是 `~/.dsh/temp-workspaces`）下的临时会话可以读取记忆，但不会自动提取记忆，也不能调用 `trigger_memory_update`。
+
+点击 **仅本会话切换为读写** 后，LiteMem 从当前消息位置开始提取记忆，临时工作区仍使用全局范围。刷新网页保留当前运行会话的选择。会话实例释放或 DSH 重启后，重新按目录规则判断。此设置只控制会话提取，不限制用户手动编辑或删除记忆。
+
+### 回复前复核
+
+DSH 默认开启 **Reminder**。主会话上下文里已有记忆正文、技能摘要或有效的记忆读取结果时，LiteMem 暂存模型输出。遇到工具调用就立即恢复输出。若模型准备直接回复用户，LiteMem 从当前请求分叉，让同一个模型检查已做的工作和待发回复。即使 Watcher 使用 Shadow，Reminder 也从主会话分叉。每份送审草稿都会增加一次模型调用和等待时间。
+
+通过时原样显示回复。若有遗漏，LiteMem 丢弃草稿，只把简短建议作为插件上下文交回主会话。主智能体可以在同一轮继续调用工具，修改后再次送审。审阅超时、出错或返回无效决定时，默认放行原回复。用户取消时丢弃待审回复。
+
+Reminder 优先保留主请求的缓存前缀。DSH 确认能在对话末尾追加工具时，Reminder 可以用 pi 的 `Tool.constrainedSampling` 声明一个私有的 `litemem_decision` 工具，按模型能力优先约束参数为 JSON Schema。LiteMem 只读取这次调用的参数，不注册或执行该工具。
+
+不支持增量工具、能力未知或缺少 DSH 适配接口时，Reminder 直接用提示词要求 JSON。若模型适配器报告原生托管搜索且请求包含 `web_search`，审阅时也会禁用工具并使用纯 JSON。所有决定都要通过本地校验。同一模型在不同版本的 pi 中可能报告不同能力。详见[执行轨迹](reminder-trajectory.zh-CN.html)。
+
+以下变量在启动 DSH 时设置，插件配置项优先。达到退回上限后，本轮后续回复直接放行。
+
+| DSH 环境变量 | 插件配置项 | 默认值 | 用途 |
+| --- | --- | --- | --- |
+| `LITEMEM_REMINDER_ENABLED` | `enableReminder` | `true` | 设为 `false` 关闭复核，恢复即时流式输出 |
+| `LITEMEM_REMINDER_TIMEOUT_MS` | `reminderTimeoutMs` | `25000` | 每次复核最多等待的毫秒数 |
+| `LITEMEM_REMINDER_MAX_CONTINUATIONS` | `reminderMaxContinuations` | `2` | 每个用户轮次最多退回几次，设为 `0` 跳过复核 |
+
 ### DSH 安装内容
 
 - 默认使用 `$DSH_HOME/profiles/web`，未设置时使用 `~/.dsh/profiles/web`。安装前会检查 `package.json` 中的 `dsh.profile.bundles` 是否为数组。

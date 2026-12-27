@@ -63,6 +63,30 @@ Restart DSH to load the new bundle. The `--with-manager` option is exclusive to 
 npx github:TideDra/LiteMem setup --profile "$HOME/.dsh/profiles/web" --with-manager
 ```
 
+### Session memory mode
+
+The badge beside the session title on the left of the DSH Web header shows **Memory · Read-only** or **Memory · Read/write**. Click the badge for details. Sessions under `$DSH_HOME/temp-workspaces` (normally `~/.dsh/temp-workspaces`) start with memory reads enabled and automatic extraction and `trigger_memory_update` disabled.
+
+Click **Enable writes for this session** to start extraction at the current message boundary. Temporary workspaces retain global scope. The choice survives page refreshes while the session is active. Once DSH releases the session or restarts, directory defaults apply again. This setting governs session extraction. Manual edits and deletions remain available.
+
+### Review before sending
+
+DSH enables **Reminder** by default. When the main conversation contains a memory, skill summary or successful memory read, LiteMem buffers the model's output. Streaming resumes as soon as a tool call begins. For a final reply, LiteMem forks the current request and asks the same model to check the work and the draft against those memories. Reminder uses the main conversation even when the Watcher uses Shadow. Each review adds one model call and delays display.
+
+An approved reply appears unchanged. If the reviewer identifies a gap, LiteMem discards the draft and adds a short suggestion to the main conversation as plugin context. The agent can run more tools in the same turn and submit a revised reply for review. A timeout, error or invalid decision releases the original reply. Cancelling the turn discards the pending reply.
+
+Reminder prioritizes reuse of the main request prefix. When DSH confirms that tools can be added within the conversation, Reminder can declare a private `litemem_decision` tool at the end of the fork. It uses pi’s `Tool.constrainedSampling` to request strict JSON Schema arguments where supported. LiteMem reads the arguments without registering or executing the tool.
+
+When incremental tools are unavailable or unconfirmed, or DSH lacks the necessary integration hooks, Reminder requests plain JSON directly. If the adapter reports native hosted search and the request includes `web_search`, Reminder disables tools and uses plain JSON. LiteMem validates all decisions locally. Different versions of pi may report different capabilities for the same model.
+
+Set these variables when starting DSH. Plugin settings take precedence. Once the continuation limit is reached, further replies in that turn go through without review.
+
+| DSH environment variable | Plugin setting | Default | Effect |
+| --- | --- | --- | --- |
+| `LITEMEM_REMINDER_ENABLED` | `enableReminder` | `true` | Set to `false` to disable review and restore immediate streaming |
+| `LITEMEM_REMINDER_TIMEOUT_MS` | `reminderTimeoutMs` | `25000` | Maximum wait in milliseconds per review |
+| `LITEMEM_REMINDER_MAX_CONTINUATIONS` | `reminderMaxContinuations` | `2` | Maximum corrections per user turn. Set to `0` to skip review |
+
 ### What changes in DSH
 
 - The default profile is `$DSH_HOME/profiles/web`, falling back to `~/.dsh/profiles/web`. Setup checks that `package.json` contains an array at `dsh.profile.bundles`.

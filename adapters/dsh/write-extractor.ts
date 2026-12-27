@@ -7,6 +7,7 @@ import {
   type ForkLoopResult,
   type ForkToolOutcome,
 } from "./fork-runner.ts";
+import { writerBoundary, writerBoundaryId } from "./render.ts";
 import type { ParallelShadowSession } from "./shadow-session.ts";
 import { executeLiteMemForkTool } from "./tools.ts";
 import type {
@@ -30,6 +31,7 @@ export interface WriteExtractorContextProvider {
   getSnapshot(): ForkRequestSnapshot | undefined;
   getPrefixMessages(): readonly DshMessage[];
   getCurrentSeq(): number;
+  appendBoundary?(message: DshMessage): void;
   getScope(): string;
   resolveSidecarRoute?(snapshot: ForkRequestSnapshot): ResolvedSidecarRoute;
   getShadowSession?(): ParallelShadowSession | undefined;
@@ -94,16 +96,25 @@ export function buildWriteExtractorPrompt(params: {
   reason: WriteTriggerReason;
   cursorFromMessageIndex: number;
   totalMessages: number;
+  checkpoint?: string;
+  includePreviousBatch?: boolean;
   truncatedTailSummary?: string;
   maxRounds?: number;
   skillAssetsDir?: string;
 }): string {
   const skillAssetsPlaceholder = formatSkillAssetsPlaceholder(params.skillAssetsDir);
+  const start = params.includePreviousBatch
+    ? "Start with the assistant tool calls and their results immediately BEFORE this marker, then include everything after it up to this instruction."
+    : "Inspect only content after this marker and before this instruction.";
   const lines: string[] = [
     "[LiteMem Fork Write Extractor — Single-Writer Memory Persistence]",
     `Current scope: ${params.scope}`,
     `Trigger reason: ${params.reason}`,
-    `Incremental window: inspect ONLY new conversation content after message #${params.cursorFromMessageIndex} (paired prefix length: ${params.totalMessages}).`,
+    params.checkpoint
+      ? `Incremental window: the last committed boundary is <litemem-checkpoint id="${params.checkpoint}" /> in the conversation. ${start} Earlier content is background only. Ignore all other checkpoints, including later failed attempts. Never extract checkpoint notices.`
+      : params.cursorFromMessageIndex === 0
+        ? "Incremental window: no prior checkpoint is committed. Inspect the conversation before this instruction. Ignore all checkpoint notices."
+        : `Incremental window: inspect ONLY new conversation content after message #${params.cursorFromMessageIndex} (paired prefix length: ${params.totalMessages}).`,
   ];
 
   if (typeof params.maxRounds === "number" && params.maxRounds > 0) {
@@ -318,6 +329,10 @@ function clearRecoveredWriteError(
  */
 export class SessionWriteExtractor {
   private readonly opts: WriteExtractorOptions;
+  private pendingBatchId?: string;
+  private batchCheckpoint?: string;
+  private needsBaseline = false;
+
   private cursorSeq = 0;
   private cursorMessageIndex = 0;
   private compactionGeneration = 0;
@@ -334,6 +349,46 @@ export class SessionWriteExtractor {
 
   constructor(opts: WriteExtractorOptions) {
     this.opts = opts;
+  }
+
+  /** Only the committed cursor identifies a usable checkpoint. A later marker may
+   * belong to a failed attempt, even when it is still the last surface node. */
+  private appendCheckpoint(index: number): number {
+    const provider = this.opts.provider;
+    if (!provider.appendBoundary || index === 0) return index;
+    try {
+      const messages = provider.getPrefixMessages();
+      if (messages.length !== index || writerBoundaryId(messages.at(-1))) return index;
+      if (extractCompletePairedPrefix(messages).truncatedMessages.length) return index;
+      const marker = writerBoundary();
+      provider.appendBoundary(marker);
+      if (provider.getPrefixMessages()[index]?.id === marker.id) return index + 1;
+    } catch (err) {
+      this.opts.log?.(`Unable to append writer checkpoint: ${String(err)}`);
+    }
+    return index;
+  }
+
+  get needsCheckpoint(): boolean {
+    return this.needsBaseline || !!this.pendingBatchId;
+  }
+
+  markPendingBoundary(): void {
+    if (this.needsBaseline) {
+      this.needsBaseline = false;
+      this.cursorMessageIndex = this.appendCheckpoint(this.cursorMessageIndex);
+    }
+    if (!this.pendingBatchId) return;
+    const messages = this.opts.provider.getPrefixMessages();
+    const batch = messages.slice(this.cursorMessageIndex);
+    const id = this.pendingBatchId;
+    this.pendingBatchId = undefined;
+    if (batch[0]?.id !== id || batch[0].role !== "assistant" || batch.length < 2 ||
+        !batch.slice(1).every(m => m.role === "tool")) return;
+    const end = messages.length;
+    if (this.appendCheckpoint(end) > end) {
+      this.batchCheckpoint = writerBoundaryId(this.opts.provider.getPrefixMessages()[end]);
+    }
   }
 
   /** Current cursor & queue telemetry for diagnostics and tests. */
@@ -383,6 +438,7 @@ export class SessionWriteExtractor {
    */
   seedResumedCursor(messageCount: number, currentSeq: number): void {
     if (this.cursorMessageIndex === 0 && !this.dirtySinceCursor && messageCount > 0) {
+      this.needsBaseline = true;
       this.cursorMessageIndex = Math.max(0, messageCount);
       this.cursorSeq = Math.max(this.cursorSeq, currentSeq);
     }
@@ -405,6 +461,8 @@ export class SessionWriteExtractor {
     }
 
     this.compactionGeneration++;
+    this.needsBaseline = newMessageCount > 0;
+    this.pendingBatchId = this.batchCheckpoint = undefined;
     this.cursorMessageIndex = Math.max(0, newMessageCount);
     this.cursorSeq = Math.max(this.cursorSeq, currentSeq);
     this.userTurnsSinceCursor = 0;
@@ -926,6 +984,22 @@ export class SessionWriteExtractor {
       return this.skippedSummary(reason, "No new messages after incremental cursor.");
     }
 
+    const sidecarRoute = this.opts.provider.resolveSidecarRoute?.(snapshot) ?? {
+      mode: "fork" as const,
+    };
+    const shadowSession = this.opts.provider.getShadowSession?.();
+
+    const usedDshFork = !llm.runNativeFork && !(sidecarRoute.mode === "parallel_shadow" && shadowSession);
+    let checkpointEnd = prefixMessages.length;
+    if (usedDshFork && !frozen && !truncatedMessages.length && checkpointEnd > cursorFromMessageIndex) {
+      // Session event handlers cannot append reentrantly. Reserve the boundary before
+      // waiting for the lease/model, without committing it until the run succeeds.
+      await Promise.resolve();
+      if (this.compactionGeneration === runGeneration && !options.signal?.aborted) {
+        checkpointEnd = this.appendCheckpoint(checkpointEnd);
+      }
+    }
+
     const tracker: RunMutationTracker = options.tracker ?? {
       createdIds: [],
       updatedIds: [],
@@ -1192,11 +1266,6 @@ export class SessionWriteExtractor {
         return { ok: true, output: res.value };
       };
 
-      const sidecarRoute = this.opts.provider.resolveSidecarRoute?.(snapshot) ?? {
-        mode: "fork" as const,
-      };
-      const shadowSession = this.opts.provider.getShadowSession?.();
-
       if (sidecarRoute.mode === "parallel_shadow" && shadowSession) {
         const totalShadowMessages = prefixMessages.length + truncatedMessages.length;
         let batchCursor = cursorFromMessageIndex;
@@ -1290,8 +1359,31 @@ export class SessionWriteExtractor {
 
         loopResult = lastShadowResult!;
       } else {
-        const truncatedTailSummary = summarizeTruncatedTail(truncatedMessages);
+        let forkMessages = prefixMessages;
+        let checkpoint: string | undefined;
+        const batchCheckpoint = !frozen && usedDshFork ? this.batchCheckpoint : undefined;
+        const includePreviousBatch = !!batchCheckpoint && prefixMessages.some(m => writerBoundaryId(m) === batchCheckpoint);
+        if (includePreviousBatch) {
+          checkpoint = batchCheckpoint;
+        } else if (usedDshFork && cursorFromMessageIndex > 0) {
+          const index = Math.min(cursorFromMessageIndex, prefixMessages.length);
+          checkpoint = writerBoundaryId(prefixMessages[index - 1]);
+          if (!checkpoint) {
+            // A late completion, compaction or unfinished batch can leave no appendable
+            // main-session boundary. Repair only this private fork, never rewrite history.
+            const marker = writerBoundary();
+            checkpoint = writerBoundaryId(marker);
+            const first = prefixMessages[index];
+            forkMessages = first?.role === "tool"
+              ? [...prefixMessages.slice(0, index), { ...first, content: [...marker.content, ...first.content] }, ...prefixMessages.slice(index + 1)]
+              : [...prefixMessages.slice(0, index), marker, ...prefixMessages.slice(index)];
+          }
+        }
+        const truncatedTailSummary = summarizeTruncatedTail(truncatedMessages.slice(
+          usedDshFork ? Math.max(0, cursorFromMessageIndex - prefixMessages.length) : 0,
+        ));
         const prompt = buildWriteExtractorPrompt({
+          ...(checkpoint ? { checkpoint, includePreviousBatch } : {}),
           scope,
           reason,
           cursorFromMessageIndex,
@@ -1306,7 +1398,7 @@ export class SessionWriteExtractor {
         loopResult = await runForkLlmLoop({
           llm,
           snapshot,
-          prefixMessages,
+          prefixMessages: forkMessages,
           forkPrompt: prompt,
           incrementalFrom: cursorFromMessageIndex,
           purpose: "litemem-fork-write-extractor",
@@ -1349,8 +1441,8 @@ export class SessionWriteExtractor {
           frozen.cursorFromMessageIndex,
           Math.min(
             frozen.prefixMessages.length + frozen.truncatedMessages.length,
-            // A native loop cannot acknowledge a partially completed snapshot.
-            llm.runNativeFork ? frozen.cursorFromMessageIndex : processedThroughMessageIndex,
+            // Only Shadow can acknowledge individual batches within a frozen job.
+            usedDshFork || llm.runNativeFork ? frozen.cursorFromMessageIndex : processedThroughMessageIndex,
           ),
         );
         this.retainFailedFrozen(
@@ -1424,6 +1516,9 @@ export class SessionWriteExtractor {
     const allWindowMessagesCovered = processedThroughMessageIndex >= totalWindowMessages;
 
     if (this.compactionGeneration === runGeneration) {
+      this.batchCheckpoint = undefined;
+      this.pendingBatchId = usedDshFork && !frozen && safeProcessedPrefix >= this.cursorMessageIndex
+        ? truncatedMessages[0]?.id : undefined;
       if (truncatedMessages.length > 0 || !allWindowMessagesCovered) {
         // D1 + A2: Only advance message cursor through the actually-processed paired prefix;
         // keep dirty so any unprocessed truncated tail or remaining batch is never lost!
@@ -1431,7 +1526,7 @@ export class SessionWriteExtractor {
         this.dirtySinceCursor = true;
       } else {
         this.cursorSeq = Math.max(this.cursorSeq, targetSeq);
-        this.cursorMessageIndex = Math.max(this.cursorMessageIndex, safeProcessedPrefix);
+        this.cursorMessageIndex = Math.max(this.cursorMessageIndex, checkpointEnd);
         this.userTurnsSinceCursor = Math.max(0, this.userTurnsSinceCursor - turnsAtStart);
         this.dirtySinceCursor =
           this.userTurnsSinceCursor > 0 ||

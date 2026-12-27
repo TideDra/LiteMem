@@ -244,6 +244,7 @@ function createMiniReact() {
   let cursor = { state: 0, ref: 0, memo: 0, effect: 0 };
 
   const ReactStub = {
+    useId: () => "mode-panel",
     createElement(type: any, props: Record<string, any> | null, ...children: any[]): VNode {
       const flatChildren = children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false);
       return {
@@ -533,7 +534,7 @@ describe("DSH Web Turn-Tail Memory Activity: Host Tracker, Persistence & SSE", (
       assert.ok(route, "Host session-activity route should be registered");
       assert.ok(streamRoute, "Host session-activity SSE stream route should be registered");
       assert.ok(memoryItemRoute, "Host memory item CRUD route should be registered");
-      assert.deepEqual(route.methods, ["GET"]);
+      assert.deepEqual(route.methods, ["GET", "PATCH"]);
       assert.deepEqual(streamRoute.methods, ["GET"]);
       assert.deepEqual(memoryItemRoute.methods, ["GET", "PATCH", "DELETE"]);
 
@@ -940,7 +941,8 @@ describe("DSH Zero-Build Web Client (adapters/dsh/client.js) & Audit Regression 
     };
 
     const disposePlugin = mod.apply(mockClientCtx);
-    assert.equal(slotCalls.length, 2);
+    assert.equal(slotCalls.length, 3);
+    assert.equal(slotCalls[2]!.name, "conversation.session.header.actions");
     assert.equal(slotCalls[0]!.name, "conversation.chat.turnTail");
     assert.equal(slotCalls[0]!.spec.id, "litemem-memory-turn-tail");
     assert.deepEqual({ ...slotCalls[0]!.spec.inject("sess-42") }, { sessionId: "sess-42" });
@@ -3799,6 +3801,7 @@ describe("DSH Live Mid-Turn Memory Dock (conversation.input.dock) & Seamless Han
       assert.deepEqual(registeredSlots, [
         "conversation.chat.turnTail:litemem-memory-turn-tail",
         "conversation.input.dock:litemem-memory-running-dock",
+        "conversation.session.header.actions:litemem-session-mode",
       ]);
       const cssText = dockStyles.get("dsh-litemem-memory-styles")?.textContent ?? "";
       assert.match(cssText, /\.litemem-dock-card\s*\{[^}]*max-height:\s*min\(45vh,\s*360px\)/u);
@@ -4239,6 +4242,7 @@ describe("DSH Live Mid-Turn Memory Dock (conversation.input.dock) & Seamless Han
         [
           "conversation.chat.turnTail:litemem-memory-turn-tail",
           "conversation.input.dock:litemem-memory-running-dock",
+        "conversation.session.header.actions:litemem-session-mode",
         ].sort(),
       );
       await adapter.dispose();
@@ -4383,6 +4387,9 @@ describe("DSH Live Mid-Turn Memory Dock (conversation.input.dock) & Seamless Han
       });
       assert.equal(dec.kind, "enter");
 
+      // Session activation invalidates the mode before any turn-specific reads.
+      assert.match(decoder.decode((await reader.read()).value), /"turn":0/u);
+
       // Real Host SSE stream MUST immediately emit `event: activity` for turn 1 BEFORE turn/end!
       const activityChunk = await reader.read();
       assert.equal(activityChunk.done, false);
@@ -4428,4 +4435,92 @@ describe("DSH Live Mid-Turn Memory Dock (conversation.input.dock) & Seamless Han
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+});
+
+it("shows the idle session mode and enables future writes only for the selected session", async () => {
+  const host = createMockHost({ llm: createScriptedLlm(() => textStopChunks("done")), withConnection: true });
+  const client = new LiteMemClient({
+    baseUrl: "http://localhost",
+    fetchImpl: async () => Response.json({ items: [] }),
+  });
+  const adapter = new LiteMemDshAdapter(host.ctx, {
+    readOnlyDirectories: ["/work/temp"],
+    idleFlushMs: 60000,
+  }, client);
+  const ui = createMiniReact();
+  const { mod } = loadClientModule(ui.ReactStub);
+  adapter.mount();
+  try {
+    const a = createMockSession("temp-a", "/work/temp/a");
+    const b = createMockSession("temp-b", "/work/temp/b");
+    a.session.append = (type, data) => {
+      assert.equal(type, "user/message");
+      assert.ok("role" in data);
+      a.messages.push(data);
+    };
+    for (const { session, messages } of [a, b]) {
+      messages.push(makeUserMessage("Before enabling", "before"));
+      host.emitSessionEvent(session, { type: "turn/start", data: { turn: 1 } });
+    }
+    await host.emitAsync("agent/created", { agent: a.agent, source: "resume" });
+    // Switching read-only -> read-write on a resumed session must append the baseline
+    // user notice checkpoint immediately, even before any step/start or request snapshot.
+    const route = host.registeredRoutes.get(LITEMEM_SESSION_ACTIVITY_PATH)!;
+    let fail = true;
+    const store = mod._internals.createSessionActivityStore({
+      fetchImpl: (url: string, init: RequestInit) => {
+        if (init.method === "PATCH" && fail) return Response.json({ ok: false }, { status: 503 });
+        return route.fetch(new Request("http://localhost" + url, init));
+      },
+    });
+    const render = () => ui.renderTree(mod._internals.SessionMemoryMode, { sessionId: a.session.id, store });
+    render();
+    await store.refresh(a.session.id);
+    assert.match(collectText(render()), /LiteMem · 只读/);
+    const trigger = findAllNodes(render(), (n) => n.props?.popoverTarget)[0];
+    assert.equal(collectText(trigger), "记忆只读");
+    assert.equal(trigger.props.title, "LiteMem · 只读");
+    assert.equal(trigger.props.popoverTarget, "mode-panel");
+    const click = () => findAllNodes(render(), (n) => n.type === "button" && n.props.onClick)[0].props.onClick();
+    await click();
+    assert.match(collectText(render()), /切换失败/);
+    fail = false;
+    await click();
+    assert.match(collectText(render()), /LiteMem · 读写/);
+    assert.equal(collectText(findAllNodes(render(), (n) => n.props?.popoverTarget)[0]), "记忆读写");
+    assert.equal(findAllNodes(render(), (n) => n.type === "button").length, 1);
+    assert.equal(adapter.getSessionState(b.session.id)?.readOnly, true);
+    assert.equal(adapter.getSessionState(a.session.id)?.scope, "global");
+    const after = makeUserMessage("After enabling", "after");
+    a.messages.push(after);
+    host.emitSessionEvent(a.session, { type: "user/message", data: { ...after } });
+    host.emitSessionEvent(a.session, { type: "turn/end", data: { turn: 1 } });
+    const patch = (id: string, readOnly: boolean) => route.fetch(
+      new Request(`http://localhost${LITEMEM_SESSION_ACTIVITY_PATH}?sessionId=${id}`, {
+        method: "PATCH", body: JSON.stringify({ readOnly }),
+      }),
+    );
+    assert.equal((await patch(a.session.id, false)).status, 200);
+    assert.equal((await patch(b.session.id, true)).status, 400);
+    assert.equal((await patch("unknown", false)).status, 404);
+    const state = adapter.getSessionState(a.session.id)!.writeExtractor;
+    assert.equal(state.cursorMessageIndex, 2);
+    const cp = a.messages[1]!;
+    assert.equal(cp?.role, "user");
+    assert.equal(cp?.source?.stage, "checkpoint");
+    assert.equal(cp?.source?.form, "notice");
+    const shortId = cp.id!.slice(0, 8);
+    assert.equal(cp?.source?.summary, `Checkpoint ${shortId}`);
+    assert.equal((cp.content[0] as { text?: string })?.text, `<litemem-checkpoint id="${shortId}" />`);
+    assert.equal(a.messages.length, 3, "Repeated PATCH must not append another checkpoint");
+    assert.equal(state.userTurnsSinceCursor, 1);
+    assert.equal(state.hasIdleTimer, true);
+    await adapter.endSession(a.session.id);
+    assert.equal((await patch(a.session.id, false)).status, 404);
+    host.emitSessionEvent(a.session, { type: "turn/start", data: { turn: 2 } });
+    assert.equal(adapter.getSessionState(a.session.id)?.readOnly, true);
+  } finally {
+    ui.unmount();
+    await adapter.dispose();
+  }
 });

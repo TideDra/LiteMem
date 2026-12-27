@@ -481,13 +481,124 @@ describe("DSH Adapter Audit Blocking Regressions (D1-D4 & C2)", () => {
       const fork2 = host.llmCalls[1]!;
       const prefix2 = fork2.messages.slice(0, -1);
       assertNoUnpairedToolCalls(prefix2);
-      // Complete prefix includes [sys, u1, aTriggerOnly, tr-trig-1] (length 4), excluding incomplete aParTrig + tr-sib-read
-      assert.equal(prefix2.length, 4);
+      // The complete prefix excludes incomplete aParTrig + tr-sib-read.
+      // No intervening step/start in this host: mark the safe boundary in the private copy.
+      assert.equal(prefix2.length, 5);
+      assert.equal(prefix2[2]?.role, "user");
+      assert.equal(prefix2[2]?.source?.stage, "checkpoint");
+      const fallbackShortId = prefix2[2]!.id!.slice(0, 8);
+      assert.equal(prefix2[2]?.source?.summary, `Checkpoint ${fallbackShortId}`);
+      assert.equal(
+        (prefix2[2]!.content[0] as { text: string }).text,
+        `<litemem-checkpoint id="${fallbackShortId}" />`,
+      );
+      assert.deepEqual([...prefix2.slice(0, 2), ...prefix2.slice(3)], session.messages.slice(0, 4));
       const tailPrompt2 = (fork2.messages.at(-1)!.content[0] as { text: string }).text;
+      assert.ok(
+        tailPrompt2.includes(`<litemem-checkpoint id="${fallbackShortId}" />`),
+        "Private fork prompt must reference the 8-char fallback checkpoint id",
+      );
       assert.match(tailPrompt2, /Running parallel checks and saving note/u);
       assert.match(tailPrompt2, /DESIGN\.md says 4 SQLite tables/u, "Completed sibling output passed in tail prompt");
       assert.equal(adapter.getSessionState(session.id)!.writeExtractor.cursorMessageIndex, 4);
       assert.equal(adapter.getSessionState(session.id)!.writeExtractor.dirtySinceCursor, true);
+    } finally {
+      await adapter.dispose();
+    }
+  });
+
+  it("D1c: Private-fork fallback checkpoint prepends into a shallow tool-message copy when cursor lands inside a paired tool batch", async () => {
+    const host = new RegressionHost(async function* () {
+      yield { type: "text-delta", index: 0, text: "No durable updates." };
+      yield { type: "finish", reason: { kind: "stop" } };
+    });
+    host.registerHostTools([
+      { name: "read_file", description: "read", parameters: { type: "object", properties: {} } },
+      { name: "bash", description: "bash", parameters: { type: "object", properties: {} } },
+    ]);
+
+    const adapter = new LiteMemDshAdapter(host.ctx, {
+      baseUrl,
+      sidecarMode: "fork",
+      idleFlushMs: 0,
+      enableBootstrap: false,
+      enableFastRecall: false,
+      enableReadWatcher: false,
+    });
+    adapter.mount();
+    try {
+      const session = new RegressionSession("sess-d1c-tool-fallback");
+      const agent = makeAgent(host, session, {
+        provider: "github-copilot-live",
+        model: "gpt-6.3-astra",
+        reasoningEffort: "high",
+      });
+      session.headerSnapshot = {
+        config: { provider: "github-copilot-live", model: "gpt-6.3-astra", reasoningEffort: "high" },
+        tools: host.ctx.tools!.getAll!().map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        })),
+      };
+
+      const sys = makeSystem("sys", "System prompt");
+      const u1 = makeUser("u1", "Run two tools in parallel.");
+      const aPar = makeAssistantToolCalls("a-par", [
+        { id: "c1", name: "read_file", args: {} },
+        { id: "c2", name: "bash", args: {} },
+      ]);
+      const tr1 = makeToolResult("tr1", "c1", "file-A content");
+      session.push(sys);
+      session.push(u1);
+      session.push(aPar);
+      session.push(tr1);
+
+      // Resume mid-batch so cursorMessageIndex=4 lands right before the second tool_result (tr2),
+      // with no main-session checkpoint at index 3.
+      await host.emitSerial("agent/created", { agent, source: "resume" });
+
+      const tr2 = makeToolResult("tr2", "c2", "bash-B output");
+      Object.freeze(tr2.content);
+      Object.freeze(tr2);
+      const u2 = makeUser("u2", "Persist the bash-B finding.");
+      session.push(tr2);
+      session.push(u2);
+
+      const triggerTool = host.registeredTools.get("trigger_memory_update")!;
+      const res = (await triggerTool.execute({}, { agent })) as WriteExtractionSummary;
+      assert.equal(res.status, "completed");
+
+      const fork = host.llmCalls[0]!;
+      const prefix = fork.messages.slice(0, -1);
+      assertNoUnpairedToolCalls(prefix);
+      assert.equal(
+        prefix.length,
+        session.messages.length,
+        "Must merge checkpoint into tool copy instead of inserting a user message mid-batch",
+      );
+
+      const copiedTool = prefix[4]!;
+      assert.notEqual(copiedTool, tr2, "Must not mutate the live session tool message");
+      assert.equal(copiedTool.role, "tool");
+      assert.equal(copiedTool.callId, "c2");
+      assert.equal(copiedTool.content.length, 2);
+      const markerText = (copiedTool.content[0] as { text?: string }).text ?? "";
+      const match = markerText.match(/^<litemem-checkpoint id="([0-9a-f]{8})" \/>$/);
+      assert.ok(match?.[1], `Expected 8-char checkpoint tag, got: ${markerText}`);
+      assert.deepEqual(copiedTool.content[1], tr2.content[0]);
+
+      // Live session tool message remains completely untouched
+      assert.equal(session.messages[4], tr2);
+      assert.equal(tr2.content.length, 1);
+      assert.equal((tr2.content[0] as { text: string }).text, "bash-B output");
+
+      // Private fork prompt must reference the exact same 8-char fallback checkpoint ID
+      const promptText = (fork.messages.at(-1)!.content[0] as { text: string }).text;
+      assert.ok(
+        promptText.includes(`<litemem-checkpoint id="${match[1]}" />`),
+        "Fork prompt must match the 8-char checkpoint prepended into the tool copy",
+      );
     } finally {
       await adapter.dispose();
     }
@@ -1198,6 +1309,8 @@ describe("DSH Adapter Audit Blocking Regressions (D1-D4 & C2)", () => {
       await adapter.flushSession(session.id);
 
       assert.equal(preCompactAttempts, 2, "Failed frozen pre_compact snapshot must retry on next trigger");
+      assert.deepEqual(observedPreCompactPrefixes[1], observedPreCompactPrefixes[0],
+        "A failed Fork must not move the retry checkpoint past the frozen delta");
       assert.ok(
         observedPreCompactPrefixes[1]!.some((t) => t.includes("PRE_COMPACT_FROZEN_DELTA_42")),
         "Retried pre_compact job must still carry exact frozen pre-compaction messages",

@@ -144,7 +144,25 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
    - 渲染 `experience`/`fact` 时标注人类可读相对龄期（`today` / `yesterday` / `N days ago`），超过 1 天附漂移核实警告（`preference`/`skill` 不加）；
    - 严格按 `turnEpoch` 仅在同 Turn 下一 `pre-step` 消费注入，过时静默丢弃。
 
+#### 回复前复核（DSH Reminder）
+
+DSH 会在 `agent/turn-stopping` 之前广播助手输出并记录会话事件。因此 [Reminder](adapters/dsh/reminder.ts) 在主请求的 `llm/stream` 中暂存输出。它只处理已有 LiteMem 记忆正文、技能摘要或有效记忆工具结果的主会话。子代理、辅助请求和只有标题索引的请求跳过复核。遇到工具调用即按序释放缓存，后续片段继续流式传递。错误、截断、空正文和已有下一步输入的请求按宿主原有逻辑处理。
+
+1. 主模型正常结束时，复用本次请求的历史、模型参数、工具声明和会话标识，追加包含回放信息的助手草稿、固定的审阅指令和触发审阅的插件消息。若宿主确认支持在历史中追加系统指令，则使用系统消息。否则按 pi 的惯例把固定指令放进末尾的 `<system-reminder>` 插件消息，避免改写开头的系统提示。即使 Watcher 使用 Shadow，也从主请求分叉。分支标记为 `litemem-fork-reminder`，不分派本地工具。
+2. 收到 `{"decision":"pass","hint":null}` 就按原序发送暂存的片段，包括用量和回放信息。复核超时、失败或无法解析时也原样放行。用户取消、切换轮次、开始压缩或销毁会话会取消在途审阅，防止旧稿或旧建议进入新上下文。
+3. 收到 `{"decision":"continue","hint":"…"}` 就通过 `agent.inject` 排入一条 `stage: "reminder"` 的 LiteMem 上下文。主流只提交用量和干净的结束标记，避免原稿通过正文或回放数据进入会话记录。若用户在复核期间插话，优先处理新输入，丢弃过时建议。主智能体在同一轮继续，可以调工具和再次送审。退回次数按用户轮次计算，同轮压缩不重置上限。详见[配置和默认值](docs/setup.zh-CN.md#回复前复核)。
+
+[审阅输出格式](adapters/dsh/reminder-format.ts)使用两个必填字段 `decision` 和 `hint`，禁止额外字段。本地再次检查两者的组合。放行要求 `hint` 为 `null`，退回要求建议非空且长度不超过 1,000 个 UTF-16 代码单元。
+
+Reminder 根据本次模型调用的能力选择输出方式，不按提供商、模型名或请求协议分流。DSH 把工具声明投影到 pi 时会丢弃 `constrainedSampling`，因此只为本次审阅创建局部适配器视图，在 pi 的 `streamSimple` 接收上下文时处理。此桥接依赖 DSH 内部接口，保留主会话和其他分支的模型实例及工具声明。
+
+- **支持增量工具**。DSH 返回 `toolUpdate` 为 `addition-only` 或 `in-history`，且 pi 上下文具有原始工具和可追加的系统消息时，分支在审阅指令的 `toolsAdded` 中声明私有工具 `litemem_decision`，使用 pi 的 `constrainedSampling: {type: "json_schema", strict: "prefer"}`。pi 根据模型能力选择是否强制参数格式。LiteMem 只在本次确实声明过该工具、模型正常结束工具调用、只返回一次该调用且没有混合正文时读取参数。此工具没有执行函数，不注册到 DSH，也不进入主会话历史。
+- **优先保留前缀**。能力未知、不支持增量、工具名冲突或缺少适配接口时，直接请求纯 JSON，不改开头的工具表。若适配器报告托管搜索能力且请求暴露 `web_search`，分支用 pi 的 `toolChoice: "none"` 关闭工具并使用纯 JSON。两条路径均接受正常结束且没有工具调用的纯 JSON 回复，都需通过本地结构与语义校验。
+- [交互式执行轨迹](docs/reminder-trajectory.zh-CN.html)可切换退回、放行、超时、插话与取消示例。
+
 ### 4.3 写路径（单一写入者 Fork Write Extractor）
+DSH Fork Writer 在可安全追加时向主会话写入统一插件来源的 user 通知 `<litemem-checkpoint id="<8位ID>" />`（附 `form: "notice"` 与 `summary: "Checkpoint <8位ID>"`），在所有适配器上严格保序且始终追加在前缀末尾，避免中途 `system` 消息被折叠或后移。编号只标识位置。开始提取时预留本次编号，成功后才推进游标。Writer 在私有指令中收到已提交的起点，忽略之后失败尝试留下的标记。只读转读写和恢复会话时，既有历史作为基线；只要当前不是 `parallel_shadow` 模式，只读转读写即可立即追加基线标记。工具调用尚未配对时，等下一步再追加标记，指令明确包含紧邻标记之前的工具批次。无法安全追加时仅在本次 Fork 副本标注边界，可能降低该位置之后的前缀缓存命中。压缩前冻结的 Fork 失败后从原起点重试。
+
 所有写入由 **Fork / Parallel Shadow Write Extractor**（增量消息游标 + Single-flight Latest-wins 合并 + 服务端独占 Writer Lease 串行化 + `expected_updated_at` 乐观锁 CAS）统一执行；Fork 与 Parallel Shadow（含滚动压缩摘要）提取提示词保持一致：明确 `pinned` 策略——默认 `false`（普通偏好/经验/事实省略或设为 `false`），**仅当用户表达无条件生效的明确强烈偏好或硬性必遵红线/要求**（如 `"never..."`、`"always..."`、应常驻所有匹配会话 Bootstrap 的硬工作流/安全规则）时才设为 `true`，而带明确领域/场景前提的跨仓库 `global` 偏好（如 GPU 集群、特定评测/工具规则）保持 `pinned: false` 走按需召回；排除易从当前仓库源码读取的常规代码结构、无复用价值的琐碎/例行补丁日志（如机械的 `"Outcome: fixed/edited X in file Y"` 变更流水）、测试/验证未通过的未验证修复与猜测根因、临时进度与密钥；明确允许并捕获**有实质影响的单 PR/Bugfix 成果**（重要架构/契约变更、非显而易见的不变量、硬核根因教训、值得跨会话回忆的已验证行为变更）、**独立可复用的仓库构建/测试/工具链工作流与环境坑**（包管理器、精准测试命令参数、已知既有失败用例，单独提炼为 `experience` 而非埋进 PR 摘要），以及**跨会话/跨项目持久化架构决策、带关键指标与产物/报告路径的已验证实验结论与开发里程碑**：
 - 启动 Fork LLM 循环前先通过 `/v1/writer-lease/acquire` 获取全局独占 Writer Lease（运行期通过 `X-LiteMem-Writer-Lease` 头与心跳自动续租，`finally` 必释放；等待期间响应调用方 `AbortSignal` 零写入退出，等待超时保留冻结快照与脏标记待重试）；更新/删除携带 `expected_updated_at`，遇 `409 CONFLICT` 时基于返回的 `current` 合并重试。
 - 覆盖 4 个触发入口：
@@ -159,10 +177,11 @@ PRAGMA：`journal_mode = WAL`、`synchronous = NORMAL`、`busy_timeout = 5000`�
   - **通用/临时目录一律返回 `"global"`**：`/`、`~`/`homedir()`、OS `tmpdir()` 及其子路径、以及配置的所有 `readOnlyDirectories`（默认 `[join(DSH_HOME || ~/.dsh, "temp-workspaces")]`），避免临时会话产生孤儿作用域。
   - **Git 仓库（含子目录与 `dsh-git-worktrees` 链接工作树）**：通过 `git rev-parse --git-common-dir` 解析主仓库根目录（公共目录以 `/.git` 结尾时取其父目录；安全兼容 bare 仓库、bare 链接工作树及子模块等回退 `--show-toplevel`），经 `realpathSync` 规范化后返回 `repo:<canonical-main-repo-path>`（如 `repo:/home/example/projects/LiteMem`），主仓库、子目录与全部链接工作树共享同一作用域。
   - **持久化非 Git 目录**（排除上述通用/临时根目录）：返回 `repo:<canonical-abs-path>`（如 `repo:/home/example/projects/my_notes`）。
-- **只读临时会话硬隔离（`readOnlyDirectories` / `LITEMEM_READ_ONLY_DIRS`）**：
+- **临时会话默认只读（`readOnlyDirectories` / `LITEMEM_READ_ONLY_DIRS`）**：
   - 通过 `isReadOnlyDirectory(cwd, readOnlyDirectories)`（`realpathSync` + 严格路径边界前缀匹配，防止 `/tmp/foo` 误匹配 `/tmp/foobar`）识别临时工作区会话。
   - **完整保留读路径**：`global` 作用域 Bootstrap、每轮 `/v1/recall`、Read Watcher 与 `memory_search` 照常工作。
-  - **完全关闭写路径**：不计数/不调度任何自动写提取（`turn_end_throttle`、`idle_timer`、`pre_compact`、`session_end`）且绝不武装空闲定时器；`tools/pre-execute` 显式拒绝 `trigger_memory_update` 并说明只读临时会话原因；`onTriggerMemoryUpdate` 纵深防御直接返回 `{ status: "skipped", reason: "explicit_tool", ... }`（零 LLM 调用、零写入）；`memory_create`/`memory_update`/`memory_delete` 继续保持硬拦截。
+  - DSH Web 在左上角的会话标题旁用「记忆只读」或「记忆读写」文字标签显示当前会话的 LiteMem 模式。用户可通过 `PATCH /api/local/litemem-memory/session-activity?sessionId=…` 提交 `{"readOnly":false}`，仅开启当前主会话的写入。首次切换时把提取游标定位到当前消息末尾，保留全局作用域。会话实例释放后不保留授权。
+  - **只读期间关闭会话写入**：不计数/不调度任何自动写提取（`turn_end_throttle`、`idle_timer`、`pre_compact`、`session_end`）且绝不武装空闲定时器；`tools/pre-execute` 显式拒绝 `trigger_memory_update` 并说明只读临时会话原因；`onTriggerMemoryUpdate` 纵深防御直接返回 `{ status: "skipped", reason: "explicit_tool", ... }`（零 LLM 调用、零写入）；`memory_create`/`memory_update`/`memory_delete` 继续保持硬拦截。
 
 ### 4.5 DSH Web UI 每轮记忆读写可见性（`conversation.chat.turnTail` + `conversation.input.dock`，零构建 & 0 KV-Cache 影响）
 - **零侵入设计**：严禁向 LLM `messages[]` 注入任何额外消息，且 `trigger_memory_update()` 工具返回值严格只含精简摘要与 ID 列表（绝不序列化 `mutations` 或记忆正文至主会话上下文），100% 保持 0 KV-Cache 影响；前端 `adapters/dsh/client.js` 为零构建纯原生 JS（无生产依赖、无打包步骤），通过 `window.__ModuleLoader__.load({ id: "@local/dsh-litemem-memory", ... })` 仅使用 DSH 官方公共插槽注册并挂载至 `conversation.chat.turnTail`（已结束轮次）与 `conversation.input.dock`（进行中轮次实时胶囊）。

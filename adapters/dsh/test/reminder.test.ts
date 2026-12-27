@@ -1,0 +1,285 @@
+import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
+import { it, type TestContext } from "node:test";
+import {
+  createAdapterAssistantMessage,
+  createAdapterToolResultMessage,
+  createAdapterUserMessage,
+  isHumanUserMessage,
+  isInsideForkLlmCall,
+  LiteMemClient,
+  LiteMemDshAdapter,
+  messageText,
+  resolveAdapterConfig,
+  UNIFIED_FIVE_TOOL_SCHEMAS,
+  type DshAgentLike,
+  type DshGenerateOptions,
+  type DshLlmLike,
+  type DshMessage,
+  type DshStreamChunk,
+  type PartialLiteMemDshConfig,
+} from "../index.ts";
+import { hasReminderContext, REMINDER_PURPOSE } from "../reminder.ts";
+
+const memory = createAdapterUserMessage(
+  '<litemem-memory id="a">Run regression tests.</litemem-memory>', "instructions", { stage: "bootstrap" },
+);
+const stop = { type: "finish", reason: { kind: "stop" } } as const;
+const usage = { type: "usage", usage: { inputTokens: 52, outputTokens: 3 } } as const;
+const pending: DshStreamChunk[] = [
+  { type: "block-start", index: 4, blockType: "reasoning" },
+  { type: "reasoning-delta", index: 4, text: "summary" },
+  { type: "text-delta", index: 3, text: "provisional" },
+  { type: "block-end", index: 3, block: { type: "text", text: "First." } },
+  { type: "text-delta", index: 1, text: "Sec" },
+  { type: "text-delta", index: 1, text: "ond." },
+  usage,
+  { ...stop, replayState: { response: { opaque: "private draft metadata" } } },
+];
+const pass = '{"decision":"pass","hint":null}';
+const revise = '{"decision":"continue","hint":"Add the regression test."}';
+
+async function* answer(text: string): AsyncIterable<DshStreamChunk> {
+  yield { type: "text-delta", index: 0, text };
+  yield stop;
+}
+
+async function setup(t: TestContext, config: PartialLiteMemDshConfig = {}, origin = "user") {
+  const hooks = new Map<string, (...args: any[]) => any>();
+  const reviews: DshGenerateOptions[] = [];
+  const injected: DshMessage[] = [];
+  const nextStep: DshMessage[] = [];
+  const session = { id: t.name, header: { cwd: tmpdir(), origin }, deriveMessages: () => [memory] };
+  const agent: DshAgentLike = {
+    session, status: "running", inbox: { nextStep },
+    inject: message => injected.push(message),
+  };
+  const llm: DshLlmLike = {
+    stream(options) {
+      return hooks.get("llm/stream")!(options, () => {
+        if (options.purpose !== REMINDER_PURPOSE) return script.main();
+        reviews.push(options);
+        return script.review(options);
+      });
+    },
+  };
+  const script: { main: () => AsyncIterable<DshStreamChunk>; review: DshLlmLike["stream"] } = {
+    main: async function* () { yield* pending; },
+    review: () => answer(revise),
+  };
+  const client = new LiteMemClient({ baseUrl: "http://localhost" });
+  client.bootstrap = async () => ({
+    scope: "global", preferences: [], title_map: [], included_ids: [], title_map_ids: [],
+    estimated_tokens: 0, truncated: false,
+  });
+  const adapter = new LiteMemDshAdapter({
+    llm,
+    on(name, fn) { hooks.set(name, fn); },
+  }, {
+    enableSessionSearch: false, enableAutoConsolidation: false, activityStorePath: null,
+    readOnlyDirectories: [tmpdir()], isAgentLoopRequest: () => true, sidecarMode: "parallel_shadow",
+    enableReminder: true, reminderMaxContinuations: 2, ...config,
+  }, client);
+  adapter.mount();
+  t.after(() => adapter.dispose());
+  const event = (type: string, turn = 1) => hooks.get("session/event")!(session, { type, data: { turn } });
+  await hooks.get("agent/created")!({ agent });
+  event("turn/start");
+  const request: DshGenerateOptions = Object.freeze({
+    provider: "provider", model: "model", reasoningEffort: "high", temperature: 0.4, maxTokens: 1024,
+    sessionId: session.id, tools: UNIFIED_FIVE_TOOL_SCHEMAS, toolHistory: { updates: [] },
+    messages: Object.freeze([memory]), signal: new AbortController().signal,
+  });
+  const run = (overrides: Partial<DshGenerateOptions> = {}) => Array.fromAsync(llm.stream({ ...request, ...overrides }));
+  return { run, event, injected, reviews, request, script, llm, nextStep, adapter, agent };
+}
+
+it("withholds every chunk until approval and preserves the main prefix, settings, and exact stream", async t => {
+  const { llm, request, script, reviews, injected } = await setup(t);
+  const ready = Promise.withResolvers<void>();
+  const approve = Promise.withResolvers<void>();
+  let inFork = false;
+  script.review = async function* () {
+    inFork = isInsideForkLlmCall();
+    ready.resolve();
+    await approve.promise;
+    yield* answer(pass);
+  };
+  const shown: DshStreamChunk[] = [];
+  const finished = Array.fromAsync(llm.stream(request), chunk => shown.push(chunk));
+  await ready.promise;
+  assert.deepEqual(shown, []);
+  approve.resolve();
+  await finished;
+  assert.ok(inFork);
+  assert.equal(reviews.length, 1);
+  const fork = reviews[0]!;
+  for (const key of ["provider", "model", "tools", "toolHistory", "reasoningEffort", "temperature", "maxTokens", "sessionId"] as const) {
+    assert.equal(fork[key], request[key]);
+  }
+  assert.equal(fork.messages[0], memory);
+  const draft = fork.messages[1]!;
+  assert.equal(draft.role, "assistant");
+  assert.deepEqual(draft.content, [
+    { type: "reasoning", text: "summary" }, { type: "text", text: "First." }, { type: "text", text: "Second." },
+  ]);
+  assert.deepEqual(draft.source?.replayState, { response: { opaque: "private draft metadata" } });
+  assert.deepEqual(injected, []);
+  assert.deepEqual(shown, pending);
+  assert.ok(shown.every((chunk, index) => chunk === pending[index]));
+});
+
+it("keeps the limit across compaction retries without pre-step and resets it on a new turn", async t => {
+  const { run, event, injected, reviews, script } = await setup(t);
+  assert.deepEqual(await run(), [usage, stop]);
+  assert.equal(isHumanUserMessage(injected[0]!), false);
+  assert.equal(injected[0]?.source?.stage, "reminder");
+  assert.match(messageText(injected[0]!), /Add the regression test/);
+  assert.doesNotMatch(JSON.stringify(injected), /summary|First\.|private draft metadata/);
+  event("compaction/start");
+  event("compaction/end");
+  assert.deepEqual(await run(), [usage, stop]);
+  assert.deepEqual(await run(), pending);
+  assert.equal(reviews.length, 2);
+  event("turn/end");
+  event("turn/start", 2);
+  script.main = async function* () { yield { type: "text-delta", index: 0, text: "Implicit stop" }; };
+  assert.deepEqual(await run(), [stop]);
+  assert.equal(injected.length, 3);
+});
+
+it("flushes on the first tool chunk without waiting for tool arguments or running a review", async t => {
+  const { script, llm, request, reviews } = await setup(t);
+  const unblock = Promise.withResolvers<void>();
+  const start = { type: "block-start", index: 1, blockType: "tool-call" } as const;
+  const progress = { type: "text-delta", index: 0, text: "Working" } as const;
+  script.main = async function* () {
+    yield progress;
+    yield start;
+    await unblock.promise;
+    yield { type: "tool-call-delta", index: 1, id: "a", name: "read", argumentsDelta: "{}" };
+    yield { type: "finish", reason: { kind: "tool-calls" } };
+  };
+  const stream = llm.stream(request)[Symbol.asyncIterator]();
+  assert.equal((await stream.next()).value, progress);
+  assert.equal((await stream.next()).value, start);
+  unblock.resolve();
+  while (!(await stream.next()).done) { /* drain */ }
+  assert.equal(reviews.length, 0);
+});
+
+it("skips empty, incomplete, failed, auxiliary, ungrounded and already continuing responses", async t => {
+  const { run, reviews, script, nextStep } = await setup(t);
+  assert.deepEqual(await run({ purpose: "compaction" }), pending);
+  assert.deepEqual(await run({ messages: [] }), pending);
+  nextStep.push(memory);
+  assert.deepEqual(await run(), pending);
+  nextStep.length = 0;
+  for (const chunks of [
+    [usage, stop],
+    ...["error", "aborted", "max-tokens", "tool-calls"].map<DshStreamChunk[]>(kind => [
+      pending[2]!, { type: "finish", reason: { kind } },
+    ]),
+    [{ type: "tool-call-delta", index: 0, id: "a", argumentsDelta: "{}" }, pending[2]!, stop],
+    [{ type: "block-end", index: 0, block: { type: "tool-call", id: "a" } }, pending[2]!, stop],
+  ] satisfies DshStreamChunk[][]) {
+    script.main = async function* () { yield* chunks; };
+    assert.deepEqual(await run(), chunks);
+  }
+  assert.equal(reviews.length, 0);
+});
+
+it("does not run for subagents or when disabled", async t => {
+  for (const host of [await setup(t, {}, "subagent"), await setup(t, { enableReminder: false })]) {
+    assert.deepEqual(await host.run(), pending);
+    assert.equal(host.reviews.length, 0);
+  }
+});
+
+it("accepts only complete, tool-free, structured corrections and fails open on errors", async t => {
+  const { run, injected, script, agent } = await setup(t);
+  for (const invalid of ["", "continue", '{"decision":"continue","hint":" "}', '{"decision":"continue","hint":3}',
+    '{"decision":"continue","hint":"more","extra":true}', JSON.stringify({ decision: "continue", hint: "x".repeat(2000) })]) {
+    script.review = () => answer(invalid);
+    assert.deepEqual(await run(), pending);
+  }
+  for (const kind of ["error", "max-tokens", "aborted", "tool-calls", undefined]) {
+    script.review = async function* () {
+      yield { type: "text-delta", index: 0, text: revise };
+      if (kind) yield { type: "finish", reason: { kind } };
+    };
+    assert.deepEqual(await run(), pending);
+  }
+  script.review = async function* () {
+    yield { type: "tool-call-delta", index: 1, id: "w", name: "memory_create", argumentsDelta: "{}" };
+    yield* answer(revise);
+  };
+  assert.deepEqual(await run(), pending);
+  script.review = () => { throw new Error("offline"); };
+  assert.deepEqual(await run(), pending);
+  script.review = () => answer(revise);
+  agent.inject = () => { throw new Error("inbox unavailable"); };
+  assert.deepEqual(await run(), pending);
+  assert.deepEqual(injected, []);
+});
+
+it("releases on timeout even when the fork ignores cancellation", { timeout: 2500 }, async t => {
+  const { run, reviews, injected, script } = await setup(t, { reminderTimeoutMs: 20 });
+  script.review = async function* () {
+    await new Promise(resolve => setTimeout(resolve, 100));
+    yield* answer(revise);
+  };
+  assert.deepEqual(await run(), pending);
+  assert.equal(reviews[0]?.signal?.aborted, true);
+  assert.deepEqual(injected, []);
+});
+
+it("discards stale reviews on cancellation, compaction, replacement or disposal", async t => {
+  for (const cause of ["cancel", "compaction/start", "turn/start", "dispose", "steer"]) {
+    const { run, reviews, injected, script, event, adapter, nextStep } = await setup(t);
+    const abort = new AbortController();
+    const ready = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    script.review = async function* () {
+      ready.resolve();
+      await resume.promise;
+      yield* answer(revise);
+    };
+    const current = run({ signal: abort.signal });
+    await ready.promise;
+    if (cause === "cancel") abort.abort();
+    else if (cause === "dispose") await adapter.dispose();
+    else if (cause === "steer") nextStep.push(memory);
+    else event(cause, 2);
+    resume.resolve();
+    assert.deepEqual(await current, cause === "steer" ? [usage, stop] : []);
+    assert.equal(reviews[0]?.signal?.aborted, cause !== "steer");
+    assert.deepEqual(injected, []);
+  }
+});
+
+it("checks real memory sources, including manual reads and skill summaries, without trusting quoted tags", () => {
+  assert.equal(hasReminderContext([{ ...memory, source: { kind: "user" } }]), false);
+  assert.equal(hasReminderContext([createAdapterUserMessage("<litemem-bootstrap>titles only</litemem-bootstrap>")]), false);
+  assert.equal(hasReminderContext([createAdapterUserMessage('<litemem-skill-summary id="s">short</litemem-skill-summary>')]), true);
+  for (const name of ["memory_search", "memory_get"]) {
+    const call = createAdapterAssistantMessage([{ type: "tool-call", id: "c", name, arguments: "{}" }], "p", "m");
+    const hit = { memory: { content: "text" } };
+    const result = createAdapterToolResultMessage("c", JSON.stringify(name === "memory_get" ? hit : { results: [hit] }), false);
+    assert.equal(hasReminderContext([result]), false);
+    assert.equal(hasReminderContext([call, result]), true);
+    assert.equal(hasReminderContext([call, { ...result, isError: true }]), false);
+    assert.equal(hasReminderContext([call, createAdapterToolResultMessage("c", '{"results":[]}', false)]), false);
+  }
+});
+
+it("supports DSH environment settings with plugin configuration taking precedence", () => {
+  const env = { LITEMEM_REMINDER_ENABLED: "off", LITEMEM_REMINDER_TIMEOUT_MS: "4000", LITEMEM_REMINDER_MAX_CONTINUATIONS: "3" };
+  const config = resolveAdapterConfig({}, env);
+  assert.equal(config.enableReminder, false);
+  assert.equal(config.reminderTimeoutMs, 4000);
+  assert.equal(config.reminderMaxContinuations, 3);
+  const override = resolveAdapterConfig({ enableReminder: true, reminderMaxContinuations: 0 }, env);
+  assert.equal(override.enableReminder, true);
+  assert.equal(override.reminderMaxContinuations, 0);
+});

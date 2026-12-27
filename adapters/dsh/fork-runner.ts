@@ -426,6 +426,30 @@ export async function consumeStreamTurn(
   options: DshGenerateOptions,
   signal: AbortSignal,
 ): Promise<AssembledTurn> {
+  const turn = createTurnAssembler();
+  const iterator = llm.stream(options)[Symbol.asyncIterator]();
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const step = await nextChunkWithAbort(iterator, signal);
+      if (step.done) break;
+      const chunk = step.value;
+      signal.throwIfAborted();
+      turn.push(chunk);
+    }
+  } finally {
+    if (signal.aborted && typeof iterator.return === "function") {
+      void Promise.resolve(iterator.return()).catch(() => undefined);
+    }
+  }
+
+  return turn.result();
+}
+
+/** Shared by private LLM calls and the pending main reply. DSH orders blocks by
+ * first appearance, with block-end authoritative over the provisional deltas. */
+export function createTurnAssembler() {
+  const indices = new Set<number>();
   const blocksByIndex = new Map<number, DshContentBlock>();
   const textDeltas = new Map<number, string>();
   const reasoningDeltas = new Map<number, string>();
@@ -438,130 +462,119 @@ export async function consumeStreamTurn(
   let replayState: unknown = undefined;
   let usage: DshObservedUsage | undefined;
 
-  const iterator = llm.stream(options)[Symbol.asyncIterator]();
-  try {
-    while (true) {
-      signal.throwIfAborted();
-      const step = await nextChunkWithAbort(iterator, signal);
-      if (step.done) break;
-      const chunk = step.value;
-      signal.throwIfAborted();
-      switch (chunk.type) {
-        case "text-delta": {
-          textDeltas.set(chunk.index, (textDeltas.get(chunk.index) ?? "") + chunk.text);
-          break;
-        }
-        case "reasoning-delta": {
-          reasoningDeltas.set(chunk.index, (reasoningDeltas.get(chunk.index) ?? "") + chunk.text);
-          break;
-        }
-        case "tool-call-delta": {
-          const cur = toolCallDeltas.get(chunk.index) ?? {
-            id: chunk.id,
-            name: chunk.name ?? "",
-            args: "",
-          };
-          if (chunk.id) cur.id = chunk.id;
-          if (chunk.name) cur.name = chunk.name;
-          cur.args += chunk.argumentsDelta;
-          toolCallDeltas.set(chunk.index, cur);
-          break;
-        }
-        case "block-end": {
-          blocksByIndex.set(chunk.index, chunk.block);
-          break;
-        }
-        case "usage": {
-          const parsed = parseObservedUsage(chunk.usage);
-          if (parsed) {
-            usage = parsed;
-          }
-          break;
-        }
-        case "finish": {
-          sawFinish = true;
-          finishKind = chunk.reason.kind;
-          if (chunk.reason.failure?.code) {
-            finishCode = chunk.reason.failure.code;
-          }
-          if (chunk.reason.failure?.message) {
-            finishError = chunk.reason.failure.message;
-          }
-          if (chunk.replayState !== undefined) {
-            replayState = chunk.replayState;
-          }
-          break;
-        }
-        default:
-          break;
+  function push(chunk: DshStreamChunk): void {
+    if ("index" in chunk) indices.add(chunk.index);
+    switch (chunk.type) {
+      case "block-start":
+        if (chunk.blockType === "text" && !textDeltas.has(chunk.index)) textDeltas.set(chunk.index, "");
+        if (chunk.blockType === "reasoning" && !reasoningDeltas.has(chunk.index)) reasoningDeltas.set(chunk.index, "");
+        break;
+      case "text-delta": {
+        textDeltas.set(chunk.index, (textDeltas.get(chunk.index) ?? "") + chunk.text);
+        break;
       }
-    }
-  } finally {
-    if (signal.aborted && typeof iterator.return === "function") {
-      void Promise.resolve(iterator.return()).catch(() => undefined);
+      case "reasoning-delta": {
+        reasoningDeltas.set(chunk.index, (reasoningDeltas.get(chunk.index) ?? "") + chunk.text);
+        break;
+      }
+      case "tool-call-delta": {
+        const cur = toolCallDeltas.get(chunk.index) ?? {
+          id: chunk.id,
+          name: chunk.name ?? "",
+          args: "",
+        };
+        if (chunk.id) cur.id = chunk.id;
+        if (chunk.name) cur.name = chunk.name;
+        cur.args += chunk.argumentsDelta;
+        toolCallDeltas.set(chunk.index, cur);
+        break;
+      }
+      case "block-end": {
+        if (!blocksByIndex.has(chunk.index)) blocksByIndex.set(chunk.index, chunk.block);
+        break;
+      }
+      case "usage": {
+        const parsed = parseObservedUsage(chunk.usage);
+        if (parsed) {
+          usage = parsed;
+        }
+        break;
+      }
+      case "finish": {
+        sawFinish = true;
+        finishKind = chunk.reason.kind;
+        if (chunk.reason.failure?.code) {
+          finishCode = chunk.reason.failure.code;
+        }
+        if (chunk.reason.failure?.message) {
+          finishError = chunk.reason.failure.message;
+        }
+        if (chunk.replayState !== undefined) {
+          replayState = chunk.replayState;
+        }
+        break;
+      }
+      default:
+        break;
     }
   }
 
-  const allIndices = new Set<number>([
-    ...blocksByIndex.keys(),
-    ...textDeltas.keys(),
-    ...reasoningDeltas.keys(),
-    ...toolCallDeltas.keys(),
-  ]);
-  const sortedIndices = [...allIndices].sort((a, b) => a - b);
+  function result(): AssembledTurn {
+    const blocks: DshContentBlock[] = [];
+    const textParts: string[] = [];
+    const toolCalls: DshToolCallBlock[] = [];
 
-  const blocks: DshContentBlock[] = [];
-  const textParts: string[] = [];
-  const toolCalls: DshToolCallBlock[] = [];
-
-  for (const idx of sortedIndices) {
-    const finalized = blocksByIndex.get(idx);
-    if (finalized) {
-      blocks.push(finalized);
-      if (finalized.type === "text" && typeof finalized["text"] === "string") {
-        textParts.push(finalized["text"]);
-      } else if (finalized.type === "tool-call") {
-        toolCalls.push(finalized as DshToolCallBlock);
+    for (const idx of indices) {
+      const finalized = blocksByIndex.get(idx);
+      if (finalized) {
+        blocks.push(finalized);
+        if (finalized.type === "text" && typeof finalized["text"] === "string") {
+          textParts.push(finalized["text"]);
+        } else if (finalized.type === "tool-call") {
+          toolCalls.push(finalized as DshToolCallBlock);
+        }
+        continue;
       }
-      continue;
+
+      const tc = toolCallDeltas.get(idx);
+      if (tc) {
+        const block: DshToolCallBlock = {
+          type: "tool-call",
+          id: tc.id,
+          name: tc.name,
+          arguments: tc.args,
+        };
+        blocks.push(block);
+        toolCalls.push(block);
+        continue;
+      }
+
+      const r = reasoningDeltas.get(idx);
+      if (r !== undefined) {
+        blocks.push({ type: "reasoning", text: r });
+      }
+
+      const t = textDeltas.get(idx);
+      if (t !== undefined) {
+        blocks.push({ type: "text", text: t });
+        textParts.push(t);
+      }
     }
 
-    const tc = toolCallDeltas.get(idx);
-    if (tc) {
-      const block: DshToolCallBlock = {
-        type: "tool-call",
-        id: tc.id,
-        name: tc.name,
-        arguments: tc.args,
-      };
-      blocks.push(block);
-      toolCalls.push(block);
-      continue;
-    }
-
-    const r = reasoningDeltas.get(idx);
-    if (r !== undefined) {
-      blocks.push({ type: "reasoning", text: r });
-    }
-
-    const t = textDeltas.get(idx);
-    if (t !== undefined) {
-      blocks.push({ type: "text", text: t });
-      textParts.push(t);
-    }
+    return {
+      blocks,
+      text: textParts.join("\n").trim(),
+      toolCalls,
+      sawFinish,
+      finishKind,
+      ...(finishCode !== undefined ? { finishCode } : {}),
+      finishError,
+      replayState,
+      ...(usage !== undefined ? { usage } : {}),
+    };
   }
 
-  return {
-    blocks,
-    text: textParts.join("\n").trim(),
-    toolCalls,
-    sawFinish,
-    finishKind,
-    ...(finishCode !== undefined ? { finishCode } : {}),
-    finishError,
-    replayState,
-    ...(usage !== undefined ? { usage } : {}),
-  };
+  return { push, result };
 }
 
 /**
