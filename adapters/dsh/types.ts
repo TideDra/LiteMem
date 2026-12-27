@@ -692,10 +692,21 @@ export interface TurnWriteActivityItem {
   readonly timestamp: number;
 }
 
+export type TurnReminderStatus = "reviewing" | "passed" | "continued" | "fallback";
+
+export interface TurnReminderActivityItem {
+  readonly id: string;
+  readonly status: TurnReminderStatus;
+  readonly hint?: string;
+  readonly detail?: string;
+  readonly timestamp: number;
+}
+
 export interface TurnMemoryActivity {
   readonly turn: number;
   readonly reads: readonly TurnReadActivityItem[];
   readonly writes: readonly TurnWriteActivityItem[];
+  readonly reminders?: readonly TurnReminderActivityItem[];
   readonly updatedAt: number;
 }
 

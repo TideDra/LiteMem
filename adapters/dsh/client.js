@@ -364,6 +364,25 @@
   color: var(--dsw-alias-state-business-primary, #58a6ff);
   border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #58a6ff) 45%, transparent);
 }
+.litemem-tail-badge-reminder-reviewing {
+  color: var(--dsw-alias-state-business-primary, #58a6ff);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #58a6ff) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #58a6ff) 10%, transparent);
+}
+.litemem-tail-badge-reminder-passed {
+  color: var(--dsw-alias-state-success-primary, #2da44e);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2da44e) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #2da44e) 10%, transparent);
+}
+.litemem-tail-badge-reminder-continued {
+  color: var(--dsw-alias-state-warn-primary, #d29922);
+  border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 45%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d29922) 10%, transparent);
+}
+.litemem-tail-badge-reminder-fallback {
+  color: var(--dsw-alias-label-secondary, #57606a);
+  border-color: var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.3));
+}
 .litemem-tail-detail-bar {
   display: flex;
   align-items: flex-start;
@@ -598,6 +617,8 @@
           modeHint: "当前只读取记忆。开启后，将从此刻起自动提取并保存到全局记忆。",
           modeEnabled: "本会话可以读取记忆，也可以自动提取和保存新记忆。",
           "pill.readOnly": "记忆活动 · 读 {reads} 条",
+          "pill.base": "记忆活动",
+          "pill.live.base": "本轮记忆活动（进行中）",
           "pill.writeOnly": "记忆活动 · 写 {writes} 条",
           "pill.both": "记忆活动 · 读 {reads} 条 · 写 {writes} 条",
           "pill.live.readOnly": "本轮记忆活动（进行中）· 读 {reads} 条",
@@ -609,6 +630,19 @@
           "card.close": "关闭",
           "section.reads": "本轮读取",
           "section.writes": "本轮写入",
+          "section.reminders": "回复前复核",
+          "reminder.reviewing": "复核中",
+          "reminder.passed": "已通过",
+          "reminder.continued": "已退回",
+          "reminder.fallback": "已跳过",
+          "reminder.title.reviewing": "正在对照上下文记忆复核草稿…",
+          "reminder.title.passed": "复核通过，已放行回复",
+          "reminder.title.continued": "草稿已退回，等待主代理继续处理",
+          "reminder.title.fallback": "复核不可用，已放行原回复",
+          "reminder.pill.reviewing": "复核中…",
+          "reminder.pill.passed": "复核通过",
+          "reminder.pill.continued": "复核退回 {count} 次",
+          "reminder.pill.fallback": "复核跳过",
           "source.bootstrap": "Bootstrap",
           "source.bootstrapMap": "Bootstrap · 标题图",
           "source.recall": "Recall",
@@ -688,6 +722,8 @@
           modeHint: "This session only reads memories. Enable writes to save new memories globally from now on.",
           modeEnabled: "This session can read memories and automatically save new ones.",
           "pill.readOnly": "Memory activity · {reads} read",
+          "pill.base": "Memory activity",
+          "pill.live.base": "Memory activity (live)",
           "pill.writeOnly": "Memory activity · {writes} written",
           "pill.both": "Memory activity · {reads} read · {writes} written",
           "pill.live.readOnly": "Memory activity (live) · {reads} read",
@@ -699,6 +735,19 @@
           "card.close": "Close",
           "section.reads": "Reads this turn",
           "section.writes": "Writes this turn",
+          "section.reminders": "Pre-reply reviews",
+          "reminder.reviewing": "Reviewing",
+          "reminder.passed": "Passed",
+          "reminder.continued": "Revised",
+          "reminder.fallback": "Skipped",
+          "reminder.title.reviewing": "Reviewing draft against active memories…",
+          "reminder.title.passed": "Approved and released reply",
+          "reminder.title.continued": "Draft withheld for revision",
+          "reminder.title.fallback": "Review unavailable; released original reply",
+          "reminder.pill.reviewing": "Reviewing…",
+          "reminder.pill.passed": "Reviewed",
+          "reminder.pill.continued": "{count} revised",
+          "reminder.pill.fallback": "Review skipped",
           "source.bootstrap": "Bootstrap",
           "source.bootstrapMap": "Bootstrap · Map",
           "source.recall": "Recall",
@@ -1640,7 +1689,21 @@
           }
         }
 
-        return { reads, writes };
+        // 3. Pre-reply Reminder reviews (out-of-band Host attribution only)
+        const reminders = [];
+        const reminderIndexById = new Map();
+        for (const item of hostTurn?.reminders || []) {
+          if (!item || !item.id || !item.status) continue;
+          const existingIdx = reminderIndexById.get(item.id);
+          if (existingIdx !== undefined) {
+            reminders[existingIdx] = { ...item };
+          } else {
+            reminderIndexById.set(item.id, reminders.length);
+            reminders.push({ ...item });
+          }
+        }
+
+        return { reads, writes, reminders };
       }
 
       function formatScopeShort(scope) {
@@ -2737,15 +2800,84 @@
         );
       }
 
-      function formatPillLabel(readCount, writeCount, live) {
+      function ReminderEntryRow({ item, open, onToggle }) {
+        const status = item.status || "fallback";
+        const badgeLabel = formatMessage(`reminder.${status}`);
+        const detailText =
+          status === "continued"
+            ? item.hint || ""
+            : status === "fallback"
+              ? item.detail || ""
+              : "";
+        const title =
+          detailText.trim().length > 0
+            ? detailText.replace(/\s+/gu, " ").trim()
+            : formatMessage(`reminder.title.${status}`);
+        const expandable = detailText.trim().length > 0;
+        return h(
+          "div",
+          {
+            className: "litemem-tail-item",
+            "data-reminder-id": item.id,
+            "data-reminder-status": status,
+          },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "litemem-tail-row",
+              onClick: expandable ? onToggle : undefined,
+              "aria-expanded": expandable ? open : undefined,
+            },
+            h(
+              "span",
+              { className: "litemem-tail-line" },
+              h(
+                "span",
+                { className: `litemem-tail-badge litemem-tail-badge-reminder-${status}` },
+                badgeLabel,
+              ),
+              h("span", { className: "litemem-tail-title", title }, title),
+              expandable
+                ? h("span", { className: "litemem-tail-caret", "aria-hidden": "true" }, open ? "▾" : "▸")
+                : null,
+            ),
+          ),
+          expandable && open
+            ? h("div", { className: "litemem-tail-detail" }, h("pre", null, detailText))
+            : null,
+        );
+      }
+
+      function formatReminderPillSuffix(reminders) {
+        if (!Array.isArray(reminders) || reminders.length === 0) return "";
+        if (reminders.some((r) => r.status === "reviewing")) {
+          return formatMessage("reminder.pill.reviewing");
+        }
+        const continuedCount = reminders.filter((r) => r.status === "continued").length;
+        if (continuedCount > 0) {
+          return formatMessage("reminder.pill.continued", { count: continuedCount });
+        }
+        if (reminders.some((r) => r.status === "passed")) {
+          return formatMessage("reminder.pill.passed");
+        }
+        return formatMessage("reminder.pill.fallback");
+      }
+
+      function formatPillLabel(readCount, writeCount, reminders, live) {
         const prefix = live ? "pill.live" : "pill";
+        let base;
         if (readCount > 0 && writeCount > 0) {
-          return formatMessage(`${prefix}.both`, { reads: readCount, writes: writeCount });
+          base = formatMessage(`${prefix}.both`, { reads: readCount, writes: writeCount });
+        } else if (readCount > 0) {
+          base = formatMessage(`${prefix}.readOnly`, { reads: readCount });
+        } else if (writeCount > 0) {
+          base = formatMessage(`${prefix}.writeOnly`, { writes: writeCount });
+        } else {
+          base = formatMessage(`${prefix}.base`);
         }
-        if (readCount > 0) {
-          return formatMessage(`${prefix}.readOnly`, { reads: readCount });
-        }
-        return formatMessage(`${prefix}.writeOnly`, { writes: writeCount });
+        const reminderSuffix = formatReminderPillSuffix(reminders);
+        return reminderSuffix ? `${base} · ${reminderSuffix}` : base;
       }
 
       const EMPTY_DOCK_CHAT_STATE = Object.freeze({
@@ -2757,6 +2889,7 @@
       const EMPTY_MERGED_ACTIVITY = Object.freeze({
         reads: Object.freeze([]),
         writes: Object.freeze([]),
+        reminders: Object.freeze([]),
       });
 
       function buildEditFormFromRecord(memory) {
@@ -3289,11 +3422,12 @@
 
         const readCount = merged.reads.length;
         const writeCount = merged.writes.length;
-        if (readCount === 0 && writeCount === 0) {
+        const reminderCount = merged.reminders ? merged.reminders.length : 0;
+        if (readCount === 0 && writeCount === 0 && reminderCount === 0) {
           return null;
         }
 
-        const pillLabel = formatPillLabel(readCount, writeCount, live);
+        const pillLabel = formatPillLabel(readCount, writeCount, merged.reminders, live);
         const cardTitle = formatMessage(live ? "card.liveTitle" : "card.title");
         const memoryOverrides = hostState.memoryOverrides || EMPTY_MEMORY_OVERRIDES;
 
@@ -3314,6 +3448,7 @@
             "data-dsh-plugin": live ? DOCK_PLUGIN_ID : PLUGIN_ID,
             "data-litemem-reads": String(readCount),
             "data-litemem-writes": String(writeCount),
+            "data-litemem-reminders": String(reminderCount),
             ...(live
               ? {
                   "data-litemem-live": "true",
@@ -3426,6 +3561,27 @@
                           crudState: rowCrudState && rowCrudState.key === key ? rowCrudState : null,
                           justSaved: Boolean(savedNotice && savedNotice.key === key),
                           crudHandlers: makeRowCrudHandlers(key, item.id),
+                        });
+                      }),
+                    )
+                  : null,
+                reminderCount > 0
+                  ? h(
+                      "section",
+                      { className: "litemem-tail-section", "data-section": "reminders" },
+                      h(
+                        "div",
+                        { className: "litemem-tail-section-head" },
+                        h("span", null, formatMessage("section.reminders")),
+                        h("span", { className: "litemem-tail-section-count" }, String(reminderCount)),
+                      ),
+                      merged.reminders.map((item, idx) => {
+                        const key = `rem:${item.id}:${idx}`;
+                        return h(ReminderEntryRow, {
+                          key,
+                          item,
+                          open: expandedKey === key,
+                          onToggle: () => handleToggleRow(key),
                         });
                       }),
                     )

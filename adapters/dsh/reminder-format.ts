@@ -3,6 +3,7 @@ import {
   REMINDER_DECISION_TOOL_NAME,
   type DshGenerateOptions,
   type DshLlmLike,
+  type DshObservedUsage,
 } from "./types.ts";
 
 export const REMINDER_PURPOSE = "litemem-fork-reminder";
@@ -14,10 +15,12 @@ export function hasReminderDecisionTool(request: Pick<DshGenerateOptions, "tools
 export async function consumeReminder(
   llm: DshLlmLike,
   request: DshGenerateOptions & { signal: AbortSignal },
+  onUsage?: (usage: DshObservedUsage) => void,
 ): Promise<string | null> {
   if (request.purpose !== REMINDER_PURPOSE) return null;
   const hasTool = hasReminderDecisionTool(request);
   const turn = await consumeStreamTurn(llm, request, request.signal);
+  if (turn.usage) onUsage?.(turn.usage);
   if (turn.finishKind === "stop" && turn.toolCalls.length === 0) return turn.text;
   // Hosted operations can produce progress text before the decision. Only the
   // final decision tool call supplies a decision. Never dispatch any local calls.

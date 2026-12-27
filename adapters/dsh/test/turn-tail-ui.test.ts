@@ -4524,3 +4524,94 @@ it("shows the idle session mode and enables future writes only for the selected 
     await adapter.dispose();
   }
 });
+
+it("renders Reminder reviewing/continued/passed activity in RunningTurnMemoryDock and TurnMemoryTail", async () => {
+  const ui = createMiniReact();
+  const { mod } = loadClientModule(ui.ReactStub);
+  try {
+    const sessionId = "sess-reminder-ui";
+    const now = Date.now();
+    let payload: SessionMemoryActivityResponse = {
+      ok: true,
+      sessionId,
+      turns: [
+        {
+          turn: 1,
+          reads: [],
+          writes: [],
+          reminders: [{ id: "r1", status: "reviewing", timestamp: now }],
+          updatedAt: now,
+        },
+      ],
+      unattributedWrites: [],
+      updatedAt: now,
+    };
+    const store = mod._internals.createSessionActivityStore({
+      fetchImpl: async () => Response.json(payload),
+      eventSourceImpl: null,
+    });
+    const Dock = mod._internals.createRunningTurnMemoryDockComponent(store);
+    const Tail = mod._internals.createTurnMemoryTailComponent(store);
+    const openNodes = new Map<string, any>([
+      [
+        "t1:user",
+        {
+          kind: "user",
+          location: { kind: "turn", turn: { turn: 1, status: "open" } },
+          data: { time: now, content: [{ type: "text", text: "Ship it" }] },
+        },
+      ],
+    ]);
+    const openSnapshot = {
+      order: [...openNodes.keys()],
+      nodes: openNodes,
+    };
+    const useChat = (selector: (s: unknown) => unknown) => selector(openSnapshot);
+
+    // 1. Live Dock shows reviewing status even before any read/write cards exist
+    await store.refresh(sessionId);
+    const dockTree = ui.renderTree(Dock, { sessionId, useChat });
+    assert.ok(dockTree, "Dock should render when reminder is reviewing");
+    assert.equal(dockTree.props["data-litemem-reminders"], "1");
+    assert.match(collectText(dockTree), /复核中/);
+
+    // 2. Settled TurnTail shows continued + passed reminders and expands hint detail
+    payload = {
+      ok: true,
+      sessionId,
+      turns: [
+        {
+          turn: 1,
+          reads: [],
+          writes: [],
+          reminders: [
+            { id: "r1", status: "continued", hint: "Run regression tests first.", timestamp: now + 10 },
+            { id: "r2", status: "passed", timestamp: now + 20 },
+          ],
+          updatedAt: now + 20,
+        },
+      ],
+      unattributedWrites: [],
+      updatedAt: now + 20,
+    };
+    await store.refresh(sessionId, { force: true });
+    let tailTree = ui.renderTree(Tail, { sessionId, turn: { turn: 1 }, seq: 2, useChat: () => ({ reads: [], signature: "" }) });
+    assert.ok(tailTree, "TurnTail should render reminder activity");
+    assert.equal(tailTree.props["data-litemem-reminders"], "2");
+    assert.match(collectText(tailTree), /复核退回 1 次/);
+
+    // Open card and expand the continued reminder row
+    const triggerBtn = findAllNodes(tailTree, (n) => n.type === "button" && n.props.className?.includes("litemem-tail-trigger"))[0];
+    assert.ok(triggerBtn);
+    triggerBtn.props.onClick();
+    tailTree = ui.renderTree(Tail, { sessionId, turn: { turn: 1 }, seq: 2, useChat: () => ({ reads: [], signature: "" }) });
+    const reminderSection = findAllNodes(tailTree, (n) => n.type === "section" && n.props["data-section"] === "reminders")[0];
+    assert.ok(reminderSection, "Reminders section should render inside opened card");
+    assert.match(collectText(reminderSection), /回复前复核/);
+    assert.match(collectText(reminderSection), /已退回/);
+    assert.match(collectText(reminderSection), /已通过/);
+    assert.match(collectText(reminderSection), /Run regression tests first\./);
+  } finally {
+    ui.unmount();
+  }
+});

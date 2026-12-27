@@ -27,7 +27,12 @@ import {
   isInsideForkLlmCall,
 } from "./fork-runner.ts";
 import { runForkReadWatcher } from "./read-watcher.ts";
-import { gateReply, hasReminderContext } from "./reminder.ts";
+import {
+  gateReply,
+  hasReminderContext,
+  type ReminderActivityEvent,
+  type ReminderUsageRecord,
+} from "./reminder.ts";
 import {
   createAdapterUserMessage,
   extractAlreadySurfacedIds,
@@ -101,6 +106,7 @@ import {
   type SidecarMode,
   type TurnMemoryActivity,
   type TurnReadActivityItem,
+  type TurnReminderActivityItem,
   type TurnWriteActivityItem,
   type UpdateParams,
   type WriteExtractionSummary,
@@ -445,6 +451,7 @@ interface MutableTurnActivityRecord {
   turn: number;
   reads: TurnReadActivityItem[];
   writes: TurnWriteActivityItem[];
+  reminders: TurnReminderActivityItem[];
   updatedAt: number;
 }
 
@@ -1165,6 +1172,7 @@ export class LiteMemDshAdapter {
       turn: number;
       reads: TurnReadActivityItem[];
       writes: TurnWriteActivityItem[];
+      reminders?: TurnReminderActivityItem[];
       updatedAt: number;
     }> = [];
     if (record) {
@@ -1179,6 +1187,9 @@ export class LiteMemDshAdapter {
             ...(r.channels ? { channels: [...r.channels] } : {}),
           })),
           writes: entry.writes.map((w) => ({ ...w })),
+          ...(entry.reminders.length > 0
+            ? { reminders: entry.reminders.map((item) => ({ ...item })) }
+            : {}),
           updatedAt: entry.updatedAt,
         });
       }
@@ -1262,7 +1273,7 @@ export class LiteMemDshAdapter {
     }
 
     const turns: TurnMemoryActivity[] = clonedTurns.filter(
-      (t) => t.reads.length > 0 || t.writes.length > 0,
+      (t) => t.reads.length > 0 || t.writes.length > 0 || (t.reminders?.length ?? 0) > 0,
     );
 
     const live = this.sessions.get(trimmed);
@@ -1874,7 +1885,7 @@ export class LiteMemDshAdapter {
 
     let turnRec = sessionRec.turns.get(safeTurn);
     if (!turnRec) {
-      turnRec = { turn: safeTurn, reads: [], writes: [], updatedAt: nowMs };
+      turnRec = { turn: safeTurn, reads: [], writes: [], reminders: [], updatedAt: nowMs };
       sessionRec.turns.set(safeTurn, turnRec);
       while (sessionRec.turns.size > MAX_TRACKED_ACTIVITY_TURNS) {
         const oldestTurn = sessionRec.turns.keys().next().value;
@@ -1946,6 +1957,85 @@ export class LiteMemDshAdapter {
       turnRec.writes.push(item);
     }
     this.persistSessionTurnWrites(sessionId);
+    this.emitSessionActivityEvent(sessionId, turnRec.turn, nowMs);
+  }
+
+  private static readonly REMINDER_USAGE_LOG_MAX_BYTES = 2 * 1024 * 1024;
+
+  private appendReminderUsageLog(turn: number, record: ReminderUsageRecord): void {
+    const statePath = this.config.consolidatorStatePath;
+    if (!statePath) return;
+    const logPath = path.join(path.dirname(statePath), "reminder-usage.jsonl");
+    const { usage } = record;
+    const hitRate = usage.promptTokens > 0
+      ? Number(((usage.cacheReadTokens / usage.promptTokens) * 100).toFixed(1))
+      : 0;
+    const line = JSON.stringify({
+      time: new Date(this.config.now()).toISOString(),
+      ...(record.sessionId !== undefined ? { sessionId: record.sessionId } : {}),
+      turn,
+      provider: record.provider,
+      model: record.model,
+      outcome: record.outcome,
+      promptTokens: usage.promptTokens,
+      inputTokens: usage.inputTokens,
+      cacheReadTokens: usage.cacheReadTokens,
+      cacheWriteTokens: usage.cacheWriteTokens,
+      hitRate,
+      outputTokens: usage.outputTokens,
+      totalTokens: usage.totalTokens,
+    }) + "\n";
+    try {
+      fs.mkdirSync(path.dirname(logPath), { recursive: true });
+      try {
+        if (fs.statSync(logPath).size >= LiteMemDshAdapter.REMINDER_USAGE_LOG_MAX_BYTES) {
+          fs.renameSync(logPath, `${logPath}.1`);
+        }
+      } catch {
+        // File does not exist yet or stat/rename raced; append normally.
+      }
+      fs.appendFile(logPath, line, "utf8", () => undefined);
+    } catch {
+      // Non-fatal: never disrupt reply gating on log I/O failure.
+    }
+  }
+
+  private recordTurnReminder(
+    sessionId: string,
+    turn: number,
+    event: ReminderActivityEvent,
+  ): void {
+    if (!sessionId || !event.id) return;
+    const nowMs = this.config.now();
+    if (event.status === "cancelled") {
+      const sessionRec = this.sessionActivity.get(sessionId);
+      const turnRec = sessionRec?.turns.get(Math.max(1, Math.floor(turn)));
+      if (!turnRec) return;
+      const idx = turnRec.reminders.findIndex((item) => item.id === event.id && item.status === "reviewing");
+      if (idx === -1) return;
+      turnRec.reminders.splice(idx, 1);
+      turnRec.updatedAt = Math.max(turnRec.updatedAt, nowMs);
+      sessionRec!.updatedAt = Math.max(sessionRec!.updatedAt, nowMs);
+      this.emitSessionActivityEvent(sessionId, turnRec.turn, nowMs);
+      return;
+    }
+    const turnRec = this.ensureTurnActivity(sessionId, turn, nowMs);
+    const nextItem: TurnReminderActivityItem = {
+      id: event.id,
+      status: event.status,
+      ...(event.hint !== undefined ? { hint: event.hint } : {}),
+      ...(event.detail !== undefined ? { detail: event.detail } : {}),
+      timestamp: nowMs,
+    };
+    const existingIdx = turnRec.reminders.findIndex((item) => item.id === event.id);
+    if (existingIdx !== -1) {
+      turnRec.reminders[existingIdx] = nextItem;
+    } else {
+      if (turnRec.reminders.length >= MAX_TRACKED_ITEMS_PER_TURN) {
+        turnRec.reminders.shift();
+      }
+      turnRec.reminders.push(nextItem);
+    }
     this.emitSessionActivityEvent(sessionId, turnRec.turn, nowMs);
   }
 
@@ -2211,6 +2301,7 @@ export class LiteMemDshAdapter {
             ) {
               const reply = new AbortController();
               st.activeReply = reply;
+              const reminderTurn = this.activeTurnNumber(st);
               return gateReply(next(), {
                 request: options,
                 llm,
@@ -2222,10 +2313,23 @@ export class LiteMemDshAdapter {
                   agent.inject(message);
                   st.reminderContinuations++;
                 },
+                onActivity: (event) => {
+                  this.recordTurnReminder(st.sessionId, reminderTurn, event);
+                },
+                onUsage: (record) => {
+                  this.appendReminderUsageLog(reminderTurn, record);
+                },
                 onSettled: () => {
                   if (st.activeReply === reply) st.activeReply = undefined;
                 },
                 log: (message) => this.log(message),
+                logUsage: (message) => {
+                  if (this.ctx.logger?.info) {
+                    this.ctx.logger.info(`[litemem:dsh] ${message}`);
+                  } else {
+                    this.log(message);
+                  }
+                },
               });
             }
           }

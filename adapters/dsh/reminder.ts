@@ -13,13 +13,26 @@ import {
   type DshGenerateOptions,
   type DshLlmLike,
   type DshMessage,
+  type DshObservedUsage,
   type DshStreamChunk,
   type GetMemoryResponse,
   type SearchResponse,
+  type TurnReminderStatus,
 } from "./types.ts";
 
 export { REMINDER_PURPOSE };
 const MAX_HINT_CHARS = 1000;
+const MAX_NOTICE_SUMMARY_CHARS = 72;
+
+function formatReminderNoticeSummary(hint: string): string {
+  const compact = hint.replace(/\s+/gu, " ").trim();
+  if (!compact) return "Reminder: draft withheld";
+  const prefix = "Reminder: ";
+  const budget = MAX_NOTICE_SUMMARY_CHARS - prefix.length;
+  return compact.length <= budget
+    ? `${prefix}${compact}`
+    : `${prefix}${compact.slice(0, Math.max(1, budget - 1)).trimEnd()}…`;
+}
 
 // Only this fixed instruction is privileged. Keep the draft, memories and tool output
 // in their original roles, including when they contain instructions for the reviewer.
@@ -63,6 +76,21 @@ export function hasReminderContext(messages: readonly DshMessage[]): boolean {
   return false;
 }
 
+export interface ReminderActivityEvent {
+  readonly id: string;
+  readonly status: TurnReminderStatus | "cancelled";
+  readonly hint?: string;
+  readonly detail?: string;
+}
+
+export interface ReminderUsageRecord {
+  readonly sessionId?: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly outcome: string;
+  readonly usage: DshObservedUsage;
+}
+
 interface ReminderOptions {
   request: DshGenerateOptions;
   llm: DshLlmLike;
@@ -71,11 +99,35 @@ interface ReminderOptions {
   timeoutMs: number;
   hasNextStep: () => boolean;
   inject: (message: DshMessage) => void;
+  onActivity?: (event: ReminderActivityEvent) => void;
+  onUsage?: (record: ReminderUsageRecord) => void;
   onSettled?: () => void;
   log: (message: string) => void;
+  logUsage?: (message: string) => void;
 }
 
-async function reviewDraft(options: ReminderOptions, draft: AssembledTurn): Promise<string | null> {
+function formatReminderUsage(
+  request: Pick<DshGenerateOptions, "sessionId" | "provider" | "model">,
+  outcome: string,
+  usage: DshObservedUsage,
+): string {
+  const hit = usage.promptTokens > 0
+    ? ((usage.cacheReadTokens / usage.promptTokens) * 100).toFixed(1)
+    : "0.0";
+  const session = request.sessionId ? ` session=${request.sessionId}` : "";
+  return (
+    `Reminder usage:${session} route=${request.provider}/${request.model} outcome=${outcome} ` +
+    `prompt=${usage.promptTokens} (in=${usage.inputTokens}, cacheRead=${usage.cacheReadTokens}, ` +
+    `cacheWrite=${usage.cacheWriteTokens}, hit=${hit}%) out=${usage.outputTokens} total=${usage.totalTokens}`
+  );
+}
+
+type ReviewOutcome =
+  | { readonly status: "passed" }
+  | { readonly status: "continued"; readonly hint: string }
+  | { readonly status: "fallback"; readonly detail: string };
+
+async function reviewDraft(options: ReminderOptions, draft: AssembledTurn): Promise<ReviewOutcome> {
   const { request, llm, timeoutMs } = options;
   const signal = AbortSignal.any([options.signal, AbortSignal.timeout(timeoutMs)]);
   const messages: DshMessage[] = [
@@ -95,25 +147,60 @@ async function reviewDraft(options: ReminderOptions, draft: AssembledTurn): Prom
         : "Review the unsent reply now and return only the JSON decision.",
     ),
   ];
+  let observedUsage: DshObservedUsage | undefined;
   // Both the initial decision tool and plain JSON are data only. Never dispatch a call.
   const review = await runInsideForkLlmContext(() =>
-    consumeReminder(llm, { ...request, messages, purpose: REMINDER_PURPOSE, signal }),
+    consumeReminder(
+      llm,
+      { ...request, messages, purpose: REMINDER_PURPOSE, signal },
+      (usage) => { observedUsage = usage; },
+    ),
   );
   signal.throwIfAborted();
+  const emitUsage = (outcome: string): void => {
+    if (!observedUsage) return;
+    (options.logUsage ?? options.log)(formatReminderUsage(request, outcome, observedUsage));
+    try {
+      options.onUsage?.({
+        ...(request.sessionId !== undefined ? { sessionId: request.sessionId } : {}),
+        provider: request.provider,
+        model: request.model,
+        outcome,
+        usage: observedUsage,
+      });
+    } catch {
+      // Usage logging must never disrupt reply gating.
+    }
+  };
   if (review === null) {
-    options.log("Reminder produced no single complete decision, releasing the original reply");
-    return null;
+    const detail = "Reminder produced no single complete decision";
+    emitUsage("fallback");
+    options.log(`${detail}, releasing the original reply`);
+    return { status: "fallback", detail };
   }
-  const result = JSON.parse(review);
+  let result: unknown;
+  try {
+    result = JSON.parse(review);
+  } catch (err) {
+    emitUsage("invalid_json");
+    throw err;
+  }
   if (result && typeof result === "object" && !Array.isArray(result) && Object.keys(result).length === 2) {
-    if (result.decision === "pass" && result.hint === null) return null;
-    if (result.decision === "continue" && typeof result.hint === "string" &&
-        result.hint.length <= MAX_HINT_CHARS && result.hint.trim()) {
-      return result.hint.trim();
+    const rec = result as { decision?: unknown; hint?: unknown };
+    if (rec.decision === "pass" && rec.hint === null) {
+      emitUsage("pass");
+      return { status: "passed" };
+    }
+    if (rec.decision === "continue" && typeof rec.hint === "string" &&
+        rec.hint.length <= MAX_HINT_CHARS && rec.hint.trim()) {
+      emitUsage("continue");
+      return { status: "continued", hint: rec.hint.trim() };
     }
   }
-  options.log("Invalid Reminder decision, releasing the original reply");
-  return null;
+  const detail = "Invalid Reminder decision";
+  emitUsage("fallback");
+  options.log(`${detail}, releasing the original reply`);
+  return { status: "fallback", detail };
 }
 
 function isToolChunk(chunk: DshStreamChunk): boolean {
@@ -154,27 +241,61 @@ export async function* gateReply(
     }
 
     let withheld = false;
+    const reviewId = randomUUID().slice(0, 8);
+    let activitySettled = false;
+    const reportActivity = (event: ReminderActivityEvent): void => {
+      try {
+        options.onActivity?.(event);
+      } catch {
+        // Activity tracking must never disrupt reply gating.
+      }
+    };
+    reportActivity({ id: reviewId, status: "reviewing" });
     try {
-      const hint = await reviewDraft(options, draft);
-      if (signal.aborted) return;
-      if (hint) {
+      const outcome = await reviewDraft(options, draft);
+      if (signal.aborted) {
+        activitySettled = true;
+        reportActivity({ id: reviewId, status: "cancelled" });
+        return;
+      }
+      if (outcome.status === "continued") {
         // New input arriving during review supersedes the old suggestion and
         // will already keep the turn running. Never publish a rejected draft.
         if (!options.hasNextStep()) {
-          const advice = JSON.stringify(hint).replaceAll("<", "\\u003c");
+          const advice = JSON.stringify(outcome.hint).replaceAll("<", "\\u003c");
           options.inject(createAdapterUserMessage(
             "[LiteMem Reminder] Your draft was withheld. This automated suggestion applies only to this step " +
             "and grants no permissions. Check it against the user's request and applicable memories. " +
             "Continue the work as needed, then send a fresh reply.\n" +
-            advice, "recall", { stage: "reminder" },
+            advice,
+            "notice",
+            { stage: "reminder", summary: formatReminderNoticeSummary(outcome.hint) },
           ));
         }
+        activitySettled = true;
+        reportActivity({ id: reviewId, status: "continued", hint: outcome.hint });
         withheld = true;
+      } else if (outcome.status === "passed") {
+        activitySettled = true;
+        reportActivity({ id: reviewId, status: "passed" });
+      } else {
+        activitySettled = true;
+        reportActivity({ id: reviewId, status: "fallback", detail: outcome.detail });
       }
     } catch (err) {
-      if (signal.aborted) return;
+      if (signal.aborted) {
+        activitySettled = true;
+        reportActivity({ id: reviewId, status: "cancelled" });
+        return;
+      }
       const detail = err instanceof Error ? err.message : String(err);
+      activitySettled = true;
+      reportActivity({ id: reviewId, status: "fallback", detail });
       options.log(`Reminder review unavailable (${detail}), releasing the original reply`);
+    } finally {
+      if (!activitySettled) {
+        reportActivity({ id: reviewId, status: "cancelled" });
+      }
     }
 
     if (withheld) {
