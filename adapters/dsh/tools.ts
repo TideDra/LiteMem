@@ -414,7 +414,7 @@ export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinit
 
   const memorySearchTool: DshToolDefinition = {
     ...schemaOf("memory_search"),
-    environment: "independent",
+    host: "independent",
     timeoutMs: 10_000,
     isConcurrencySafe: () => true,
     output: { schema: GENERIC_OBJECT_OUTPUT_SCHEMA, render: jsonTextRender },
@@ -451,7 +451,7 @@ export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinit
 
   const memoryGetTool: DshToolDefinition = {
     ...schemaOf("memory_get"),
-    environment: "independent",
+    host: "independent",
     timeoutMs: 10_000,
     isConcurrencySafe: () => true,
     output: { schema: GENERIC_OBJECT_OUTPUT_SCHEMA, render: jsonTextRender },
@@ -497,7 +497,7 @@ export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinit
 
   const triggerUpdateTool: DshToolDefinition = {
     ...schemaOf("trigger_memory_update"),
-    environment: "independent",
+    host: "independent",
     timeoutMs: 90_000,
     isConcurrencySafe: () => false,
     output: { schema: GENERIC_OBJECT_OUTPUT_SCHEMA, render: jsonTextRender },
@@ -538,7 +538,7 @@ export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinit
     name: "memory_create" | "memory_update" | "memory_delete",
   ): DshToolDefinition => ({
     ...schemaOf(name),
-    environment: "independent",
+    host: "independent",
     timeoutMs: 5_000,
     isConcurrencySafe: () => false,
     output: { schema: GENERIC_OBJECT_OUTPUT_SCHEMA, render: jsonTextRender },
@@ -561,7 +561,7 @@ export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinit
     const onSessionSearch = handlers.onSessionSearch;
     const sessionSearchTool: DshToolDefinition = {
       ...SESSION_SEARCH_TOOL_SCHEMA,
-      environment: "independent",
+      host: "independent",
       timeoutMs: 15_000,
       isConcurrencySafe: () => true,
       output: { schema: GENERIC_OBJECT_OUTPUT_SCHEMA, render: jsonTextRender },
@@ -579,7 +579,7 @@ export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinit
   if (handlers.enableReminder) {
     const reminderDecisionTool: DshToolDefinition = {
       ...REMINDER_DECISION_TOOL_SCHEMA,
-      environment: "independent",
+      host: "independent",
       timeoutMs: 5_000,
       isConcurrencySafe: () => false,
       output: { schema: GENERIC_OBJECT_OUTPUT_SCHEMA, render: jsonTextRender },

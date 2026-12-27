@@ -2591,8 +2591,57 @@ export class LiteMemDshAdapter {
               if (candidates.length > 0 && !payload.signal.aborted) {
                 const llm = this.resolveLlm(st);
                 if (llm) {
-                  const snapshot = this.resolveForkSnapshot(st);
+                  const rawSnapshot = this.resolveForkSnapshot(st);
                   const fallbackRoute = this.resolveTurnOneFallbackRoute(payload);
+                  const stepSelection =
+                    payload.modelSelection?.provider?.trim() && payload.modelSelection?.model?.trim()
+                      ? {
+                          provider: payload.modelSelection.provider.trim(),
+                          model: payload.modelSelection.model.trim(),
+                          ...(payload.modelSelection.reasoningEffort?.trim()
+                            ? { reasoningEffort: payload.modelSelection.reasoningEffort.trim() }
+                            : {}),
+                        }
+                      : undefined;
+                  const recordedHeader = st.session.requestHeader?.();
+                  const snapshotEffortWasAdapterDefault = Boolean(
+                    rawSnapshot &&
+                      recordedHeader &&
+                      recordedHeader.config.provider === rawSnapshot.provider &&
+                      recordedHeader.config.model === rawSnapshot.model &&
+                      recordedHeader.config.reasoningEffort === rawSnapshot.reasoningEffort &&
+                      recordedHeader.adapterDefaults?.reasoningEffort === true,
+                  );
+                  const previousEffort = snapshotEffortWasAdapterDefault
+                    ? undefined
+                    : rawSnapshot?.reasoningEffort?.trim() || undefined;
+                  const selectionDiffersFromSnapshot = Boolean(
+                    rawSnapshot &&
+                      stepSelection &&
+                      (rawSnapshot.provider !== stepSelection.provider ||
+                        rawSnapshot.model !== stepSelection.model ||
+                        previousEffort !== stepSelection.reasoningEffort),
+                  );
+                  const snapshot: ForkRequestSnapshot | undefined = selectionDiffersFromSnapshot
+                    ? {
+                        provider: stepSelection!.provider,
+                        model: stepSelection!.model,
+                        ...(stepSelection!.reasoningEffort !== undefined
+                          ? { reasoningEffort: stepSelection!.reasoningEffort }
+                          : {}),
+                        tools: rawSnapshot!.tools,
+                        ...(rawSnapshot!.toolHistory !== undefined
+                          ? { toolHistory: rawSnapshot!.toolHistory }
+                          : {}),
+                        ...(rawSnapshot!.temperature !== undefined
+                          ? { temperature: rawSnapshot!.temperature }
+                          : {}),
+                        ...(rawSnapshot!.maxTokens !== undefined
+                          ? { maxTokens: rawSnapshot!.maxTokens }
+                          : {}),
+                        sessionId: rawSnapshot!.sessionId,
+                      }
+                    : rawSnapshot;
                   const gateResult = await runRecallGate({
                     llm,
                     config: this.config,
@@ -2605,7 +2654,8 @@ export class LiteMemDshAdapter {
                     maxSelected: this.config.recallLimit,
                     timeoutMs: this.config.recallGateTimeoutMs,
                     snapshot,
-                    hasMainSnapshot: st.lastMainRequestSnapshot !== null,
+                    hasMainSnapshot:
+                      st.lastMainRequestSnapshot !== null && !selectionDiffersFromSnapshot,
                     fallbackRoute,
                     shadowSession: st.shadowSession,
                     expectedGeneration: st.shadowSession.getGeneration(),

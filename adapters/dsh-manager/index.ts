@@ -141,7 +141,7 @@ export interface DshManagerFetchRouteDefinition {
 }
 
 /**
- * Minimal DSH 0.2.3-alpha.4 `ctx.connection` surface consumed by exact Fetch routes.
+ * Minimal DSH 0.4.0-rc.1 `ctx.connection` surface consumed by exact Fetch routes.
  *
  * Verified DSH gateway auth contract (`@deepseek-ai/dsh-client-connection` +
  * `@deepseek-ai/dsh-host-webserver`):
@@ -152,8 +152,8 @@ export interface DshManagerFetchRouteDefinition {
  * - `HostConnectionService.createSharedFetchHandler` (`rpc-host.ts`) enforces
  *   `peer.principal.kind === 'owner'` (403 otherwise) before invoking `route.fetch(request)`.
  * - Route handlers must NOT call `conn.admit(request)`: on DSH's Cordis `HostConnectionService`
- *   proxy, `admit()` reads sub-service `connection.authentication` and throws
- *   `cannot get property "connection.authentication" without inject` when the plugin injects only
+ *   proxy, `admit()` reads sub-service `connection:authentication` and throws
+ *   `cannot get property "connection:authentication" without inject` when the plugin injects only
  *   `["connection"]`, and re-checking HTTP headers breaks non-HTTP carriers.
  */
 export interface DshManagerConnectionLike {

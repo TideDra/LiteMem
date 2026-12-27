@@ -3,7 +3,7 @@
  * (`@local/dsh-litemem-manager`).
  *
  * Strictly decoupled from `@local/dsh-litemem-memory` (`adapters/dsh/`):
- * - Mounted into DSH 0.2.3-alpha.4's `sidebar.panellist` (`id: "litemem-manager"`)
+ * - Mounted into DSH 0.4.0-rc.1's `sidebar.panellist` (`id: "litemem-manager"`)
  *   and root `main` keyed slot (`key: "litemem-manager"`).
  * - Talks exclusively to Host proxy routes under `/api/local/litemem-manager/*`.
  */
@@ -493,6 +493,12 @@
             if (typeof attachedLocaleService.getLocale === "function") {
               const loc = attachedLocaleService.getLocale();
               if (typeof loc === "string" && loc.trim()) return loc.trim();
+              if (loc && typeof loc.active === "string" && loc.active.trim()) {
+                return loc.active.trim();
+              }
+              if (loc && typeof loc.locale === "string" && loc.locale.trim()) {
+                return loc.locale.trim();
+              }
             }
             if (typeof attachedLocaleService.active === "string" && attachedLocaleService.active.trim()) {
               return attachedLocaleService.active.trim();

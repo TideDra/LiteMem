@@ -64,14 +64,14 @@ function createMockManagerContext(options: {
   };
 
   if (hostShape === "dsh-cordis-proxy") {
-    // Matches real DSH 0.2.3-alpha.4 Cordis HostConnectionService proxy:
+    // Matches real DSH 0.4.0-rc.1 Cordis HostConnectionService proxy:
     // `conn.admit` exists on the service, but calling it from a plugin that only
     // injects `["connection"]` throws because `this.authentication` is the
-    // `connection.authentication` Cordis sub-service. DSH's `/api` carrier
+    // `connection:authentication` Cordis sub-service. DSH's `/api` carrier
     // already enforces trust + auth + owner-only admission before `route.fetch`.
     connection.admit = (_req: Request) => {
       admitCallCount++;
-      throw new Error('cannot get property "connection.authentication" without inject');
+      throw new Error('cannot get property "connection:authentication" without inject');
     };
   }
 
@@ -398,7 +398,7 @@ function createDeterministicEmbeddingProvider(): EmbeddingProvider {
 // ---------------------------------------------------------------------------
 
 describe("@local/dsh-litemem-manager: strict decoupling & bundle manifest", () => {
-  it("contains zero imports/references to adapters/dsh/, zero LLM tool/hook registrations, and valid DSH 0.2.3-alpha.4 manifest", () => {
+  it("contains zero imports/references to adapters/dsh/, zero LLM tool/hook registrations, and valid DSH 0.4.0-rc.1 manifest", () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(MANAGER_DIR, "package.json"), "utf8"));
     assert.equal(pkg.name, "@local/dsh-litemem-manager");
     assert.equal(pkg.exports["."], "./index.ts");
@@ -406,6 +406,7 @@ describe("@local/dsh-litemem-manager: strict decoupling & bundle manifest", () =
     assert.equal(pkg.dsh.bundle.patch, "./cordis.patch.yml");
     assert.equal(pkg.dsh.client.platform, "web");
     assert.ok(pkg.engines?.dsh, "engines.dsh must be declared");
+    assert.match(pkg.engines.dsh, /^>=0\.4\.0/u, "engines.dsh must target DSH >=0.4.0");
     assert.ok(fs.existsSync(path.join(MANAGER_DIR, "cordis.patch.yml")));
     assert.ok(fs.existsSync(path.join(MANAGER_DIR, "icon.svg")));
 
@@ -502,7 +503,7 @@ describe("@local/dsh-litemem-manager: strict decoupling & bundle manifest", () =
 // ---------------------------------------------------------------------------
 
 describe("@local/dsh-litemem-manager: Host HTTP proxy routes end-to-end", () => {
-  it("aligns with DSH 0.2.3-alpha.4 conn.fetch.register gateway auth (never calls conn.admit), enforces 405 guards on EVERY route, and proxies full CRUD/search/restore/revisions/doctor", async () => {
+  it("aligns with DSH 0.4.0-rc.1 conn.fetch.register gateway auth (never calls conn.admit), enforces 405 guards on EVERY route, and proxies full CRUD/search/restore/revisions/doctor", async () => {
     const store = new MemoryStore({
       config: { dbPath: ":memory:", embedding: { enabled: false } },
     });
@@ -1147,7 +1148,7 @@ describe("@local/dsh-litemem-manager: Host HTTP proxy routes end-to-end", () => 
 // ---------------------------------------------------------------------------
 
 describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web UI", () => {
-  it("registers DSH 0.2.3-alpha.4 sidebar.panellist + main keyed slot, switches ZH/EN locale, and cleans up on teardown", () => {
+  it("registers DSH 0.4.0-rc.1 sidebar.panellist + main keyed slot, switches ZH/EN locale, and cleans up on teardown", () => {
     const reactHarness = createReactTestHarness();
     const { id, mod, styles } = loadManagerClientModule(reactHarness.ReactStub, {
       language: "zh-CN",
@@ -1193,7 +1194,7 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       },
       locale: {
         getSnapshot: () => currentLocaleSnapshot,
-        getLocale: () => currentLocaleSnapshot.active,
+        getLocale: () => currentLocaleSnapshot,
         subscribe(fn: () => void) {
           localeSubs.add(fn);
           return () => localeSubs.delete(fn);

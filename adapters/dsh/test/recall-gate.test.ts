@@ -1561,6 +1561,140 @@ describe("DSH Synchronous Session Recall Gate & Consolidator D2D Feedback", () =
       assert.equal(gateCallC.provider, "configured-default-provider");
       assert.equal(gateCallC.model, "configured-default-model");
       assert.equal(gateCallC.reasoningEffort, "low");
+
+      // Session D (Turn 1 with DSH 0.4.0-rc.1 `payload.modelSelection`): takes priority over `agentDefaultModel`
+      // even when agent.options/agent.model are absent, and stays strictly isolated per session.
+      const sessD = new GateTestSession("sess-route-d-selection", tmpDir);
+      const agentD = makeAgent(host, sessD);
+      const stepD = await host.runPreStep({
+        agent: agentD,
+        messages: [makeHuman("u-d1", "Check QuantumLedger quorum port 7701")],
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+        modelSelection: {
+          provider: "step-selection-provider",
+          model: "step-selection-model",
+          reasoningEffort: "high",
+        },
+      });
+      assert.equal(stepD.kind, "enter");
+      assert.equal(stepD.messages.length, 2);
+      const gateCallD = host.llmCalls.at(-1)!;
+      assert.equal(gateCallD.purpose, RECALL_GATE_PURPOSE);
+      assert.equal(gateCallD.provider, "step-selection-provider");
+      assert.equal(gateCallD.model, "step-selection-model");
+      assert.equal(gateCallD.reasoningEffort, "high");
+
+      // Clearing explicit reasoningEffort (`high` -> omitted) on the SAME provider/model on Session A:
+      // DSH treats omitted effort as a distinct selection following adapter defaults, so Recall Gate
+      // MUST invalidate the old fork prefix and send reasoningEffort=undefined (NOT stale "high").
+      const stepAClearedEffort = await host.runPreStep({
+        agent: agentA,
+        messages: [makeHuman("u-a2-clear", "Check QuantumLedger quorum port 7701")],
+        turn: 2,
+        step: 1,
+        signal: new AbortController().signal,
+        modelSelection: {
+          provider: "provider-alpha",
+          model: "model-alpha",
+        },
+      });
+      assert.equal(stepAClearedEffort.kind, "enter");
+      assert.equal(stepAClearedEffort.messages.length, 2);
+      const gateCallACleared = host.llmCalls.at(-1)!;
+      assert.equal(gateCallACleared.purpose, RECALL_GATE_PURPOSE);
+      assert.equal(gateCallACleared.provider, "provider-alpha");
+      assert.equal(gateCallACleared.model, "model-alpha");
+      assert.equal(
+        gateCallACleared.reasoningEffort,
+        undefined,
+        "Clearing explicit effort on same provider/model must omit reasoningEffort instead of sending stale 'high'",
+      );
+      assert.deepEqual(
+        gateCallACleared.tools,
+        [],
+        "Clearing explicit effort on same provider/model must invalidate the old fork prefix",
+      );
+
+      // Unchanged adapter-defaulted effort (`adapterDefaults.reasoningEffort === true`):
+      // Turn 1 had omitted effort materialized by adapter to "medium"; Turn 2 omits effort on the same
+      // provider/model -> MUST preserve fork reuse with byte-identical tools and materialized "medium" effort.
+      const sessDefault = new GateTestSession("sess-route-default-effort", tmpDir);
+      sessDefault.headerSnapshot = {
+        config: {
+          provider: "provider-defaulted",
+          model: "model-defaulted",
+          reasoningEffort: "medium",
+        },
+        adapterDefaults: { reasoningEffort: true },
+        tools: allToolSchemas,
+      };
+      const agentDefault = makeAgent(host, sessDefault, {
+        provider: "provider-defaulted",
+        model: "model-defaulted",
+      });
+      await host.emitSerial("agent/created", { agent: agentDefault, source: "new" });
+      for await (const _ of host.llm.stream({
+        provider: "provider-defaulted",
+        model: "model-defaulted",
+        reasoningEffort: "medium",
+        messages: [makeHuman("u-def0", "init defaulted session")],
+        tools: allToolSchemas,
+        sessionId: sessDefault.id,
+      })) {
+        // capture Turn 1 main snapshot with adapter-materialized "medium"
+      }
+      const stepDefaultTurn2 = await host.runPreStep({
+        agent: agentDefault,
+        messages: [makeHuman("u-def1", "Check QuantumLedger quorum port 7701")],
+        turn: 2,
+        step: 1,
+        signal: new AbortController().signal,
+        modelSelection: {
+          provider: "provider-defaulted",
+          model: "model-defaulted",
+        },
+      });
+      assert.equal(stepDefaultTurn2.kind, "enter");
+      assert.equal(stepDefaultTurn2.messages.length, 2);
+      const gateCallDefaultTurn2 = host.llmCalls.at(-1)!;
+      assert.equal(gateCallDefaultTurn2.purpose, RECALL_GATE_PURPOSE);
+      assert.equal(gateCallDefaultTurn2.provider, "provider-defaulted");
+      assert.equal(gateCallDefaultTurn2.model, "model-defaulted");
+      assert.equal(gateCallDefaultTurn2.reasoningEffort, "medium");
+      assert.deepEqual(
+        gateCallDefaultTurn2.tools,
+        allToolSchemas,
+        "Unchanged adapter-defaulted selection must preserve fork_branch reuse with byte-identical tools",
+      );
+
+      // Mid-session model switch on Session A: `payload.modelSelection` supersedes Turn 1's snapshot
+      // and switches Recall Gate cleanly to the newly selected route (stateless, not forking old prefix).
+      const stepASwitched = await host.runPreStep({
+        agent: agentA,
+        messages: [makeHuman("u-a2", "Check QuantumLedger quorum port 7701")],
+        turn: 3,
+        step: 1,
+        signal: new AbortController().signal,
+        modelSelection: {
+          provider: "provider-gamma",
+          model: "model-gamma",
+          reasoningEffort: "medium",
+        },
+      });
+      assert.equal(stepASwitched.kind, "enter");
+      assert.equal(stepASwitched.messages.length, 2);
+      const gateCallASwitched = host.llmCalls.at(-1)!;
+      assert.equal(gateCallASwitched.purpose, RECALL_GATE_PURPOSE);
+      assert.equal(gateCallASwitched.provider, "provider-gamma");
+      assert.equal(gateCallASwitched.model, "model-gamma");
+      assert.equal(gateCallASwitched.reasoningEffort, "medium");
+      assert.deepEqual(
+        gateCallASwitched.tools,
+        [],
+        "Switched model must not fork-branch off the previous model's snapshot prefix",
+      );
     } finally {
       await adapter.dispose();
     }

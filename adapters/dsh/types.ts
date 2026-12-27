@@ -225,7 +225,7 @@ export interface DshToolRunContext {
 }
 
 export interface DshToolDefinition extends DshToolSchema {
-  readonly environment?: "bound" | "explicit" | "independent";
+  readonly host?: "bound" | "explicit" | "independent";
   readonly timeoutMs?: number;
   readonly output: DshToolOutputDefinition;
   isConcurrencySafe?(args: unknown): boolean;
@@ -240,8 +240,14 @@ export interface DshLlmCallConfig {
   readonly maxTokens?: number;
 }
 
+export interface DshLlmCallConfigAdapterDefaults {
+  readonly reasoningEffort?: true;
+  readonly maxTokens?: true;
+}
+
 export interface DshEpochHeader {
   readonly config: DshLlmCallConfig;
+  readonly adapterDefaults?: DshLlmCallConfigAdapterDefaults;
   readonly tools?: readonly DshToolSchema[];
 }
 
@@ -438,7 +444,7 @@ export interface DshLoggerLike {
 export interface DshFetchRouteDefinition {
   readonly path: string;
   readonly methods: readonly string[];
-  readonly requestBody?: "buffered" | "stream";
+  readonly requestBody?: "buffered" | "streaming";
   fetch(request: Request): Promise<Response> | Response;
 }
 

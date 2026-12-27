@@ -1116,7 +1116,7 @@ describe("DSH session_search isolated FTS5 tool", () => {
     try {
       const tool = host.registeredTools.get("session_search");
       assert.ok(tool, "session_search must be registered");
-      assert.equal(tool.environment, "independent");
+      assert.equal(tool.host, "independent");
       assert.equal(tool.timeoutMs, 15_000);
       assert.equal(tool.isConcurrencySafe?.({}), true);
 

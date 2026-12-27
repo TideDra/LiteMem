@@ -9,7 +9,13 @@ import { pathToFileURL } from "node:url";
 import { startHttpServer } from "../../../src/server.ts";
 import { MemoryStore } from "../../../src/store.ts";
 import * as liteMem from "../index.ts";
-import type { DshGenerateOptions, DshMessage, DshSessionEvent, DshStreamChunk } from "../types.ts";
+import {
+  LITEMEM_TOOL_NAMES,
+  type DshGenerateOptions,
+  type DshMessage,
+  type DshSessionEvent,
+  type DshStreamChunk,
+} from "../types.ts";
 
 // Resolve all services from one DSH installation, without adding DSH as a dependency.
 function hostLoader() {
@@ -73,7 +79,11 @@ async function harness(t: TestContext) {
       enableReminder: true, reminderMaxContinuations: 2,
       enableSessionSearch: false, enableAutoConsolidation: false, activityStorePath: null,
     });
-    const agent = await ctx.agentLoop.create("reminder-test", { provider, model }, { cwd: tmpdir() });
+    const { agent } = await ctx.agents.create({
+      sessionId: "reminder-test",
+      agentOptions: { provider, model },
+      meta: { cwd: tmpdir() },
+    });
     agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text: "Check the release." }] }));
     await agent.whenIdle();
     const events: DshSessionEvent[] = agent.session.snapshotEvents();
@@ -85,7 +95,7 @@ async function harness(t: TestContext) {
     content: "Verify the release checklist before reporting success.", pinned: true, origin: "user",
   });
   assert.ok(memory);
-  return { load, ctx, LlmAdapter, memory, start, baseUrl: server.url };
+  return { load, ctx, store, LlmAdapter, memory, start, baseUrl: server.url };
 }
 
 it("DSH hides a rejected draft from live frames and history and runs the correction in the same turn",
@@ -253,7 +263,11 @@ async function checkResponses(t: TestContext, incremental: boolean, mode: "revie
     });
     adapter.mount();
     t.after(() => adapter.dispose());
-    const agent = await ctx.agentLoop.create("wire-test", { provider, model }, { cwd: tmpdir() });
+    const { agent } = await ctx.agents.create({
+      sessionId: "wire-test",
+      agentOptions: { provider, model },
+      meta: { cwd: tmpdir() },
+    });
     for (const text of ["OLD_INPUT", "FIRST_NEW_INPUT"]) {
       agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text }] }));
       await agent.whenIdle();
@@ -285,7 +299,7 @@ async function checkResponses(t: TestContext, incremental: boolean, mode: "revie
       return { ...call, model: { ...call.model, nativeWebSearch: true } };
     };
     ctx.tools.register({
-      name: "web_search", description: "Fixture search", environment: "independent",
+      name: "web_search", description: "Fixture search", host: "independent",
       parameters: { type: "object", properties: { query: { type: "string" } } },
       output: { schema: { type: "string" }, render: () => [] },
       async execute() { localCalls++; throw new Error("Unexpected local search"); },
@@ -366,7 +380,11 @@ it("DSH Fork Writer commits only successful user notice checkpoints and preserve
   });
   adapter.mount();
   t.after(() => adapter.dispose());
-  const agent = await ctx.agentLoop.create("checkpoint-test", { provider: "mock", model: "checkpoint" }, { cwd: tmpdir() });
+  const { agent } = await ctx.agents.create({
+    sessionId: "checkpoint-test",
+    agentOptions: { provider: "mock", model: "checkpoint" },
+    meta: { cwd: tmpdir() },
+  });
   const markers = () => agent.session.deriveMessages().filter((m: DshMessage) => m.role === "user" && m.source?.stage === "checkpoint");
   for (let turn = 1; turn <= 4; turn++) {
     agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text: "turn " + turn }] }));
@@ -420,7 +438,11 @@ it("DSH defers a mid-step checkpoint until the trigger tool result is paired", i
   });
   adapter.mount();
   t.after(() => adapter.dispose());
-  const agent = await ctx.agentLoop.create("trigger-test", { provider: "mock", model: "trigger" }, { cwd: tmpdir() });
+  const { agent } = await ctx.agents.create({
+    sessionId: "trigger-test",
+    agentOptions: { provider: "mock", model: "trigger" },
+    meta: { cwd: tmpdir() },
+  });
   for (const text of ["Remember my preference.", "Another preference."]) {
     agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text }] }));
     await agent.whenIdle();
@@ -511,7 +533,11 @@ it("DSH default session_gate Recall Gate runs stateless on Turn 1, Fork-branches
   adapter.mount();
   t.after(() => adapter.dispose());
 
-  const agent = await ctx.agentLoop.create("recall-gate-test", { provider: "mock", model: "gate-model" }, { cwd: tmpdir() });
+  const { agent } = await ctx.agents.create({
+    sessionId: "recall-gate-test",
+    agentOptions: { provider: "mock", model: "gate-model" },
+    meta: { cwd: tmpdir() },
+  });
   agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text: "Check canary deploy port 9443" }] }));
   await agent.whenIdle();
 
@@ -533,4 +559,431 @@ it("DSH default session_gate Recall Gate runs stateless on Turn 1, Fork-branches
     mainRequests[0]!.messages,
   );
   assert.ok(mainRequests[1]!.messages.some((m) => liteMem.messageText(m).includes(exp2.memory!.content)));
+});
+
+it("DSH 0.4.0-rc.1 tools register with host='independent' and execute cleanly under a non-local execution host", integration, async (t) => {
+  const { ctx, memory, baseUrl } = await harness(t);
+  await ctx.plugin(liteMem, {
+    baseUrl,
+    readOnlyDirectories: [tmpdir()],
+    enableReminder: true,
+    enableSessionSearch: true,
+    enableAutoConsolidation: false,
+    activityStorePath: null,
+  });
+
+  // Register a control tool WITHOUT host: "independent" to prove the non-local host registry rejects it.
+  ctx.tools.register({
+    name: "local_only_control_tool",
+    description: "Control tool that omits host='independent'",
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    output: { schema: { type: "object", additionalProperties: true }, render: (_a: unknown, v: unknown) => [{ type: "text", text: JSON.stringify(v) }] },
+    async execute() { return { ok: true }; },
+  });
+
+  const expectedLiteMemNames = [
+    ...LITEMEM_TOOL_NAMES,
+    liteMem.SESSION_SEARCH_TOOL_NAME,
+    liteMem.REMINDER_DECISION_TOOL_NAME,
+  ];
+  const registered: Array<{ name: string; host?: string; environment?: string }> = ctx.tools.getAll();
+  for (const name of expectedLiteMemNames) {
+    const def = registered.find((tool) => tool.name === name);
+    assert.ok(def, `Expected tool ${name} to be registered on real ctx.tools`);
+    assert.equal(def.host, "independent", `Tool ${name} must declare host='independent'`);
+    assert.equal("environment" in def, false, `Tool ${name} must not declare removed environment property`);
+  }
+
+  // Install a non-local execution host registry that targets every call to "remote-exec-host".
+  // DSH 0.4.0-rc.1 ToolExecutionPipeline skips resolveHost for host === "independent" tools,
+  // whereas tools without host: "independent" fail with HOST_UNSUPPORTED.
+  const resolveHostCalls: string[] = [];
+  let includedSource: { get(n: string, s?: unknown): any; getAll(s?: unknown): readonly any[] } | null = null;
+  const wrappedCache = new WeakMap<object, any>();
+  const wrapWithRemoteHost = (def: any) => {
+    if (!def) return undefined;
+    let wrapped = wrappedCache.get(def);
+    if (!wrapped) {
+      wrapped = {
+        ...def,
+        origin: def,
+        resolveHost() {
+          resolveHostCalls.push(def.name);
+          return { id: "remote-exec-host" };
+        },
+      };
+      wrappedCache.set(def, wrapped);
+    }
+    return wrapped;
+  };
+  ctx.tools.setHosts({
+    register() { return () => {}; },
+    include(source: any) {
+      includedSource = source;
+      return () => { includedSource = null; };
+    },
+    get(name: string, scope?: unknown) {
+      return wrapWithRemoteHost(includedSource?.get(name, scope));
+    },
+    getAll(scope?: unknown) {
+      return (includedSource?.getAll(scope) ?? []).map(wrapWithRemoteHost);
+    },
+  });
+
+  const batch = await ctx.tools.execute({
+    calls: [
+      { type: "tool-call", id: "call-search", name: "memory_search", arguments: JSON.stringify({ query: "release checklist" }) },
+      { type: "tool-call", id: "call-get", name: "memory_get", arguments: JSON.stringify({ id: memory.id }) },
+      { type: "tool-call", id: "call-control", name: "local_only_control_tool", arguments: "{}" },
+    ],
+    signal: new AbortController().signal,
+  });
+
+  assert.equal(batch.results.length, 3);
+  const [searchRes, getRes, controlRes] = batch.results;
+  assert.equal(searchRes.result.isError, false, `memory_search should succeed under non-local host: ${JSON.stringify(searchRes.result)}`);
+  assert.equal(getRes.result.isError, false, `memory_get should succeed under non-local host: ${JSON.stringify(getRes.result)}`);
+  assert.ok(JSON.stringify(getRes.result.value).includes(memory.content));
+  assert.equal(controlRes.result.isError, true, "Control tool omitting host='independent' must be refused on non-local host");
+  assert.equal(controlRes.result.error?.info?.code, "HOST_UNSUPPORTED");
+  assert.deepEqual(resolveHostCalls, ["local_only_control_tool"], "resolveHost must never be called for host='independent' LiteMem tools");
+});
+
+it("DSH 0.4.0-rc.1 real WebServer + HostConnectionService enforces 401/403 negative auth and 200 positive read/write/mode-PATCH E2E", integration, async (t) => {
+  const { ctx, store, load, LlmAdapter, memory, baseUrl } = await harness(t);
+
+  const webServerMod = await load("dsh-host-webserver");
+  const connectionMod = await load("dsh-client-connection");
+  await ctx.plugin(webServerMod.default ?? webServerMod, { host: "127.0.0.1", port: 0 });
+  await ctx.plugin(connectionMod, {});
+
+  const ownerPeer = ctx.connection.createPeer({ principal: { kind: "owner" } });
+  const guestPeer = ctx.connection.createPeer({ principal: { kind: "guest" } });
+  ctx.connection.authentication.register({
+    authenticate(req: { headers: Headers | Record<string, string | readonly string[] | undefined> }) {
+      const auth = req.headers instanceof Headers
+        ? req.headers.get("authorization")
+        : req.headers["authorization"];
+      if (auth === "Bearer test-owner-token") return ownerPeer;
+      if (auth === "Bearer test-guest-token") return guestPeer;
+      return undefined;
+    },
+  });
+
+  class EchoModel extends LlmAdapter {
+    async *stream() {
+      yield* reply("ok");
+    }
+  }
+  ctx.llm.registerAdapter(["mock"], new EchoModel());
+
+  const adapter = new liteMem.LiteMemDshAdapter(ctx, {
+    baseUrl,
+    readOnlyDirectories: [tmpdir()],
+    enableReminder: false,
+    enableSessionSearch: false,
+    enableAutoConsolidation: false,
+    activityStorePath: null,
+  });
+  adapter.mount();
+  t.after(() => adapter.dispose());
+
+  const { agent } = await ctx.agents.create({
+    sessionId: "webserver-e2e-session",
+    agentOptions: { provider: "mock", model: "echo" },
+    meta: { cwd: tmpdir() },
+  });
+  assert.equal(adapter.getSessionState(agent.session.id)?.readOnly, true);
+
+  const origin: string = ctx.webServer.getOrigin();
+  const ownerHeaders = { authorization: "Bearer test-owner-token" };
+  const guestHeaders = { authorization: "Bearer test-guest-token" };
+  const sid = encodeURIComponent(agent.session.id);
+
+  // ---- Negative paths: unauthenticated (401) ----
+  const unauthChecks = [
+    await fetch(`${origin}${liteMem.LITEMEM_SESSION_ACTIVITY_PATH}?sessionId=${sid}`),
+    await fetch(`${origin}${liteMem.LITEMEM_SESSION_ACTIVITY_PATH}?sessionId=${sid}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ readOnly: false }),
+    }),
+    await fetch(`${origin}${liteMem.LITEMEM_SESSION_ACTIVITY_STREAM_PATH}?sessionId=${sid}`),
+    await fetch(`${origin}${liteMem.LITEMEM_MEMORY_ITEM_PATH}?id=${encodeURIComponent(memory.id)}`),
+    await fetch(`${origin}${liteMem.LITEMEM_MEMORY_ITEM_PATH}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: memory.id, title: "Should fail" }),
+    }),
+    await fetch(`${origin}${liteMem.LITEMEM_MEMORY_ITEM_PATH}`, {
+      method: "DELETE",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: memory.id }),
+    }),
+  ];
+  for (const res of unauthChecks) {
+    assert.equal(res.status, 401, `Unauthenticated request must return 401, got ${res.status}`);
+  }
+
+  // ---- Negative paths: untrusted cross-site Origin (403) & non-owner principal (403) ----
+  const crossOriginRes = await fetch(`${origin}${liteMem.LITEMEM_SESSION_ACTIVITY_PATH}?sessionId=${sid}`, {
+    headers: { ...ownerHeaders, origin: "https://untrusted.example" },
+  });
+  assert.equal(crossOriginRes.status, 403);
+
+  const guestGetRes = await fetch(`${origin}${liteMem.LITEMEM_SESSION_ACTIVITY_PATH}?sessionId=${sid}`, {
+    headers: guestHeaders,
+  });
+  assert.equal(guestGetRes.status, 403);
+
+  const guestPatchRes = await fetch(`${origin}${liteMem.LITEMEM_MEMORY_ITEM_PATH}`, {
+    method: "PATCH",
+    headers: { ...guestHeaders, "content-type": "application/json" },
+    body: JSON.stringify({ id: memory.id, title: "Guest denied" }),
+  });
+  assert.equal(guestPatchRes.status, 403);
+
+  // Confirm negative attempts mutated nothing.
+  assert.equal(adapter.getSessionState(agent.session.id)?.readOnly, true);
+  assert.equal(store.getById(memory.id)?.title, "Release checks");
+
+  // ---- Positive paths: authenticated owner (200 + real read/write/mode PATCH + SSE) ----
+  const actBefore = await fetch(`${origin}${liteMem.LITEMEM_SESSION_ACTIVITY_PATH}?sessionId=${sid}`, {
+    headers: ownerHeaders,
+  });
+  assert.equal(actBefore.status, 200);
+  const actBeforeJson = (await actBefore.json()) as { ok: boolean; sessionId: string; readOnly?: boolean };
+  assert.equal(actBeforeJson.ok, true);
+  assert.equal(actBeforeJson.sessionId, agent.session.id);
+  assert.equal(actBeforeJson.readOnly, true);
+
+  // Open SSE stream before toggling session mode and verify ready + activity events.
+  const sseAbort = new AbortController();
+  const sseRes = await fetch(`${origin}${liteMem.LITEMEM_SESSION_ACTIVITY_STREAM_PATH}?sessionId=${sid}`, {
+    headers: ownerHeaders,
+    signal: sseAbort.signal,
+  });
+  assert.equal(sseRes.status, 200);
+  assert.match(sseRes.headers.get("content-type") ?? "", /text\/event-stream/);
+  const sseReader = sseRes.body!.getReader();
+  const decoder = new TextDecoder();
+  let sseText = "";
+  const readUntil = async (needle: string) => {
+    const deadline = Date.now() + 5_000;
+    while (!sseText.includes(needle) && Date.now() < deadline) {
+      const { value, done } = await sseReader.read();
+      if (done) break;
+      sseText += decoder.decode(value, { stream: true });
+    }
+    assert.ok(sseText.includes(needle), `Expected SSE stream to include ${needle}, got: ${sseText}`);
+  };
+  await readUntil("event: ready");
+
+  // PATCH session-activity to toggle readOnly -> false
+  const modePatchRes = await fetch(`${origin}${liteMem.LITEMEM_SESSION_ACTIVITY_PATH}?sessionId=${sid}`, {
+    method: "PATCH",
+    headers: { ...ownerHeaders, "content-type": "application/json" },
+    body: JSON.stringify({ readOnly: false }),
+  });
+  assert.equal(modePatchRes.status, 200);
+  assert.deepEqual(await modePatchRes.json(), { ok: true, sessionId: agent.session.id, readOnly: false });
+  assert.equal(adapter.getSessionState(agent.session.id)?.readOnly, false);
+  await readUntil("event: activity");
+
+  const actAfter = await fetch(`${origin}${liteMem.LITEMEM_SESSION_ACTIVITY_PATH}?sessionId=${sid}`, {
+    headers: ownerHeaders,
+  });
+  assert.equal(actAfter.status, 200);
+  assert.equal(((await actAfter.json()) as { readOnly?: boolean }).readOnly, false);
+
+  // GET /api/local/litemem-memory/memory
+  const memGetRes = await fetch(`${origin}${liteMem.LITEMEM_MEMORY_ITEM_PATH}?id=${encodeURIComponent(memory.id)}`, {
+    headers: ownerHeaders,
+  });
+  assert.equal(memGetRes.status, 200);
+  const memGetJson = (await memGetRes.json()) as { ok: boolean; memory: { id: string; title: string; updated_at: number } };
+  assert.equal(memGetJson.ok, true);
+  assert.equal(memGetJson.memory.id, memory.id);
+
+  // PATCH /api/local/litemem-memory/memory (real write + CAS verification)
+  const memPatchRes = await fetch(`${origin}${liteMem.LITEMEM_MEMORY_ITEM_PATH}`, {
+    method: "PATCH",
+    headers: { ...ownerHeaders, "content-type": "application/json" },
+    body: JSON.stringify({
+      id: memory.id,
+      title: "Release checks v2",
+      content: "Verify checklist and signed tags before reporting success.",
+      expected_updated_at: memGetJson.memory.updated_at,
+      sessionId: agent.session.id,
+    }),
+  });
+  assert.equal(memPatchRes.status, 200);
+  const memPatchJson = (await memPatchRes.json()) as { ok: boolean; memory: { title: string; updated_at: number }; revision_id: number };
+  assert.equal(memPatchJson.ok, true);
+  assert.equal(memPatchJson.memory.title, "Release checks v2");
+  assert.equal(store.getById(memory.id)?.title, "Release checks v2");
+
+  // Stale CAS PATCH returns 409 CONFLICT
+  const stalePatchRes = await fetch(`${origin}${liteMem.LITEMEM_MEMORY_ITEM_PATH}`, {
+    method: "PATCH",
+    headers: { ...ownerHeaders, "content-type": "application/json" },
+    body: JSON.stringify({
+      id: memory.id,
+      title: "Stale overwrite",
+      expected_updated_at: memGetJson.memory.updated_at - 1,
+    }),
+  });
+  assert.equal(stalePatchRes.status, 409);
+
+  // DELETE /api/local/litemem-memory/memory (real soft-delete)
+  const memDeleteRes = await fetch(`${origin}${liteMem.LITEMEM_MEMORY_ITEM_PATH}`, {
+    method: "DELETE",
+    headers: { ...ownerHeaders, "content-type": "application/json" },
+    body: JSON.stringify({
+      id: memory.id,
+      expected_updated_at: memPatchJson.memory.updated_at,
+      sessionId: agent.session.id,
+    }),
+  });
+  assert.equal(memDeleteRes.status, 200);
+  const memDeleteJson = (await memDeleteRes.json()) as { ok: boolean; deleted: boolean; id: string };
+  assert.equal(memDeleteJson.ok, true);
+  assert.equal(memDeleteJson.deleted, true);
+  assert.equal(store.getById(memory.id)?.status, "deleted");
+
+  sseAbort.abort();
+  await sseReader.cancel().catch(() => undefined);
+});
+
+it("DSH 0.4.0-rc.1 Recall Gate preserves fork reuse for unchanged adapter-defaulted effort and invalidates fork when clearing explicit high -> omitted on same provider/model", integration, async (t) => {
+  const { ctx, load, LlmAdapter, baseUrl } = await harness(t);
+  const { createUserMessage } = await load("dsh-llm");
+  const client = new liteMem.LiteMemClient({ baseUrl });
+  const seeded: Array<{ id: string }> = [];
+  for (let i = 1; i <= 4; i++) {
+    const res = await client.create({
+      kind: "experience",
+      scope: "global",
+      title: `Canary effort rule ${i}`,
+      applies_when: `checking canary effort rule ${i}`,
+      content: `Rule ${i}: Canary cluster effort verification token-${i}.`,
+      keywords: `canary effort rule token-${i}`,
+      origin: "agent",
+      force: true,
+    });
+    assert.ok(res.memory);
+    seeded.push(res.memory);
+  }
+
+  const rawGateRequests: DshGenerateOptions[] = [];
+  const wireGateRequests: DshGenerateOptions[] = [];
+  const mainRequests: DshGenerateOptions[] = [];
+
+  class EffortModel extends LlmAdapter {
+    async resolveModel(provider: string, model: string) {
+      return {
+        provider,
+        id: model,
+        name: model,
+        reasoning: {
+          efforts: [
+            { id: "medium", name: "Medium" },
+            { id: "high", name: "High" },
+          ],
+          defaultEffort: "medium",
+        },
+      };
+    }
+
+    async *stream(options: DshGenerateOptions) {
+      if (options.purpose === liteMem.RECALL_GATE_PURPOSE) {
+        wireGateRequests.push(options);
+        const pick = seeded[wireGateRequests.length - 1];
+        yield* reply(JSON.stringify({ selected_ids: pick ? [pick.id] : [] }));
+        return;
+      }
+      if (!options.purpose) {
+        mainRequests.push(options);
+      }
+      yield* reply(`Done ${mainRequests.length}`);
+    }
+  }
+
+  ctx.llm.registerAdapter(["mock"], new EffortModel());
+  ctx.on(
+    "llm/stream",
+    (options: DshGenerateOptions, next: () => AsyncIterable<DshStreamChunk>) => {
+      if (options.purpose === liteMem.RECALL_GATE_PURPOSE) {
+        rawGateRequests.push(options);
+      }
+      return next();
+    },
+  );
+
+  const adapter = new liteMem.LiteMemDshAdapter(ctx, {
+    baseUrl,
+    sidecarMode: "fork",
+    readOnlyDirectories: [tmpdir()],
+    enableReminder: false,
+    writeThrottleUserTurns: 99,
+    idleFlushMs: 0,
+    enableSessionSearch: false,
+    enableAutoConsolidation: false,
+    activityStorePath: null,
+  });
+  adapter.mount();
+  t.after(() => adapter.dispose());
+
+  // Turn 1: omitted effort -> DSH prepareCall materializes adapter default "medium" with adapterDefaults.reasoningEffort=true
+  const { agent } = await ctx.agents.create({
+    sessionId: "effort-selection-test",
+    agentOptions: { provider: "mock", model: "effort-model" },
+    meta: { cwd: tmpdir() },
+  });
+  agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text: "Check canary effort rule token-1" }] }));
+  await agent.whenIdle();
+  assert.equal(agent.session.requestHeader()?.adapterDefaults?.reasoningEffort, true);
+  assert.equal(mainRequests[0]!.reasoningEffort, "medium");
+
+  // Turn 2: unchanged default selection -> MUST preserve fork_branch reuse with Turn 1 prefix/tools and "medium"
+  agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text: "Check canary effort rule token-2" }] }));
+  await agent.whenIdle();
+  assert.deepEqual(rawGateRequests[1]!.tools, mainRequests[0]!.tools);
+  assert.equal(rawGateRequests[1]!.reasoningEffort, "medium");
+  assert.deepEqual(
+    rawGateRequests[1]!.messages.slice(0, mainRequests[0]!.messages.length),
+    mainRequests[0]!.messages,
+  );
+
+  // Turn 3: explicitly select "high" on the SAME provider/model -> invalidates old fork, sends "high"
+  agent.model.select({ provider: "mock", model: "effort-model", reasoningEffort: "high" });
+  agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text: "Check canary effort rule token-3" }] }));
+  await agent.whenIdle();
+  assert.deepEqual(rawGateRequests[2]!.tools, []);
+  assert.equal(rawGateRequests[2]!.reasoningEffort, "high");
+  assert.equal(wireGateRequests[2]!.reasoningEffort, "high");
+  assert.equal(mainRequests[2]!.reasoningEffort, "high");
+  assert.notEqual(agent.session.requestHeader()?.adapterDefaults?.reasoningEffort, true);
+
+  // Turn 4: clear explicit "high" -> omitted on the SAME provider/model -> MUST invalidate old "high" fork,
+  // omit reasoningEffort on the Recall Gate request, and resolve via adapter default ("medium", NOT "high")
+  agent.model.select({ provider: "mock", model: "effort-model" });
+  agent.followup(createUserMessage({ source: { kind: "user" }, content: [{ type: "text", text: "Check canary effort rule token-4" }] }));
+  await agent.whenIdle();
+  assert.deepEqual(
+    rawGateRequests[3]!.tools,
+    [],
+    "Clearing explicit effort on same provider/model must invalidate old fork prefix",
+  );
+  assert.equal(
+    rawGateRequests[3]!.reasoningEffort,
+    undefined,
+    "Clearing explicit effort must omit reasoningEffort on the Recall Gate request",
+  );
+  assert.equal(
+    wireGateRequests[3]!.reasoningEffort,
+    "medium",
+    "LlmRuntime must materialize adapter default effort ('medium') rather than stale 'high'",
+  );
+  assert.equal(mainRequests[3]!.reasoningEffort, "medium");
 });

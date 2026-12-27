@@ -14,11 +14,30 @@ import {
   MANAGER_CONSOLIDATOR_RUN_PATH,
   MANAGER_DOCTOR_COOLDOWNS_PATH,
   MANAGER_DOCTOR_PATH,
+  MANAGER_HEALTH_PATH,
   MANAGER_MEMORIES_PATH,
+  MANAGER_MEMORY_PATH,
+  MANAGER_MEMORY_RESTORE_PATH,
+  MANAGER_REVISIONS_PATH,
   MANAGER_REVISIONS_RECENT_PATH,
+  MANAGER_SEARCH_PATH,
 } from "../index.ts";
 
 const MANAGER_DIR = path.resolve(import.meta.dirname, "..");
+
+function assertDshVersionAtLeast040(version: unknown): string {
+  assert.equal(typeof version, "string", "Installed DSH package.json version must be a string");
+  const trimmed = (version as string).trim();
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/u.exec(trimmed);
+  assert.ok(match, `Installed DSH version must be a valid semver string, got: ${JSON.stringify(version)}`);
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  assert.ok(
+    major > 0 || minor >= 4,
+    `Installed DSH version must be >=0.4.0, got: ${trimmed}`,
+  );
+  return trimmed;
+}
 
 function resolveInstalledDshRoot(): string | null {
   const candidates: string[] = [];
@@ -185,20 +204,31 @@ function findNodeByTestId(node: any, testId: string): any | null {
   return null;
 }
 
-describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive + negative) & client.js render smoke", () => {
-  it("runs real Context + WebServer + HostConnectionService + manager plugin with 401/403 negative gates, 200 owner positive data, and live client.js smoke render", {
+describe("@local/dsh-litemem-manager: real DSH 0.4.0-rc.1 Host E2E (positive + negative) & client.js render smoke", () => {
+  it("runs real Context + WebServer + HostConnectionService + manager plugin with 401/403 negative gates, 200 owner positive CRUD/search/restore/revisions/doctor/cooldowns/consolidator flows, and live client.js React 19 render smoke", {
     skip: process.env.LITEMEM_TEST_REAL_DSH !== "1" && "Opt in with npm run test:integration",
   }, async () => {
     const dshRoot = resolveInstalledDshRoot();
     assert.ok(
       dshRoot,
-      "Installed DSH 0.2.3-alpha.4 packages must exist on this host (failed unexpectedly instead of silently skipping)",
+      "Installed DSH >=0.4.0 packages must exist on this host (failed unexpectedly instead of silently skipping)",
     );
 
     const dshPkg = JSON.parse(fs.readFileSync(path.join(dshRoot, "package.json"), "utf8"));
-    assert.equal(dshPkg.version, "0.2.3-alpha.4");
+    const installedDshVersion = assertDshVersionAtLeast040(dshPkg.version);
 
     const nm = path.join(dshRoot, "node_modules", "@deepseek-ai");
+    const appBootPath = path.join(nm, "dsh-app-boot", "lib", "index.js");
+    assert.ok(fs.existsSync(appBootPath), "Installed @deepseek-ai/dsh-app-boot must exist");
+    const appBootMod = await import(pathToFileURL(appBootPath).href);
+    const managerPkg = JSON.parse(fs.readFileSync(path.join(MANAGER_DIR, "package.json"), "utf8"));
+    const compatIssue = appBootMod.evaluatePluginCompatibility(managerPkg, {}, installedDshVersion);
+    assert.equal(
+      compatIssue,
+      undefined,
+      `Manager package.json engines.dsh must satisfy installed DSH ${installedDshVersion}, got: ${JSON.stringify(compatIssue)}`,
+    );
+
     const { Context } = await import(pathToFileURL(path.join(nm, "cordis", "lib", "index.js")).href);
     const webServerMod = await import(
       pathToFileURL(path.join(nm, "dsh-host-webserver", "lib", "index.js")).href
@@ -312,7 +342,7 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       "utf8",
     );
 
-    // 2. Spin up REAL DSH 0.2.3-alpha.4 Cordis Context + WebServer + HostConnectionService + manager plugin
+    // 2. Spin up REAL DSH 0.4.0-rc.1 Cordis Context + WebServer + HostConnectionService + manager plugin
     const ctx = new Context();
     const OWNER_TOKEN = "dsh-e2e-owner-secret";
     const GUEST_TOKEN = "dsh-e2e-guest-secret";
@@ -335,18 +365,21 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       // Wait briefly for Cordis injections & WebServer port binding
       const deadline = Date.now() + 5_000;
       while (
-        (!ctx.webServer?.port || !ctx["connection.authentication"]) &&
+        (!ctx.webServer?.port || !ctx["connection:authentication"]) &&
         Date.now() < deadline
       ) {
         await new Promise((r) => setTimeout(r, 20));
       }
       assert.ok(ctx.webServer?.port, "Real DSH WebServer must bind an ephemeral loopback port");
-      assert.ok(ctx["connection.authentication"], "Real ConnectionAuthentication service must be active");
+      assert.ok(
+        ctx["connection:authentication"],
+        "Real ConnectionAuthentication (connection:authentication) service must be active",
+      );
 
       ownerPeer = new Peer(ctx, { principal: { kind: "owner" } });
       guestPeer = new Peer(ctx, { principal: { kind: "guest", id: "guest-1" } });
 
-      ctx["connection.authentication"].register({
+      ctx["connection:authentication"].register({
         authenticate(req: any) {
           const auth = readHeader(req.headers, "authorization");
           if (auth === `Bearer ${OWNER_TOKEN}`) return ownerPeer;
@@ -358,10 +391,32 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       const origin = ctx.webServer.getOrigin();
 
       // -----------------------------------------------------------------------
-      // NEGATIVE PATHS (real DSH 0.2.3-alpha.4 WebServer + HostConnectionService)
+      // NEGATIVE PATHS (real DSH 0.4.0-rc.1 WebServer + HostConnectionService)
       // -----------------------------------------------------------------------
 
       // N1: Unauthenticated requests -> 401
+      const unauthHealth = await fetch(`${origin}${MANAGER_HEALTH_PATH}`);
+      assert.equal(unauthHealth.status, 401, "Unauthenticated /health must return 401");
+
+      const unauthMemories = await fetch(`${origin}${MANAGER_MEMORIES_PATH}`);
+      assert.equal(unauthMemories.status, 401, "Unauthenticated GET /memories must return 401");
+
+      const unauthSearch = await fetch(`${origin}${MANAGER_SEARCH_PATH}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ query: "e2e" }),
+      });
+      assert.equal(unauthSearch.status, 401, "Unauthenticated POST /search must return 401");
+
+      const unauthRestore = await fetch(`${origin}${MANAGER_MEMORY_RESTORE_PATH}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: consMem.id }),
+      });
+      assert.equal(unauthRestore.status, 401, "Unauthenticated POST /memory/restore must return 401");
+
+      const unauthDoctor = await fetch(`${origin}${MANAGER_DOCTOR_PATH}`);
+      assert.equal(unauthDoctor.status, 401, "Unauthenticated /doctor must return 401");
       const unauthRev = await fetch(`${origin}${MANAGER_REVISIONS_RECENT_PATH}`);
       assert.equal(unauthRev.status, 401, "Unauthenticated /revisions/recent must return 401");
 
@@ -400,6 +455,21 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       );
 
       // N2: Non-owner (guest) principal -> 403
+      const guestMemories = await fetch(`${origin}${MANAGER_MEMORIES_PATH}`, {
+        headers: { authorization: `Bearer ${GUEST_TOKEN}` },
+      });
+      assert.equal(guestMemories.status, 403, "Guest GET /memories must return 403");
+
+      const guestSearch = await fetch(`${origin}${MANAGER_SEARCH_PATH}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${GUEST_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ query: "e2e" }),
+      });
+      assert.equal(guestSearch.status, 403, "Guest POST /search must return 403");
+
       const guestRev = await fetch(`${origin}${MANAGER_REVISIONS_RECENT_PATH}`, {
         headers: { authorization: `Bearer ${GUEST_TOKEN}` },
       });
@@ -502,17 +572,29 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       );
 
       // -----------------------------------------------------------------------
-      // POSITIVE PATHS (authenticated owner through real DSH 0.2.3-alpha.4 stack)
+      // POSITIVE PATHS (authenticated owner through real DSH 0.4.0-rc.1 stack)
       // -----------------------------------------------------------------------
+
+      const ownerSameOriginHeaders = {
+        authorization: `Bearer ${OWNER_TOKEN}`,
+        origin,
+        "sec-fetch-site": "same-origin",
+      };
+
+      // P0: Owner GET /health -> 200
+      const healthRes = await fetch(`${origin}${MANAGER_HEALTH_PATH}`, {
+        headers: ownerSameOriginHeaders,
+      });
+      assert.equal(healthRes.status, 200);
+      const healthJson: any = await healthRes.json();
+      assert.equal(healthJson.status, "ok");
 
       // P1: Owner manual write omits source_session -> stamped "web-manager" in SQLite
       const createRes = await fetch(`${origin}${MANAGER_MEMORIES_PATH}`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${OWNER_TOKEN}`,
+          ...ownerSameOriginHeaders,
           "content-type": "application/json",
-          origin,
-          "sec-fetch-site": "same-origin",
         },
         body: JSON.stringify({
           kind: "preference",
@@ -527,6 +609,7 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       const createdJson: any = await createRes.json();
       assert.equal(createdJson.status, "created");
       assert.equal(createdJson.memory.source_session, "web-manager");
+      const createdId: string = createdJson.memory.id;
 
       // P2: Owner GET /revisions/recent returns REAL recent writes from SQLite
       const recentRes = await fetch(`${origin}${MANAGER_REVISIONS_RECENT_PATH}`, {
@@ -571,6 +654,93 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       assert.equal(recentConsJson.total, 1);
       assert.equal(recentConsJson.items[0].source_session, "litemem-consolidator-2026-04-12");
       assert.equal(recentConsJson.items[0].memory_title, "Real E2E Consolidated Experience");
+
+      // P2b: Full authenticated owner CRUD + search + revisions + delete + restore through REAL DSH WebServer
+      const listRes = await fetch(`${origin}${MANAGER_MEMORIES_PATH}?status=active`, {
+        headers: ownerSameOriginHeaders,
+      });
+      assert.equal(listRes.status, 200);
+      const listJson: any = await listRes.json();
+      assert.equal(listJson.total, 3);
+      assert.ok(listJson.memories.some((m: any) => m.id === createdId));
+
+      const getOneRes = await fetch(
+        `${origin}${MANAGER_MEMORY_PATH}?id=${encodeURIComponent(createdId)}`,
+        { headers: ownerSameOriginHeaders },
+      );
+      assert.equal(getOneRes.status, 200);
+      const getOneJson: any = await getOneRes.json();
+      assert.equal(getOneJson.memory.id, createdId);
+      assert.equal(getOneJson.memory.title, "Real E2E Manual Preference");
+
+      const patchRes = await fetch(
+        `${origin}${MANAGER_MEMORY_PATH}?id=${encodeURIComponent(createdId)}`,
+        {
+          method: "PATCH",
+          headers: { ...ownerSameOriginHeaders, "content-type": "application/json" },
+          body: JSON.stringify({
+            content: "Updated via authenticated owner PATCH through real DSH 0.4.0-rc.1 WebServer.",
+            reason: "e2e manual update",
+            expected_updated_at: getOneJson.memory.updated_at,
+          }),
+        },
+      );
+      assert.equal(patchRes.status, 200);
+      const patchJson: any = await patchRes.json();
+      assert.equal(patchJson.status, "updated");
+      assert.equal(patchJson.memory.source_session, "web-manager");
+
+      const searchRes = await fetch(`${origin}${MANAGER_SEARCH_PATH}`, {
+        method: "POST",
+        headers: { ...ownerSameOriginHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ query: "Manual Preference PATCH", scope: "global", limit: 5 }),
+      });
+      assert.equal(searchRes.status, 200);
+      const searchJson: any = await searchRes.json();
+      assert.ok(
+        Array.isArray(searchJson.results) &&
+          searchJson.results.some((r: any) => r.memory?.id === createdId),
+        "POST /search must locate updated memory through real DSH WebServer",
+      );
+
+      const memRevsRes = await fetch(
+        `${origin}${MANAGER_REVISIONS_PATH}?memoryId=${encodeURIComponent(createdId)}`,
+        { headers: ownerSameOriginHeaders },
+      );
+      assert.equal(memRevsRes.status, 200);
+      const memRevsJson: any = await memRevsRes.json();
+      assert.ok(
+        Array.isArray(memRevsJson.items) && memRevsJson.items.length >= 2,
+        "GET /revisions must return create and update revisions",
+      );
+
+      const delMemRes = await fetch(
+        `${origin}${MANAGER_MEMORY_PATH}?id=${encodeURIComponent(createdId)}`,
+        {
+          method: "DELETE",
+          headers: { ...ownerSameOriginHeaders, "content-type": "application/json" },
+          body: JSON.stringify({
+            reason: "e2e soft delete",
+            expected_updated_at: patchJson.memory.updated_at,
+          }),
+        },
+      );
+      assert.equal(delMemRes.status, 200);
+      const delMemJson: any = await delMemRes.json();
+      assert.equal(delMemJson.status, "deleted");
+
+      const restoreRes = await fetch(`${origin}${MANAGER_MEMORY_RESTORE_PATH}`, {
+        method: "POST",
+        headers: { ...ownerSameOriginHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          id: createdId,
+          reason: "e2e restore",
+        }),
+      });
+      assert.equal(restoreRes.status, 200);
+      const restoreJson: any = await restoreRes.json();
+      assert.equal(restoreJson.status, "restored");
+      assert.equal(restoreJson.memory.status, "active");
 
       // P3: Owner GET /consolidator returns REAL history from consolidator-state.json
       const consRes = await fetch(`${origin}${MANAGER_CONSOLIDATOR_PATH}`, {
@@ -834,11 +1004,18 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
       assert.ok(loadedEntry, "client.js must register with window.__ModuleLoader__.load");
       assert.equal(loadedEntry.id, "@local/dsh-litemem-manager");
 
-      // Also verify real DSH 0.2.3-alpha.4 bundled React 19 createElement compatibility
+      // Also verify real DSH 0.4.0-rc.1 bundled React 19 createElement compatibility (never silently skip)
       const dshUiReactLib = path.join(nm, "dsh-client-ui-react", "lib");
+      const dshUiReactEntryFile = path.join(dshUiReactLib, "client.js");
       const dshReactFile = path.join(dshUiReactLib, "client.react.js");
       const dshRuntimeFile = path.join(dshUiReactLib, "client.rolldown-runtime.js");
-      if (fs.existsSync(dshReactFile) && fs.existsSync(dshRuntimeFile)) {
+      assert.ok(
+        fs.existsSync(dshUiReactEntryFile) &&
+          fs.existsSync(dshReactFile) &&
+          fs.existsSync(dshRuntimeFile),
+        "Installed DSH 0.4.0-rc.1 @deepseek-ai/dsh-client-ui-react React 19 chunks must exist",
+      );
+      {
         const chunks = new Map<string, any>();
         const reactSandbox: Record<string, any> = {
           window: {
@@ -855,24 +1032,38 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
           Map: globalThis.Map,
           Set: globalThis.Set,
           WeakMap: globalThis.WeakMap,
+          WeakSet: globalThis.WeakSet,
+          JSON: globalThis.JSON,
+          queueMicrotask: globalThis.queueMicrotask,
           Promise: globalThis.Promise,
           Error: globalThis.Error,
           TypeError: globalThis.TypeError,
           Math: globalThis.Math,
           Date: globalThis.Date,
         };
+        vm.runInNewContext(fs.readFileSync(dshUiReactEntryFile, "utf8"), reactSandbox);
         vm.runInNewContext(fs.readFileSync(dshRuntimeFile, "utf8"), reactSandbox);
         vm.runInNewContext(fs.readFileSync(dshReactFile, "utf8"), reactSandbox);
+        const uiReactEntry = chunks.get("@deepseek-ai/dsh-client-ui-react");
         const rtEntry = chunks.get("client.rolldown-runtime.js");
         const reactEntry = chunks.get("client.react.js");
-        assert.ok(rtEntry && reactEntry, "DSH React 19 chunks must register with __ModuleLoader__");
+        assert.ok(
+          uiReactEntry?.provides?.["react"] && rtEntry && reactEntry,
+          "DSH 0.4.0-rc.1 React 19 entry + chunks must register with __ModuleLoader__ and provide react",
+        );
         const rtMod = rtEntry.factory(() => ({}));
-        const realReact = reactEntry.factory((dep: string) => {
-          if (dep === "./client.rolldown-runtime.js") return rtMod;
-          throw new Error(`Unexpected DSH React dep: ${dep}`);
+        const realReact = uiReactEntry.provides["react"]((dep: string) => {
+          if (dep === "./client.react.js") {
+            return reactEntry.factory((innerDep: string) => {
+              if (innerDep === "./client.rolldown-runtime.js") return rtMod;
+              throw new Error(`Unexpected DSH React dep: ${innerDep}`);
+            });
+          }
+          throw new Error(`Unexpected DSH ui-react provides dep: ${dep}`);
         });
         assert.equal(typeof realReact.createElement, "function");
         assert.equal(typeof realReact.useState, "function");
+        assert.match(String(realReact.version ?? ""), /^19\./u, "Bundled DSH React must be React 19");
         const modWithRealReact = loadedEntry.factory((id: string) => {
           if (id === "react") return realReact;
           throw new Error(`Unexpected require(${id})`);
@@ -884,6 +1075,76 @@ describe("@local/dsh-litemem-manager: real DSH 0.2.3-alpha.4 Host E2E (positive 
         });
         assert.equal(elPage.type, modWithRealReact.MemoryManagerPage);
         assert.equal(elIcon.type, modWithRealReact.MemoryManagerPanelIcon);
+
+        // Also verify real DSH 0.4.0-rc.1 SlotCore + resolveSlotLabel contract for `main` & `sidebar.panellist`
+        const dshUiSlotsFile = path.join(nm, "dsh-client-ui-slots", "lib", "client.js");
+        assert.ok(fs.existsSync(dshUiSlotsFile), "Installed DSH 0.4.0-rc.1 dsh-client-ui-slots client bundle must exist");
+        vm.runInNewContext(fs.readFileSync(dshUiSlotsFile, "utf8"), reactSandbox);
+        const uiSlotsEntry = chunks.get("@deepseek-ai/dsh-client-ui-slots");
+        assert.ok(uiSlotsEntry, "DSH 0.4.0-rc.1 ui-slots must register with __ModuleLoader__");
+        const uiSlotsMod = uiSlotsEntry.factory(() => ({}));
+        const slotCore = new uiSlotsMod.SlotCore();
+        // Mirror real dsh-client-ui-layout (`root` declares `main` keyed/root)
+        // and dsh-client-ui-sidebar (`sidebar.panel.icon` factory declares `sidebar.panellist` list/root)
+        slotCore.register(
+          {
+            name: "root",
+            children: { main: { kind: "keyed", scope: "root" } },
+          },
+          () => null,
+        );
+        slotCore.registerFactory(
+          {
+            name: "sidebar.panel.icon",
+            scope: "root",
+            inline: true,
+            children: { "sidebar.panellist": { kind: "list", scope: "root" } },
+          },
+          () => null,
+        );
+        let localeSnap = {
+          active: "zh",
+          locales: [
+            { id: "zh", label: "中文", fallback: "en" },
+            { id: "en", label: "English" },
+          ],
+          revision: 1,
+        };
+        const slotLocaleSubs = new Set<() => void>();
+        const teardownSlots = modWithRealReact.apply({
+          slots: {
+            inject(_slotKey: string, cb: () => () => void) {
+              return cb();
+            },
+            register: (opts: any, comp: any) => slotCore.register(opts, comp),
+          },
+          locale: {
+            getSnapshot: () => localeSnap,
+            getLocale: () => localeSnap,
+            subscribe(fn: () => void) {
+              slotLocaleSubs.add(fn);
+              return () => slotLocaleSubs.delete(fn);
+            },
+          },
+        });
+        const mainEntries = slotCore.entriesOfSlot("main");
+        assert.equal(mainEntries.length, 1);
+        assert.equal(mainEntries[0].options.key, "litemem-manager");
+        assert.equal(mainEntries[0].component, modWithRealReact.MemoryManagerPage);
+
+        const sidebarEntries = slotCore.entriesOfSlot("sidebar.panellist");
+        assert.equal(sidebarEntries.length, 1);
+        assert.equal(sidebarEntries[0].options.id, "litemem-manager");
+        assert.equal(sidebarEntries[0].component, modWithRealReact.MemoryManagerPanelIcon);
+        assert.equal(uiSlotsMod.resolveSlotLabel(sidebarEntries[0].options.label), "记忆管理");
+
+        localeSnap = { ...localeSnap, active: "en", revision: 2 };
+        for (const fn of slotLocaleSubs) fn();
+        assert.equal(uiSlotsMod.resolveSlotLabel(sidebarEntries[0].options.label), "Memory");
+
+        teardownSlots();
+        assert.equal(slotCore.entriesOfSlot("main").length, 0);
+        assert.equal(slotCore.entriesOfSlot("sidebar.panellist").length, 0);
       }
 
       const clientMod = loadedEntry.factory((id: string) => {
