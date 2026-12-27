@@ -44,8 +44,8 @@
       <dt>暂扣起点</dt><dd><code>llm/stream</code> 返回的片段先进入缓存，此时 DSH 还没有广播给客户端或写进助手消息。第一次出现工具调用时，立即按原序发送缓存，后续片段照常流式传递。</dd>
       <dt>候选回复</dt><dd>主模型有正文、没有工具调用、正常结束且下一步队列为空时才送审。主流自然结束且缺少 <code>finish</code> 也视为正常结束。空回复、截断、错误及已有下一步输入的请求沿用 DSH 原有处理。</dd>
       <dt>分支输入</dt><dd>依次为主请求的全部消息、带回放数据的助手草稿、固定的审阅指令和一条触发审阅的插件消息。无法在历史中追加系统消息时，指令以末尾的插件消息传入。审阅指令说明草稿尚未展示，要求核查已经做的工作与待发回复。分支继承主模型、推理强度、工具声明和会话标识，即使 Watcher 使用 Shadow 也从主请求分叉。</dd>
-      <dt>格式约束</dt><dd>DSH 确认能增量声明工具时，pi 可在分支末尾用 <code>toolsAdded</code> 增加私有工具 <code>litemem_decision</code>，通过 <code>constrainedSampling</code> 优先约束工具参数。无法确认增量支持时直接要求纯 JSON，保留原始工具表。</dd>
-      <dt>分支权限</dt><dd><code>purpose = litemem-fork-reminder</code>。LiteMem 只解析单次私有工具调用的参数或正常结束的 JSON 文本，不执行分支请求的工具。放行时返回 <code>{"decision":"pass","hint":null}</code>，退回要求有效的 <code>continue</code> 和非空建议。建议长度上限为 1,000 个 UTF-16 代码单元。</dd>
+      <dt>格式约束</dt><dd>开启 Reminder 时直接将 <code>submit_reply_review</code> 注册为初始工具（主会话禁止直接调用），全模型复用同一份工具表与前缀缓存；同时兼容纯 JSON 回复并统一做本地校验。</dd>
+      <dt>分支权限</dt><dd><code>purpose = litemem-fork-reminder</code>。若宿主启用了托管搜索，模型可以先搜索再提交决策。LiteMem 只解析单次私有决策调用的参数或正常结束的 JSON 文本，不执行本地工具。放行时返回 <code>{"decision":"pass","hint":null}</code>，退回要求有效的 <code>continue</code> 和非空建议。建议长度上限为 1,000 个 UTF-16 代码单元。</dd>
       <dt>退回与可见性</dt><dd>建议作为 <code>stage = reminder</code> 的插件上下文排入下一步，可在上下文中查看。被退回的输出只向 DSH 提交用量与干净的结束标记，草稿正文、回放数据和分支的决策 JSON 都不会作为助手回复提交。</dd>
       <dt>限制与异常</dt><dd>默认每个用户轮最多退回两次，达到上限后直接放行。同轮压缩不会重置计数。单次复核默认最多等待 25 秒。审阅失败、无效输出或建议注入失败时放行原稿。用户取消、换轮、压缩或会话销毁会中止仍在进行的旧审阅。</dd>
     </dl>
@@ -118,7 +118,7 @@ function intro(h){
 function forkNote(y) {
   box(796,y,320,304,"#fbfaff","#d8cbef");
   txt(816,y+38,"Reminder 的输入与输出",20,themes.fork[0],700);
-  const items=["本次主请求的完整上下文","助手草稿及回放数据","固定审阅指令与触发消息","能增量追加时用私有工具","否则直接返回 JSON"];
+  const items=["本次主请求的完整上下文","助手草稿及回放数据","固定审阅指令与触发消息","复用初始 submit_reply_review","同时兼容纯 JSON 回复"];
   items.forEach((item,i)=>{
     const h=y+76+i*34;
     if(i<2)svg+=`<path d="M828 ${h}v34" stroke="#c5afea" stroke-width="2"/>`;

@@ -1097,7 +1097,7 @@ describe("DSH session_search isolated FTS5 tool", () => {
     disabledAdapter.mount();
     try {
       assert.equal(disabledHost.registeredTools.has("session_search"), false);
-      assert.equal(disabledHost.registeredTools.size, 6);
+      assert.equal(disabledHost.registeredTools.size, 7);
     } finally {
       await disabledAdapter.dispose();
     }

@@ -165,15 +165,17 @@ it("DSH validates plain JSON from an unconfigured custom adapter locally", integ
   assert.equal(liteMem.messageText(agent.session.deriveMessages().at(-1)), "Original answer");
 });
 
-async function checkResponses(t: TestContext, incremental: boolean, writer = false) {
+async function checkResponses(t: TestContext, incremental: boolean, mode: "review" | "writer" | "search" = "review") {
   const { ctx, load, start, baseUrl } = await harness(t);
+  const writer = mode === "writer";
   const requests: Array<{
     model: string;
     input: Array<{ type?: string; tools?: unknown[] }>;
     tools?: unknown[];
+    tool_choice?: string;
     text?: { format?: unknown };
   }> = [];
-  const name = "litemem_decision";
+  const name = "submit_reply_review";
   const hint = "Verify the release manifest.";
   const decisions = [{ decision: "continue", hint }, { decision: "pass", hint: null }];
   const http = createServer(async (req, res) => {
@@ -183,19 +185,39 @@ async function checkResponses(t: TestContext, incremental: boolean, writer = fal
     const id = `resp_${requests.length}`;
     const decision = !writer && requests.length % 2 === 0 ? decisions.shift() : undefined;
     const text = decision ? JSON.stringify(decision) : requests.length === 1 ? "Draft" : "Verified";
-    const item = decision && incremental ? {
+    const item = decision ? {
       type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name, arguments: text,
     } : {
       type: "message", role: "assistant", id: `msg_${requests.length}`,
       content: [{ type: "output_text", text, annotations: [] }],
     };
+    const search = mode === "search" && decision ? {
+      type: "web_search_call", id: `ws_${id}`, status: "completed",
+      action: { type: "search", query: "private-fixture-query", sources: [{ type: "url", url: "https://fixture.invalid/" }] },
+    } : undefined;
+    const progress = {
+      type: "message", role: "assistant", id: `msg_progress_${id}`, phase: "commentary",
+      content: [{ type: "output_text", text: "Private review progress.", annotations: [] }],
+    };
+    const output = search ? [search, progress, item] : [item];
+    const output_index = output.length - 1;
     res.writeHead(200, { "Content-Type": "text/event-stream" });
     for (const event of [
       { type: "response.created", response: { id } },
-      { type: "response.output_item.added", output_index: 0, item },
-      { type: "response.output_item.done", output_index: 0, item },
+      ...search ? [
+        { type: "response.output_item.added", output_index: 0, item: { type: search.type, id: search.id, status: "in_progress" } },
+        ...["in_progress", "searching", "completed"].map(status => ({
+          type: `response.web_search_call.${status}`, output_index: 0, item_id: search.id,
+        })),
+        { type: "response.output_item.done", output_index: 0, item: search },
+        { type: "response.output_item.added", output_index: 1, item: { ...progress, content: [] } },
+        { type: "response.output_item.done", output_index: 1, item: progress },
+      ] : [],
+      { type: "response.output_item.added", output_index, item },
+      { type: "response.output_item.done", output_index, item },
       { type: "response.completed", response: {
-        id, status: "completed", output: [item], usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
+        id, status: "completed", output,
+        usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
       } },
     ]) res.write(`data: ${JSON.stringify(event)}\n\n`);
     res.end();
@@ -251,40 +273,73 @@ async function checkResponses(t: TestContext, incremental: boolean, writer = fal
     assert.ok(markerMatch?.[1] && JSON.stringify(requests[3]!.input.at(-1)).includes(markerMatch[1]));
     return;
   }
+  const frames: unknown[] = [];
+  let localCalls = 0;
+  let privateProgress = 0;
+  if (mode === "search") {
+    // Advertise hosted search only in this test's adapter. No search backend is installed.
+    const adapter = ctx.llm.adapters.get(provider).adapter;
+    const prepare = adapter.prepareCall;
+    adapter.prepareCall = async function (...args: unknown[]) {
+      const call = await prepare.apply(this, args);
+      return { ...call, model: { ...call.model, nativeWebSearch: true } };
+    };
+    ctx.tools.register({
+      name: "web_search", description: "Fixture search", environment: "independent",
+      parameters: { type: "object", properties: { query: { type: "string" } } },
+      output: { schema: { type: "string" }, render: () => [] },
+      async execute() { localCalls++; throw new Error("Unexpected local search"); },
+    });
+    ctx.on("agent/assistant-stream", ({ frame }: { frame: unknown }) => frames.push(frame));
+    ctx.on("llm/stream", async function* (request: DshGenerateOptions, next: () => AsyncIterable<DshStreamChunk>) {
+      for await (const chunk of next()) {
+        if (request.purpose === "litemem-fork-reminder" && chunk.type === "block-end" &&
+            chunk.block.type === "text" && chunk.block.text === "Private review progress.") privateProgress++;
+        yield chunk;
+      }
+    });
+  }
   const { agent, events } = await start(provider, model);
   assert.equal(liteMem.messageText(agent.session.deriveMessages().at(-1)), "Verified");
   assert.equal(requests.length, 4);
   assert.ok(requests.every(request => request.model === model));
   assert.ok(requests.every(request => request.text?.format === undefined));
   assert.ok(JSON.stringify(requests[2]?.input).includes(hint));
-  assert.ok(!JSON.stringify(events).includes(name));
+  assert.ok(!JSON.stringify(agent.session.deriveMessages()).includes(name));
   assert.ok(!events.some(e => e.type === "tool/call" || e.type === "tool/result"));
-  assert.ok(!ctx.tools.getAll().some((tool: { name: string }) => tool.name === name));
+  assert.ok(ctx.tools.getAll().some((tool: { name: string }) => tool.name === name));
+  if (mode === "search") {
+    assert.equal(localCalls, 0);
+    assert.equal(privateProgress, 2);
+    assert.equal(events.filter(e => e.type === "turn/start").length, 1);
+    assert.ok(JSON.stringify(requests[0]).includes('"web_search"'));
+    assert.ok(requests.every(request => request.tool_choice !== "none"));
+    assert.match(JSON.stringify(frames), /Verified/);
+    assert.doesNotMatch(JSON.stringify([frames, agent.session.deriveMessages()]),
+      /Draft|Private review progress|submit_reply_review|web_search_call|private-fixture-query|ws_resp_|fixture\.invalid/);
+    assert.doesNotMatch(JSON.stringify([events, requests[2]]),
+      /Draft|Private review progress|web_search_call|private-fixture-query|ws_resp_|fixture\.invalid/);
+  }
   for (const index of [0, 2]) {
     const main = requests[index];
     const reminder = requests[index + 1];
     assert.ok(main && reminder);
-    assert.ok(!JSON.stringify(main).includes(name));
+    const initialTools = main.tools ?? main.input.flatMap(item => item.type === "additional_tools" ? (item.tools ?? []) : []);
+    assert.ok(initialTools.some((tool: any) => tool?.name === name));
     assert.deepEqual(reminder.tools, main.tools);
     assert.deepEqual(reminder.input.slice(0, main.input.length), main.input);
     const tail = reminder.input.slice(main.input.length);
-    if (incremental) {
-      const additions = tail.filter(item => item.type === "additional_tools");
-      assert.equal(additions.length, 1);
-      assert.equal(additions[0]?.tools?.length, 1);
-      assert.partialDeepStrictEqual(additions[0]?.tools?.[0], { type: "function", name, strict: true });
-    } else {
-      assert.ok(main.tools?.length);
-      assert.ok(!JSON.stringify(reminder).includes(name));
-      assert.ok(JSON.stringify(tail).includes("JSON"));
-    }
+    assert.equal(tail.filter(item => item.type === "additional_tools").length, 0);
+    assert.ok(JSON.stringify(tail).includes(name));
   }
 }
 
-it("DSH pi-ai keeps unknown models' tools unchanged and accepts prompt-only JSON decisions", integration,
+it("DSH pi-ai uses the initial decision tool without incremental tool support and preserves the prefix", integration,
   t => checkResponses(t, false));
-it("DSH pi-ai adds one strict private decision tool after the main prefix when incremental tools are available", integration,
+it("DSH pi-ai uses the initial decision tool with in-history system messages and preserves the prefix", integration,
   t => checkResponses(t, true));
+it("DSH pi-ai accepts a decision tool call after hosted search without dispatching or replaying the search", integration,
+  t => checkResponses(t, true, "search"));
 
 it("DSH Fork Writer commits only successful user notice checkpoints and preserves the main prefix", integration, async (t) => {
   const { ctx, load, LlmAdapter, baseUrl } = await harness(t);
@@ -388,5 +443,5 @@ it("DSH defers a mid-step checkpoint until the trigger tool result is paired", i
 
 for (const incremental of [false, true]) {
   it("DSH pi-ai preserves writer checkpoint position on the wire, in-history=" + incremental,
-    integration, t => checkResponses(t, incremental, true));
+    integration, t => checkResponses(t, incremental, "writer"));
 }

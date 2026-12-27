@@ -185,6 +185,7 @@ export {
   evaluateToolAccess,
   executeLiteMemForkTool,
   isLiteMemToolName,
+  REMINDER_DECISION_TOOL_SCHEMA,
   SESSION_SEARCH_TOOL_SCHEMA,
   UNIFIED_FIVE_TOOL_SCHEMAS,
 } from "./tools.ts";
@@ -198,6 +199,7 @@ export {
   LITEMEM_MEMORY_ITEM_PATH,
   LITEMEM_SESSION_ACTIVITY_PATH,
   LITEMEM_SESSION_ACTIVITY_STREAM_PATH,
+  REMINDER_DECISION_TOOL_NAME,
   SESSION_SEARCH_TOOL_NAME,
 } from "./types.ts";
 export type * from "./types.ts";

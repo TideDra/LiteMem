@@ -1995,6 +1995,7 @@ export class LiteMemDshAdapter {
       const tools = buildUnifiedDshTools({
         client: this.client,
         skillAssetsDir: this.config.skillAssetsDir,
+        enableReminder: this.config.enableReminder,
         resolveScope: (exec: DshToolRunContext) => {
           const sid = exec.agent?.session?.id;
           if (sid && this.sessions.has(sid)) {
@@ -2220,6 +2221,9 @@ export class LiteMemDshAdapter {
                 inject: (message) => {
                   agent.inject(message);
                   st.reminderContinuations++;
+                },
+                onSettled: () => {
+                  if (st.activeReply === reply) st.activeReply = undefined;
                 },
                 log: (message) => this.log(message),
               });

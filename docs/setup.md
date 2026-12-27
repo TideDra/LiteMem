@@ -75,9 +75,11 @@ DSH enables **Reminder** by default. When the main conversation contains a memor
 
 An approved reply appears unchanged. If the reviewer identifies a gap, LiteMem discards the draft and adds a short suggestion to the main conversation as plugin context. The agent can run more tools in the same turn and submit a revised reply for review. A timeout, error or invalid decision releases the original reply. Cancelling the turn discards the pending reply.
 
-Reminder prioritizes reuse of the main request prefix. When DSH confirms that tools can be added within the conversation, Reminder can declare a private `litemem_decision` tool at the end of the fork. It uses pi’s `Tool.constrainedSampling` to request strict JSON Schema arguments where supported. LiteMem reads the arguments without registering or executing the tool.
+Reminder registers `submit_reply_review` as an initial tool when enabled, so the main request and the review fork share the exact same tool list and prompt prefix across all providers and models without relying on incremental tool support. Direct calls from the main agent or other forks are hard-denied; LiteMem only reads the tool arguments returned by the private review fork.
 
-When incremental tools are unavailable or unconfirmed, or DSH lacks the necessary integration hooks, Reminder requests plain JSON directly. If the adapter reports native hosted search and the request includes `web_search`, Reminder disables tools and uses plain JSON. LiteMem validates all decisions locally. Different versions of pi may report different capabilities for the same model.
+Reminder respects the host’s tool settings. If the provider enables hosted search, the reviewer can search and then submit its decision in the same generation. Search queries may reach external services. LiteMem does not execute local tool requests from the reviewer.
+
+If the tool is absent from the request or the model replies with plain text instead of calling the tool, Reminder also accepts a plain JSON decision. LiteMem validates all decisions locally.
 
 Set these variables when starting DSH. Plugin settings take precedence. Once the continuation limit is reached, further replies in that turn go through without review.
 

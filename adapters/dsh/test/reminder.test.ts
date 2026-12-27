@@ -5,11 +5,14 @@ import {
   createAdapterAssistantMessage,
   createAdapterToolResultMessage,
   createAdapterUserMessage,
+  evaluateToolAccess,
   isHumanUserMessage,
   isInsideForkLlmCall,
   LiteMemClient,
   LiteMemDshAdapter,
   messageText,
+  REMINDER_DECISION_TOOL_NAME,
+  REMINDER_DECISION_TOOL_SCHEMA,
   resolveAdapterConfig,
   UNIFIED_FIVE_TOOL_SCHEMAS,
   type DshAgentLike,
@@ -17,6 +20,7 @@ import {
   type DshLlmLike,
   type DshMessage,
   type DshStreamChunk,
+  type DshToolDefinition,
   type PartialLiteMemDshConfig,
 } from "../index.ts";
 import { hasReminderContext, REMINDER_PURPOSE } from "../reminder.ts";
@@ -68,12 +72,25 @@ async function setup(t: TestContext, config: PartialLiteMemDshConfig = {}, origi
     review: () => answer(revise),
   };
   const client = new LiteMemClient({ baseUrl: "http://localhost" });
+  const logs: string[] = [];
+  const registeredTools: DshToolDefinition[] = [];
   client.bootstrap = async () => ({
     scope: "global", preferences: [], title_map: [], included_ids: [], title_map_ids: [],
     estimated_tokens: 0, truncated: false,
   });
   const adapter = new LiteMemDshAdapter({
     llm,
+    tools: {
+      register(tool) {
+        registeredTools.push(tool);
+        return () => {
+          const idx = registeredTools.indexOf(tool);
+          if (idx >= 0) registeredTools.splice(idx, 1);
+        };
+      },
+      getAll: () => registeredTools,
+    },
+    logger: { debug: m => logs.push(m), info: m => logs.push(m), warn: m => logs.push(m), error: m => logs.push(m) },
     on(name, fn) { hooks.set(name, fn); },
   }, {
     enableSessionSearch: false, enableAutoConsolidation: false, activityStorePath: null,
@@ -91,7 +108,7 @@ async function setup(t: TestContext, config: PartialLiteMemDshConfig = {}, origi
     messages: Object.freeze([memory]), signal: new AbortController().signal,
   });
   const run = (overrides: Partial<DshGenerateOptions> = {}) => Array.fromAsync(llm.stream({ ...request, ...overrides }));
-  return { run, event, injected, reviews, request, script, llm, nextStep, adapter, agent };
+  return { run, event, injected, reviews, request, script, llm, nextStep, adapter, agent, logs, registeredTools, hooks };
 }
 
 it("withholds every chunk until approval and preserves the main prefix, settings, and exact stream", async t => {
@@ -197,8 +214,8 @@ it("does not run for subagents or when disabled", async t => {
 });
 
 it("accepts only complete, tool-free, structured corrections and fails open on errors", async t => {
-  const { run, injected, script, agent } = await setup(t);
-  for (const invalid of ["", "continue", '{"decision":"continue","hint":" "}', '{"decision":"continue","hint":3}',
+  const { run, injected, script, agent, logs } = await setup(t);
+  for (const invalid of ["", "continue", '["pass",null]', '{"decision":"continue","hint":" "}', '{"decision":"continue","hint":3}',
     '{"decision":"continue","hint":"more","extra":true}', JSON.stringify({ decision: "continue", hint: "x".repeat(2000) })]) {
     script.review = () => answer(invalid);
     assert.deepEqual(await run(), pending);
@@ -217,6 +234,7 @@ it("accepts only complete, tool-free, structured corrections and fails open on e
   assert.deepEqual(await run(), pending);
   script.review = () => { throw new Error("offline"); };
   assert.deepEqual(await run(), pending);
+  assert.ok(logs.some(line => line.includes("Reminder review unavailable (offline)")));
   script.review = () => answer(revise);
   agent.inject = () => { throw new Error("inbox unavailable"); };
   assert.deepEqual(await run(), pending);
@@ -260,6 +278,7 @@ it("discards stale reviews on cancellation, compaction, replacement or disposal"
 
 it("checks real memory sources, including manual reads and skill summaries, without trusting quoted tags", () => {
   assert.equal(hasReminderContext([{ ...memory, source: { kind: "user" } }]), false);
+  assert.equal(hasReminderContext([{ role: "assistant", content: null as unknown as DshMessage["content"] }]), false);
   assert.equal(hasReminderContext([createAdapterUserMessage("<litemem-bootstrap>titles only</litemem-bootstrap>")]), false);
   assert.equal(hasReminderContext([createAdapterUserMessage('<litemem-skill-summary id="s">short</litemem-skill-summary>')]), true);
   for (const name of ["memory_search", "memory_get"]) {
@@ -282,4 +301,25 @@ it("supports DSH environment settings with plugin configuration taking precedenc
   const override = resolveAdapterConfig({ enableReminder: true, reminderMaxContinuations: 0 }, env);
   assert.equal(override.enableReminder, true);
   assert.equal(override.reminderMaxContinuations, 0);
+});
+
+it("registers submit_reply_review as an initial tool when enabled and hard-denies direct execution", async t => {
+  const enabled = await setup(t, { enableReminder: true });
+  const tool = enabled.registeredTools.find(item => item.name === REMINDER_DECISION_TOOL_NAME);
+  assert.ok(tool);
+  const preExec = enabled.hooks.get("tools/pre-execute")!;
+  const decision = await preExec(
+    { name: REMINDER_DECISION_TOOL_NAME, arguments: { decision: "pass", hint: null }, agent: enabled.agent },
+    async () => ({ kind: "allow" }),
+  );
+  assert.equal(decision.kind, "deny");
+  await assert.rejects(() => tool.execute({}, { agent: enabled.agent }), /Reminder/);
+  for (const role of ["main", "fork_read_watcher", "fork_write_extractor"] as const) {
+    assert.equal(evaluateToolAccess(role, REMINDER_DECISION_TOOL_NAME).allowed, false);
+  }
+  await enabled.run({ tools: [...UNIFIED_FIVE_TOOL_SCHEMAS, REMINDER_DECISION_TOOL_SCHEMA] });
+  assert.match(messageText(enabled.reviews[0]!.messages.at(-1)!), /submit_reply_review/);
+
+  const disabled = await setup(t, { enableReminder: false });
+  assert.equal(disabled.registeredTools.some(item => item.name === REMINDER_DECISION_TOOL_NAME), false);
 });

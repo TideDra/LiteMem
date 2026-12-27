@@ -3,6 +3,7 @@ import { LiteMemClientError, type LiteMemClient } from "./client.ts";
 import type { SessionSearchParams, SessionSearchResponse } from "./session-search.ts";
 import {
   LITEMEM_TOOL_NAMES,
+  REMINDER_DECISION_TOOL_NAME,
   SESSION_SEARCH_TOOL_NAME,
   type AdapterRole,
   type CreateParams,
@@ -23,7 +24,11 @@ export interface ToolAccessDecision {
   reason?: string;
 }
 
-const LITEMEM_TOOL_NAME_SET = new Set<string>([...LITEMEM_TOOL_NAMES, SESSION_SEARCH_TOOL_NAME]);
+const LITEMEM_TOOL_NAME_SET = new Set<string>([
+  ...LITEMEM_TOOL_NAMES,
+  SESSION_SEARCH_TOOL_NAME,
+  REMINDER_DECISION_TOOL_NAME,
+]);
 
 /**
  * Strict 3-Role Single-Writer Tool Gate per DESIGN.md §4.1:
@@ -48,6 +53,14 @@ export function evaluateToolAccess(role: AdapterRole, toolName: string): ToolAcc
         reason:
           `Single-writer policy: Main Agent cannot call '${toolName}' directly. ` +
           `Call 'trigger_memory_update()' so the dedicated Fork Write Extractor deduplicates and persists the memory safely.`,
+      };
+    }
+    if (toolName === REMINDER_DECISION_TOOL_NAME) {
+      return {
+        allowed: false,
+        reason:
+          `LiteMem Reminder policy: Main Agent cannot call '${toolName}' directly. ` +
+          `It is reserved for the internal pre-reply memory review fork.`,
       };
     }
     return { allowed: true };
@@ -253,6 +266,22 @@ export function buildShadowToolSchemas(skillAssetsDir?: string): readonly DshToo
  */
 export const UNIFIED_FIVE_TOOL_SCHEMAS: readonly DshToolSchema[] = buildUnifiedToolSchemas();
 
+export const REMINDER_DECISION_TOOL_SCHEMA: DshToolSchema = Object.freeze({
+  name: REMINDER_DECISION_TOOL_NAME,
+  description:
+    "Submit a pre-reply memory review decision (LiteMem Reminder only; Main Agent must not call this). " +
+    "Pass with a null hint, or continue with a short correction.",
+  parameters: {
+    type: "object",
+    properties: {
+      decision: { type: "string", enum: ["pass", "continue"] },
+      hint: { type: ["string", "null"] },
+    },
+    required: ["decision", "hint"],
+    additionalProperties: false,
+  },
+});
+
 /**
  * Compact schema for the read-only `session_search` tool (4 calling shapes inferred from args).
  * Registered on `ctx.tools` for Main/Subagent/Read-only sessions and explicitly excluded from
@@ -353,6 +382,7 @@ export interface MainToolHandlers {
     params: SessionSearchParams,
     exec: DshToolRunContext,
   ) => Promise<SessionSearchResponse>;
+  enableReminder?: boolean;
 }
 
 const GENERIC_OBJECT_OUTPUT_SCHEMA: Record<string, unknown> = {
@@ -544,6 +574,23 @@ export function buildUnifiedDshTools(handlers: MainToolHandlers): DshToolDefinit
       },
     };
     tools.push(sessionSearchTool);
+  }
+
+  if (handlers.enableReminder) {
+    const reminderDecisionTool: DshToolDefinition = {
+      ...REMINDER_DECISION_TOOL_SCHEMA,
+      environment: "independent",
+      timeoutMs: 5_000,
+      isConcurrencySafe: () => false,
+      output: { schema: GENERIC_OBJECT_OUTPUT_SCHEMA, render: jsonTextRender },
+      async execute(): Promise<unknown> {
+        const decision = evaluateToolAccess("main", REMINDER_DECISION_TOOL_NAME);
+        throw new Error(
+          decision.reason ?? `Direct call to ${REMINDER_DECISION_TOOL_NAME} is forbidden for Main Agent.`,
+        );
+      },
+    };
+    tools.push(reminderDecisionTool);
   }
 
   return tools;

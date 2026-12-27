@@ -154,10 +154,11 @@ DSH 会在 `agent/turn-stopping` 之前广播助手输出并记录会话事件�
 
 [审阅输出格式](adapters/dsh/reminder-format.ts)使用两个必填字段 `decision` 和 `hint`，禁止额外字段。本地再次检查两者的组合。放行要求 `hint` 为 `null`，退回要求建议非空且长度不超过 1,000 个 UTF-16 代码单元。
 
-Reminder 根据本次模型调用的能力选择输出方式，不按提供商、模型名或请求协议分流。DSH 把工具声明投影到 pi 时会丢弃 `constrainedSampling`，因此只为本次审阅创建局部适配器视图，在 pi 的 `streamSimple` 接收上下文时处理。此桥接依赖 DSH 内部接口，保留主会话和其他分支的模型实例及工具声明。
+Reminder 将 `submit_reply_review` 直接注册为初始统一工具（仅在 `enableReminder` 开启时注册），不依赖增量工具能力、不按提供商/模型名分流，也不耦合 DSH/pi-ai 内部接口：
 
-- **支持增量工具**。DSH 返回 `toolUpdate` 为 `addition-only` 或 `in-history`，且 pi 上下文具有原始工具和可追加的系统消息时，分支在审阅指令的 `toolsAdded` 中声明私有工具 `litemem_decision`，使用 pi 的 `constrainedSampling: {type: "json_schema", strict: "prefer"}`。pi 根据模型能力选择是否强制参数格式。LiteMem 只在本次确实声明过该工具、模型正常结束工具调用、只返回一次该调用且没有混合正文时读取参数。此工具没有执行函数，不注册到 DSH，也不进入主会话历史。
-- **优先保留前缀**。能力未知、不支持增量、工具名冲突或缺少适配接口时，直接请求纯 JSON，不改开头的工具表。若适配器报告托管搜索能力且请求暴露 `web_search`，分支用 pi 的 `toolChoice: "none"` 关闭工具并使用纯 JSON。两条路径均接受正常结束且没有工具调用的纯 JSON 回复，都需通过本地结构与语义校验。
+- **统一初始工具与权限隔离**。与 `memory_create/update/delete` 相同，`submit_reply_review` 从会话开始即存在于 `tools[]` 中，使主请求与 Reminder 分支在所有模型和协议下 100% 共享工具表与前缀缓存。主会话及 Read Watcher / Write Extractor 通过 `tools/pre-execute` 与工具自身 `execute()` 双重硬拦截禁止直接调用，仅 Reminder 分支在单次采样结束后读取其调用参数。
+- **托管搜索与决策**。Reminder 沿用宿主的 `toolChoice`。提供商可在同一次生成中先执行托管搜索，再调用 `submit_reply_review` 提交决策。LiteMem 忽略决策前的进度文字，只采纳单个 `submit_reply_review` 调用的参数。出现其他本地工具请求、重复决策或决策后的正文时，审阅无效。LiteMem 不执行本地工具。
+- **纯 JSON 兼容**。当请求工具表中未暴露 `submit_reply_review` 或模型直接正常结束且无工具调用时，同样接受纯 JSON 回复。所有决策均需通过本地结构与语义校验。
 - [交互式执行轨迹](docs/reminder-trajectory.zh-CN.html)可切换退回、放行、超时、插话与取消示例。
 
 ### 4.3 写路径（单一写入者 Fork Write Extractor）

@@ -350,6 +350,7 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
         "memory_search",
         "memory_update",
         "session_search",
+        "submit_reply_review",
         "trigger_memory_update",
       ]);
       assert.equal(adapter.config.forkReasoningPolicy, "inherit_main_effort");
@@ -759,7 +760,11 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
         description: t.description,
         parameters: t.parameters,
       }));
-      assert.equal(allUnifiedTools.length, 9, "2 host tools + 6 LiteMem tools + session_search");
+      assert.equal(
+        allUnifiedTools.length,
+        10,
+        "2 host tools + 6 LiteMem tools + session_search + submit_reply_review",
+      );
 
       const systemMsg: DshMessage = {
         id: "sys-1",

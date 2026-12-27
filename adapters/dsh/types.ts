@@ -143,6 +143,7 @@ export const LITEMEM_TOOL_NAMES = [
 ] as const;
 
 export const SESSION_SEARCH_TOOL_NAME = "session_search" as const;
+export const REMINDER_DECISION_TOOL_NAME = "submit_reply_review" as const;
 
 export type LiteMemToolName = (typeof LITEMEM_TOOL_NAMES)[number];
 

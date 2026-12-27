@@ -655,7 +655,7 @@ describe("Dual-Mode Sidecar (Fork for GPT, Parallel Shadow for Gemini)", () => {
         description: t.description,
         parameters: t.parameters,
       }));
-      assert.equal(allMainTools.length, 9);
+      assert.equal(allMainTools.length, 10);
 
       session.push(makeSystem("s0", "Main Gemini system prompt"));
       session.push(makeHuman("u1", "Investigate SQLITE_BUSY in shadow-test"));

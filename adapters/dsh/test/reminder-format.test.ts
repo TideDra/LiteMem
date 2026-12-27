@@ -1,136 +1,82 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { consumeReminder, REMINDER_PURPOSE } from "../reminder-format.ts";
-import type { DshGenerateOptions, DshStreamChunk } from "../types.ts";
+import { REMINDER_DECISION_TOOL_SCHEMA } from "../tools.ts";
+import { consumeReminder, hasReminderDecisionTool, REMINDER_PURPOSE } from "../reminder-format.ts";
+import type { DshGenerateOptions, DshLlmLike, DshStreamChunk } from "../types.ts";
 
-const provider = "custom-gateway";
-const request: DshGenerateOptions & { signal: AbortSignal } = {
-  provider, model: "inventory", purpose: REMINDER_PURPOSE, messages: [], signal: new AbortController().signal,
-};
 const decision = '{"decision":"continue","hint":"Verify the inventory."}';
-const call = (name = "litemem_decision", index = 0): DshStreamChunk => ({
+const call = (name = "submit_reply_review", index = 0): DshStreamChunk => ({
   type: "block-end", index, block: { type: "tool-call", name, id: "c" + index, arguments: decision },
 });
 const text: DshStreamChunk = { type: "text-delta", index: 1, text: decision };
 const finish = (kind: string): DshStreamChunk => ({ type: "finish", reason: { kind } });
 
-type Message = { role: string; content: unknown; toolsAdded?: { name: string }[] };
-const context = Object.freeze({
-  tools: Object.freeze([{ name: "check" }]),
-  messages: Object.freeze([
-    { role: "user", content: "Check the inventory" },
-    { role: "assistant", content: "Ready" },
-    { role: "system", content: "Review this draft" },
-    { role: "user", content: "Reply with JSON" },
-  ]),
-});
+const baseRequest: DshGenerateOptions & { signal: AbortSignal } = {
+  provider: "custom-gateway",
+  model: "inventory",
+  purpose: REMINDER_PURPOSE,
+  messages: [],
+  tools: [
+    { name: "check", description: "Check inventory", parameters: { type: "object", properties: {} } },
+    REMINDER_DECISION_TOOL_SCHEMA,
+  ],
+  signal: new AbortController().signal,
+};
 
-// The lazy delegate and its model collection are shared across requests.
 function fixture() {
-  const sent: { messages: readonly Message[]; tools: unknown; choice?: string }[] = [];
-  const script = {
-    toolUpdate: "addition-only" as string | undefined,
-    nativeWebSearch: false,
-    chunks: [call(), finish("tool-calls")],
-    toolChoice: undefined as string | undefined,
-    context: context as { messages: readonly Message[]; tools: readonly { name: string }[] },
-    wait: Promise.resolve(),
-  };
-  const models = Object.freeze({
-    async *streamSimple(_model: unknown, input: typeof script.context, options: { toolChoice?: string }) {
-      await script.wait;
-      sent.push({ ...input, choice: options.toolChoice });
+  const sent: DshGenerateOptions[] = [];
+  const script = { chunks: [call(), finish("tool-calls")] as DshStreamChunk[] };
+  const llm: DshLlmLike = {
+    async *stream(options: DshGenerateOptions) {
+      sent.push(options);
       yield* script.chunks;
     },
-  });
-  const delegate = Object.freeze({
-    streamWithSnapshot(_request: DshGenerateOptions, snapshot: { models: typeof models }) {
-      return snapshot.models.streamSimple({}, script.context, { toolChoice: script.toolChoice });
-    },
-    async prepareCall() {
-      const snapshot = { models };
-      return {
-        model: { toolUpdate: script.toolUpdate },
-        stream: (options: DshGenerateOptions) => this.streamWithSnapshot(options, snapshot),
-      };
-    },
-  });
-  const adapter = Object.freeze({ delegateFor: (_snapshot: unknown, _detail: unknown) => delegate });
-  const llm = {
-    adapters: new Map([[provider, { adapter }], ["alias", { adapter }]]),
-    async *stream(options: DshGenerateOptions) {
-      const instance = this.adapters.get(options.provider)!.adapter.delegateFor({}, { nativeWebSearch: script.nativeWebSearch });
-      yield* (await instance.prepareCall()).stream(options);
-    },
   };
-  const run = (overrides: Partial<typeof request> = {}) => consumeReminder(llm, { ...request, ...overrides });
-  return { sent, script, run, llm, adapter };
+  const run = (overrides: Partial<typeof baseRequest> = {}) =>
+    consumeReminder(llm, { ...baseRequest, ...overrides });
+  return { sent, script, run };
 }
 
-it("uses the prepared capability across aliases and only adds a private pi tool to the review suffix", async () => {
-  const { sent, run, script } = fixture();
-  for (const toolUpdate of ["in-history", "addition-only"]) {
-    script.toolUpdate = toolUpdate;
-    assert.equal(await run({ provider: "alias", model: "any-name" }), decision);
-    const review = sent.at(-1)!;
-    assert.equal(review.tools, context.tools);
-    assert.deepEqual(review.messages.slice(0, -2), context.messages.slice(0, -2));
-    assert.equal(review.messages.at(-2)?.content, context.messages.at(-2)?.content);
-    const tools = review.messages.at(-2)?.toolsAdded;
-    assert.equal(tools?.length, 1);
-    assert.partialDeepStrictEqual(tools?.[0], {
-      name: "litemem_decision",
-      constrainedSampling: { type: "json_schema", strict: "prefer" },
-      parameters: {
-        type: "object", required: ["decision", "hint"], additionalProperties: false,
-        properties: { decision: { enum: ["pass", "continue"] }, hint: { type: ["string", "null"] } },
-      },
-    });
-    assert.match(String(review.messages.at(-1)?.content), /litemem_decision/);
-  }
-});
-
-it("does not expose decision tools to concurrent requests using the same adapter", async () => {
-  const { llm, sent, run, script, adapter } = fixture();
-  const release = Promise.withResolvers<void>();
-  script.wait = release.promise;
-  const review = run();
-  const parallel = [undefined, "litemem-fork-read-watcher", "litemem-fork-write-extractor"].map(purpose =>
-    Array.fromAsync(llm.stream({ ...request, purpose })));
-  assert.equal(llm.adapters.get(provider)?.adapter, adapter);
-  release.resolve();
-  await Promise.all([review, ...parallel]);
-  assert.equal(sent.filter(x => x.messages === context.messages).length, 3);
-  assert.equal(sent.filter(x => x.messages.at(-2)?.toolsAdded).length, 1);
-  assert.equal(llm.adapters.get(provider)?.adapter, adapter);
-});
-
-it("uses one plain JSON request when capability is missing, changes, or tools are disabled", async () => {
-  const { sent, run, script } = fixture();
-  script.chunks = [text, finish("stop")];
-  for (const toolUpdate of [undefined, "unknown"]) {
-    script.toolUpdate = toolUpdate;
-    assert.equal(await run(), decision);
-  }
-  script.toolUpdate = "in-history";
-  script.toolChoice = "none";
+it("accepts the registered initial decision tool without mutating the request", async () => {
+  const { sent, run } = fixture();
+  assert.equal(hasReminderDecisionTool(baseRequest), true);
   assert.equal(await run(), decision);
-  script.toolChoice = undefined;
-  script.nativeWebSearch = true;
-  assert.equal(await run({ tools: [{ name: "web_search", description: "Search", parameters: {} }] }), decision);
-  assert.deepEqual(sent.map(x => x.choice), [undefined, undefined, "none", "none"]);
-  assert.ok(sent.every(x => x.tools === context.tools && x.messages === context.messages));
-  script.chunks = [call(), finish("tool-calls")];
-  script.nativeWebSearch = false;
-  assert.equal(await run({ tools: [{ name: "web_search", description: "Local", parameters: {} }] }), decision);
-  assert.ok(sent.at(-1)?.messages.at(-2)?.toolsAdded);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]?.tools, baseRequest.tools);
+  assert.equal(sent[0]?.messages, baseRequest.messages);
 });
 
-it("only consumes a single complete decision from a tool declared by this exact review", async () => {
+it("accepts plain JSON stop replies regardless of whether the decision tool is present", async () => {
+  const { script, run } = fixture();
+  script.chunks = [text, finish("stop")];
+  assert.equal(await run(), decision);
+  assert.equal(await run({ tools: [] }), decision);
+  assert.equal(await run({ tools: undefined }), decision);
+});
+
+it("takes only the final decision arguments after hosted search progress and never dispatches local calls", async () => {
+  const { script, run } = fixture();
+  const tools = [
+    { name: "web_search", description: "Search", parameters: {} },
+    REMINDER_DECISION_TOOL_SCHEMA,
+  ];
+  script.chunks = [
+    { type: "text-delta", index: 0, text: "Checking the reference." },
+    { type: "reasoning-delta", index: 1, text: "Search completed" },
+    call("submit_reply_review", 2),
+    { type: "text-delta", index: 3, text: "\n" },
+    finish("tool-calls"),
+  ];
+  assert.equal(await run({ tools }), decision);
+  script.chunks = [call("web_search"), call("submit_reply_review", 1), finish("tool-calls")];
+  assert.equal(await run({ tools }), null);
+});
+
+it("only consumes a single complete decision from the declared initial decision tool", async () => {
   const { run, script } = fixture();
   for (const chunks of [
     [call("memory_create"), finish("tool-calls")],
-    [call(), call("litemem_decision", 1), finish("tool-calls")],
+    [call(), call("submit_reply_review", 1), finish("tool-calls")],
     [call(), text, finish("tool-calls")],
     [call(), finish("error")],
     [call(), finish("max-tokens")],
@@ -141,11 +87,7 @@ it("only consumes a single complete decision from a tool declared by this exact 
     assert.equal(await run(), null);
   }
   script.chunks = [call(), finish("tool-calls")];
-  script.context = { ...context, tools: [{ name: "litemem_decision" }] };
-  assert.equal(await run(), null);
-  script.context = { ...context, tools: [] };
-  assert.equal(await run(), null);
-  script.context = context;
-  script.toolUpdate = undefined;
-  assert.equal(await run(), null);
+  assert.equal(await run({ tools: [] }), null);
+  assert.equal(await run({ tools: undefined }), null);
+  assert.equal(await run({ purpose: "other" }), null);
 });
