@@ -39,6 +39,9 @@
         recentRevisions: "/api/local/litemem-manager/revisions/recent",
         consolidator: "/api/local/litemem-manager/consolidator",
         consolidatorRun: "/api/local/litemem-manager/consolidator/run",
+        config: "/api/local/litemem-manager/config",
+        configTestEmbedding: "/api/local/litemem-manager/config/test-embedding",
+        reindex: "/api/local/litemem-manager/reindex",
       };
 
       const KINDS = ["preference", "experience", "fact", "skill"];
@@ -60,6 +63,7 @@
           tabTrash: "回收站与归档",
           tabDoctor: "健康体检",
           tabLogs: "运行日志",
+          tabSettings: "设置",
           searchModeKeyword: "关键词筛选",
           searchModeSemantic: "语义混合检索",
           searchPlaceholderKeyword: "筛选标题、正文、关键词、适用场景…",
@@ -258,6 +262,83 @@
           minutesAgo: (m) => `${m} 分钟前`,
           hoursAgo: (h) => `${h} 小时前`,
           daysAgo: (d) => `${d} 天前`,
+          // Settings tab
+          settingsPathLabel: "配置文件",
+          settingsNotCreated: "尚未创建（保存后自动生成）",
+          settingsUnsaved: "有未保存的修改",
+          settingsSynced: "已同步",
+          settingsDiscardBtn: "放弃修改",
+          settingsSaveBtn: "保存设置",
+          settingsSavingBtn: "保存中…",
+          settingsResetField: "恢复默认",
+          settingsEnvOverrideBadge: (envVar) =>
+            envVar ? `环境变量 ${envVar} 优先` : "环境变量优先",
+          settingsCliOverrideBadge: "CLI 参数优先",
+          settingsCustomBadge: "已自定义",
+          settingsAdapterOverrideBadge: "分端覆写",
+          settingsRestartCoreBadge: "需重启 Core",
+          settingsRestartDshBadge: "需重启 DSH",
+          settingsRestartCodexBadge: "需重启 Codex",
+          settingsHotReloadBadge: "Core 热生效",
+          settingsReindexBannerTitle: "建议重建向量索引",
+          settingsReindexBannerHint: (model, existing) =>
+            existing
+              ? `当前配置模型为 ${model}，与库内现有向量（${existing}）不一致或存在缺失向量。`
+              : `当前配置模型为 ${model}，库内存在尚未生成向量的活跃记忆。`,
+          settingsReindexBtn: "立即重建向量索引",
+          settingsReindexingBtn: "正在重建索引…",
+          settingsReindexDone: (updated, skipped, failed) =>
+            `向量索引重建完成：更新 ${updated} 条，跳过 ${skipped} 条，失败 ${failed} 条。`,
+          settingsReindexBusy: "后台已有重建索引任务正在执行，请稍后再试。",
+          settingsConflictTitle: "配置文件已被外部修改 (409 CONFIG_CONFLICT)",
+          settingsConflictHint: "请先重新加载最新配置文件后再保存修改。",
+          settingsReloadLatest: "重新加载最新配置",
+          settingsSaveFeedbackTitle: "配置已保存",
+          settingsAppliedNowLabel: "Core 已即时生效",
+          settingsRestartRequiredLabel: "需重启以生效",
+          settingsNoRestartNeeded: "无需重启进程。",
+          settingsRestartTargetCore: "Core 服务",
+          settingsRestartTargetDsh: "DSH 宿主",
+          settingsRestartTargetCodex: "Codex CLI",
+          settingsSecEmbedding: "Embedding 向量服务",
+          settingsSecRecall: "轮初召回 (Recall Gate)",
+          settingsSecReminder: "回复前复核 (Reminder)",
+          settingsSecSidecar: "旁路模式 (Sidecar)",
+          settingsSecWorkspace: "工作区与历史检索",
+          settingsSecConsolidator: "后台自动整理 (Consolidator)",
+          settingsSecServer: "服务与存储",
+          settingsSecOverrides: "分端覆写 (DSH / Codex)",
+          settingsSecAdvanced: "高级调优",
+          settingsShowSection: "展开",
+          settingsHideSection: "收起",
+          settingsKeyModeLabel: "密钥来源方式",
+          settingsKeyModeEnv: "引用环境变量 (api_key_env)",
+          settingsKeyModeDirect: "直接填写密钥 (api_key)",
+          settingsKeyConfigured: (masked) => `已保存密钥：${masked || "****"}（留空则保留原密钥）`,
+          settingsKeyExplicitEmpty: "已设为本地免认证（空密钥，不回退 OPENAI_API_KEY）",
+          settingsKeyNotConfigured: "未保存直填密钥（将按默认回退环境变量 OPENAI_API_KEY）",
+          settingsKeyPlaceholderKeep: "留空以保留既有密钥，输入新密钥以替换…",
+          settingsKeyPlaceholderNew: "输入 Embedding API Key（可选）…",
+          settingsKeyClearBtn: "清除密钥（本地免认证）",
+          settingsKeyNoAuthBtn: "不使用密钥（本地免认证）",
+          settingsKeyWillClear: "保存时将写入空密钥（本地免认证，不回退 OPENAI_API_KEY）",
+          settingsKeyResetDefaultBtn: "恢复默认（允许回退环境）",
+          settingsKeyWillResetDefault: "保存时将移除文件中的密钥配置，恢复默认回退 OPENAI_API_KEY",
+          settingsKeyCancelClear: "撤销",
+          settingsTestEmbeddingBtn: "测试连接",
+          settingsTestingEmbeddingBtn: "测试中…",
+          settingsTestReady: (model, dims, ms) => `连接成功 · ${model} · ${dims} 维 · ${ms}ms`,
+          settingsTestDisabled: "Embedding 已禁用（将使用纯 BM25 词法检索）",
+          settingsTestFailed: (err) => `连接失败：${err || "未知错误"}`,
+          settingsAddDirBtn: "+ 添加目录",
+          settingsRemoveDirBtn: "删除",
+          settingsEmptyDirs: "暂无只读目录（所有工作区均允许写入记忆）。",
+          settingsDirPlaceholder: "例如 ~/.dsh/temp-workspaces 或 /tmp/readonly",
+          settingsInheritOption: (val) => `继承通用配置（当前：${val}）`,
+          settingsCodexForkNote: "Codex 适配器固定使用 fork 模式，不支持 parallel_shadow。",
+          settingsInvalidNumber: (label) => `字段「${label}」必须是有效数字。`,
+          settingsOptOn: "开启",
+          settingsOptOff: "关闭",
         },
         en: {
           sidebarLabel: "Memory",
@@ -273,6 +354,7 @@
           tabTrash: "Trash & Archive",
           tabDoctor: "Doctor",
           tabLogs: "Activity Logs",
+          tabSettings: "Settings",
           searchModeKeyword: "Keyword Filter",
           searchModeSemantic: "Semantic Hybrid",
           searchPlaceholderKeyword: "Filter title, content, keywords, applies_when…",
@@ -471,6 +553,84 @@
           minutesAgo: (m) => `${m}m ago`,
           hoursAgo: (h) => `${h}h ago`,
           daysAgo: (d) => `${d}d ago`,
+          // Settings tab
+          settingsPathLabel: "Config file",
+          settingsNotCreated: "Not created yet (will be created on save)",
+          settingsUnsaved: "Unsaved changes",
+          settingsSynced: "Saved",
+          settingsDiscardBtn: "Discard",
+          settingsSaveBtn: "Save Settings",
+          settingsSavingBtn: "Saving…",
+          settingsResetField: "Reset",
+          settingsEnvOverrideBadge: (envVar) =>
+            envVar ? `Env ${envVar} takes precedence` : "Env var takes precedence",
+          settingsCliOverrideBadge: "CLI flag takes precedence",
+          settingsCustomBadge: "Custom",
+          settingsAdapterOverrideBadge: "Adapter override",
+          settingsRestartCoreBadge: "Core restart",
+          settingsRestartDshBadge: "DSH restart",
+          settingsRestartCodexBadge: "Codex restart",
+          settingsHotReloadBadge: "Core hot-reload",
+          settingsReindexBannerTitle: "Vector reindex recommended",
+          settingsReindexBannerHint: (model, existing) =>
+            existing
+              ? `Configured model is ${model}, which differs from existing vectors (${existing}) or has missing vectors.`
+              : `Configured model is ${model}, and some active memories are missing vectors.`,
+          settingsReindexBtn: "Rebuild Vector Index Now",
+          settingsReindexingBtn: "Reindexing…",
+          settingsReindexDone: (updated, skipped, failed) =>
+            `Reindex completed: ${updated} updated, ${skipped} skipped, ${failed} failed.`,
+          settingsReindexBusy: "A reindex operation is already in progress. Try again shortly.",
+          settingsConflictTitle: "Configuration changed externally (409 CONFIG_CONFLICT)",
+          settingsConflictHint: "Reload the latest config.toml before saving your changes.",
+          settingsReloadLatest: "Reload Latest Config",
+          settingsSaveFeedbackTitle: "Settings saved",
+          settingsAppliedNowLabel: "Applied immediately in Core",
+          settingsRestartRequiredLabel: "Restart required",
+          settingsNoRestartNeeded: "No process restart required.",
+          settingsRestartTargetCore: "Core service",
+          settingsRestartTargetDsh: "DSH host",
+          settingsRestartTargetCodex: "Codex CLI",
+          settingsSecEmbedding: "Embedding Service",
+          settingsSecRecall: "Turn-Start Recall (Recall Gate)",
+          settingsSecReminder: "Pre-Reply Review (Reminder)",
+          settingsSecSidecar: "Sidecar Mode",
+          settingsSecWorkspace: "Workspace & Session Search",
+          settingsSecConsolidator: "Background Auto-Consolidation",
+          settingsSecServer: "Server & Storage",
+          settingsSecOverrides: "Per-Adapter Overrides (DSH / Codex)",
+          settingsSecAdvanced: "Advanced Tuning",
+          settingsShowSection: "Expand",
+          settingsHideSection: "Collapse",
+          settingsKeyModeLabel: "API key mode",
+          settingsKeyModeEnv: "Reference env var (api_key_env)",
+          settingsKeyModeDirect: "Direct key (api_key)",
+          settingsKeyConfigured: (masked) =>
+            `Saved key: ${masked || "****"} (leave blank to keep)`,
+          settingsKeyExplicitEmpty: "Local no-auth (explicit empty key; does not fall back to OPENAI_API_KEY)",
+          settingsKeyNotConfigured: "No direct key saved (falls back to OPENAI_API_KEY by default)",
+          settingsKeyPlaceholderKeep: "Leave blank to keep existing key, or enter a new key…",
+          settingsKeyPlaceholderNew: "Enter Embedding API key (optional)…",
+          settingsKeyClearBtn: "Clear key (no auth)",
+          settingsKeyNoAuthBtn: "No key (local no-auth)",
+          settingsKeyWillClear: "Will save explicit empty key (local no-auth, no OPENAI_API_KEY fallback)",
+          settingsKeyResetDefaultBtn: "Reset to default (env fallback)",
+          settingsKeyWillResetDefault: "Will remove file key settings and restore default OPENAI_API_KEY fallback",
+          settingsKeyCancelClear: "Undo",
+          settingsTestEmbeddingBtn: "Test Connection",
+          settingsTestingEmbeddingBtn: "Testing…",
+          settingsTestReady: (model, dims, ms) => `Connected · ${model} · ${dims} dims · ${ms}ms`,
+          settingsTestDisabled: "Embedding is disabled (BM25-only retrieval)",
+          settingsTestFailed: (err) => `Connection failed: ${err || "Unknown error"}`,
+          settingsAddDirBtn: "+ Add Directory",
+          settingsRemoveDirBtn: "Remove",
+          settingsEmptyDirs: "No read-only directories configured.",
+          settingsDirPlaceholder: "e.g. ~/.dsh/temp-workspaces or /tmp/readonly",
+          settingsInheritOption: (val) => `Inherit common (current: ${val})`,
+          settingsCodexForkNote: "Codex always uses fork mode; parallel_shadow is not supported.",
+          settingsInvalidNumber: (label) => `Field "${label}" must be a valid number.`,
+          settingsOptOn: "Enabled",
+          settingsOptOff: "Disabled",
         },
       };
 
@@ -1524,6 +1684,137 @@
   gap: 10px;
   flex-wrap: wrap;
 }
+.lmm-settings-view {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px clamp(16px, 3vw, 32px) 40px max(var(--dsh-frame-leading-clearance, 0px), clamp(16px, 3vw, 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.lmm-settings-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--dsw-radius-md, 8px);
+  border: 0.5px solid var(--dsw-alias-border-l2, rgba(127, 127, 127, 0.3));
+  background: var(--dsw-alias-bg-layer-1, #ffffff);
+}
+.lmm-settings-card {
+  padding: 14px 16px;
+  border-radius: var(--dsw-radius-md, 8px);
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.26));
+  background: var(--dsw-alias-bg-layer-1, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.lmm-settings-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.lmm-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px 16px;
+}
+.lmm-setting-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.lmm-setting-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.lmm-setting-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary, #1f2328);
+}
+.lmm-setting-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.lmm-reset-btn {
+  border: 0;
+  background: transparent;
+  padding: 0 4px;
+  color: var(--dsw-alias-brand-primary, #2563eb);
+  font-size: 11px;
+  cursor: pointer;
+}
+.lmm-reset-btn:hover {
+  text-decoration: underline;
+}
+.lmm-dir-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.lmm-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.lmm-settings-subgrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 12px;
+}
+.lmm-settings-subcard {
+  padding: 12px;
+  border-radius: var(--dsw-radius-md, 8px);
+  border: 0.5px solid var(--dsw-alias-border-l3, rgba(127, 127, 127, 0.24));
+  background: var(--dsw-alias-bg-layer-2, rgba(127, 127, 127, 0.04));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.lmm-settings-feedback {
+  padding: 10px 14px;
+  border-radius: var(--dsw-radius-md, 8px);
+  border: 0.5px solid rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+}
+.lmm-settings-reindex-banner {
+  padding: 12px 14px;
+  border-radius: var(--dsw-radius-md, 8px);
+  border: 0.5px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.12);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.lmm-settings-toggle-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
 `;
 
       function installStyles() {
@@ -1587,6 +1878,363 @@
           h("path", { d: "M12 13h5" }),
           h("path", { d: "M12 17h3" }),
         );
+      }
+
+      function getByDotPath(obj, dotPath) {
+        if (!obj || typeof obj !== "object") return undefined;
+        const parts = dotPath.split(".");
+        let cur = obj;
+        for (const part of parts) {
+          if (!cur || typeof cur !== "object" || Array.isArray(cur)) return undefined;
+          if (!Object.prototype.hasOwnProperty.call(cur, part)) return undefined;
+          cur = cur[part];
+        }
+        return cur;
+      }
+
+      function setByDotPath(target, dotPath, value) {
+        const parts = dotPath.split(".");
+        let cur = target;
+        for (let i = 0; i < parts.length - 1; i++) {
+          const key = parts[i];
+          if (!cur[key] || typeof cur[key] !== "object" || Array.isArray(cur[key])) {
+            cur[key] = {};
+          }
+          cur = cur[key];
+        }
+        cur[parts[parts.length - 1]] = value;
+      }
+
+      const SETTINGS_COMMON_DEFAULTS = {
+        "server.host": "127.0.0.1",
+        "server.port": 1940,
+        "server.url": "",
+        "server.max_body_bytes": 2097152,
+        "storage.db_path": "~/.litemem/litemem.db",
+        "storage.skill_assets_dir": "",
+        "embedding.enabled": true,
+        "embedding.base_url": "http://localhost:4141/v1",
+        "embedding.model": "text-embedding-3-small",
+        "embedding.api_key_env": "",
+        "embedding.timeout_ms": 5000,
+        "embedding.batch_size": 32,
+        "embedding.query_instruction": "",
+        "workspace.read_only_dirs": [],
+        "recall.mode": "session_gate",
+        "recall.limit": 5,
+        "recall.gate_candidate_limit": 10,
+        "recall.gate_timeout_ms": 15000,
+        "recall.gate_provider": "",
+        "recall.gate_model": "",
+        "recall.gate_reasoning_effort": "",
+        "reminder.enabled": true,
+        "reminder.timeout_ms": 25000,
+        "reminder.max_continuations": 2,
+        "sidecar.mode": "auto",
+        "sidecar.parallel_shadow_model_patterns": ["gemini"],
+        "sidecar.shadow_provider": "",
+        "sidecar.shadow_model": "",
+        "sidecar.shadow_reasoning_effort": "",
+        "sidecar.shadow_max_context_tokens": "",
+        "sidecar.compaction_trigger_ratio": 0.75,
+        "sidecar.compaction_target_ratio": 0.5,
+        "consolidator.enabled": true,
+        "consolidator.state_path": "",
+        "consolidator.write_threshold": 20,
+        "consolidator.min_interval_ms": 86400000,
+        "consolidator.weekly_interval_ms": 604800000,
+        "consolidator.max_clusters": 5,
+        "consolidator.max_writes": 10,
+        "consolidator.max_deletes": 3,
+        "consolidator.timeout_ms": 180000,
+        "consolidator.review_cooldown_ms": 2592000000,
+        "session_search.enabled": true,
+        "session_search.sessions_dir": "",
+        "session_search.db_path": "",
+        "session_search.default_max_tokens": 3500,
+        "session_search.sync_budget_ms": 2500,
+        "bootstrap.max_tokens": 5000,
+        "bootstrap.title_map_limit": 20,
+        "bootstrap.title_map_reserved_tokens": 1000,
+        "retrieval.rrf_k": 60,
+        "retrieval.bm25_topk": 30,
+        "retrieval.vec_topk": 30,
+        "retrieval.scope_boost": 1.1,
+        "retrieval.other_repo_boost": 0.8,
+        "retrieval.default_search_limit": 10,
+        "retrieval.max_query_tokens": 64,
+        "conflict_guard.cosine_threshold": 0.84,
+        "conflict_guard.lexical_overlap_threshold": 0.62,
+        "conflict_guard.title_overlap_threshold": 0.8,
+        "conflict_guard.max_similar": 3,
+        "d2d_calibration.mode": "auto",
+        "recall.heuristic.consensus_min_vec": 0.44,
+        "recall.heuristic.strong_vec_threshold": 0.64,
+        "recall.heuristic.strong_bm25_threshold": 4.0,
+        "recall.heuristic.title_keyword_min_coverage": 0.5,
+        "recall.heuristic.cross_repo_consensus_min_vec": 0.5,
+        "recall.heuristic.cross_repo_strong_vec_threshold": 0.72,
+        "recall.heuristic.cross_repo_strong_bm25_threshold": 6.0,
+        "recall.heuristic.cross_repo_title_keyword_min_coverage": 0.65,
+        "recall.heuristic.embedding_timeout_ms": 1200,
+        "doctor.stale_fact_days": 90,
+        "doctor.near_duplicate_cosine": 0.76,
+        "doctor.skill_promote_cosine": 0.68,
+        "doctor.skill_absorb_cosine": 0.7,
+        "doctor.usage_flush_interval_ms": 5000,
+        "watcher.step_interval": 4,
+        "watcher.max_rounds": 3,
+        "watcher.max_selected": 3,
+        "watcher.timeout_ms": 25000,
+        "extractor.max_rounds": 5,
+        "extractor.timeout_ms": 45000,
+        "extractor.writer_lease_ttl_ms": 60000,
+        "extractor.writer_lease_wait_ms": 30000,
+        "extractor.throttle_user_turns": 5,
+        "extractor.idle_flush_ms": 3600000,
+        "client.http_timeout_ms": 5000,
+        "client.skip_subagent_sessions": true,
+        "client.activity_store_path": "",
+      };
+
+      const SETTINGS_ALLOW_EMPTY_STRINGS = new Set([
+        "embedding.api_key_env",
+        "embedding.query_instruction",
+        "consolidator.state_path",
+        "client.activity_store_path",
+      ]);
+
+      const SETTINGS_INT_FIELDS = new Set([
+        "server.port",
+        "server.max_body_bytes",
+        "embedding.timeout_ms",
+        "embedding.batch_size",
+        "recall.limit",
+        "recall.gate_candidate_limit",
+        "recall.gate_timeout_ms",
+        "recall.heuristic.embedding_timeout_ms",
+        "reminder.timeout_ms",
+        "reminder.max_continuations",
+        "sidecar.shadow_max_context_tokens",
+        "consolidator.write_threshold",
+        "consolidator.min_interval_ms",
+        "consolidator.weekly_interval_ms",
+        "consolidator.max_clusters",
+        "consolidator.max_writes",
+        "consolidator.max_deletes",
+        "consolidator.timeout_ms",
+        "consolidator.review_cooldown_ms",
+        "session_search.default_max_tokens",
+        "session_search.sync_budget_ms",
+        "bootstrap.max_tokens",
+        "bootstrap.title_map_limit",
+        "bootstrap.title_map_reserved_tokens",
+        "retrieval.rrf_k",
+        "retrieval.bm25_topk",
+        "retrieval.vec_topk",
+        "retrieval.default_search_limit",
+        "retrieval.max_query_tokens",
+        "conflict_guard.max_similar",
+        "doctor.stale_fact_days",
+        "doctor.usage_flush_interval_ms",
+        "watcher.step_interval",
+        "watcher.max_rounds",
+        "watcher.max_selected",
+        "watcher.timeout_ms",
+        "extractor.max_rounds",
+        "extractor.timeout_ms",
+        "extractor.writer_lease_ttl_ms",
+        "extractor.writer_lease_wait_ms",
+        "extractor.throttle_user_turns",
+        "extractor.idle_flush_ms",
+        "client.http_timeout_ms",
+        "adapters.codex.idle_exit_ms",
+      ]);
+
+      const SETTINGS_FLOAT_FIELDS = new Set([
+        "sidecar.compaction_trigger_ratio",
+        "sidecar.compaction_target_ratio",
+        "retrieval.scope_boost",
+        "retrieval.other_repo_boost",
+        "conflict_guard.cosine_threshold",
+        "conflict_guard.lexical_overlap_threshold",
+        "conflict_guard.title_overlap_threshold",
+        "recall.heuristic.consensus_min_vec",
+        "recall.heuristic.strong_vec_threshold",
+        "recall.heuristic.strong_bm25_threshold",
+        "recall.heuristic.title_keyword_min_coverage",
+        "recall.heuristic.cross_repo_consensus_min_vec",
+        "recall.heuristic.cross_repo_strong_vec_threshold",
+        "recall.heuristic.cross_repo_strong_bm25_threshold",
+        "recall.heuristic.cross_repo_title_keyword_min_coverage",
+        "doctor.near_duplicate_cosine",
+        "doctor.skill_promote_cosine",
+        "doctor.skill_absorb_cosine",
+      ]);
+
+      function deriveInitialApiKeyMode(snap) {
+        const fileEmb = snap && snap.file && snap.file.embedding ? snap.file.embedding : null;
+        if (fileEmb && typeof fileEmb.api_key_env === "string" && fileEmb.api_key_env.trim().length > 0) {
+          return "env";
+        }
+        if (fileEmb && fileEmb.api_key_configured !== undefined) {
+          return "direct";
+        }
+        return "env";
+      }
+
+      /**
+       * Single source of truth for embedding API key save & test-embedding semantics,
+       * guaranteeing 100% alignment between POST /config/test-embedding and PATCH /config.
+       */
+      function resolvePendingApiKeyIntent(params) {
+        const snap = params.snapshot;
+        const apiKeyMode = params.apiKeyMode;
+        const apiKeyInput = typeof params.apiKeyInput === "string" ? params.apiKeyInput : "";
+        const apiKeyAction = params.apiKeyAction || "keep"; // "keep" | "clear_empty" | "reset_default"
+        const hasDraftKeyEnv = Boolean(params.hasDraftKeyEnv);
+        const draftKeyEnv = typeof params.draftKeyEnv === "string" ? params.draftKeyEnv : undefined;
+        const unsetKeyEnv = Boolean(params.unsetKeyEnv);
+
+        const fileEmb = snap && snap.file && snap.file.embedding ? snap.file.embedding : {};
+        const fileHasDirectKey = fileEmb.api_key_configured === true;
+        const fileHasExplicitEmptyDirectKey = fileEmb.api_key_configured === false;
+        const fileHasAnyDirectKey = fileEmb.api_key_configured !== undefined;
+        const fileKeyEnv = typeof fileEmb.api_key_env === "string" ? fileEmb.api_key_env : undefined;
+        const fileHasNonEmptyKeyEnv = typeof fileKeyEnv === "string" && fileKeyEnv.trim().length > 0;
+        const fileHasAnyKeyEnv = fileKeyEnv !== undefined;
+
+        const keySource = snap && snap.sources ? snap.sources["embedding.api_key"] : null;
+        const higherPrecedenceOverride = Boolean(
+          keySource &&
+            (keySource.source === "cli" ||
+              (keySource.source === "env" && keySource.envVar === "LITEMEM_EMBEDDING_API_KEY")),
+        );
+        const initialMode = deriveInitialApiKeyMode(snap);
+        const modeSwitched = apiKeyMode !== initialMode;
+
+        const patchEntries = [];
+        const unsetPaths = [];
+        let testKeyPayload = {};
+
+        if (apiKeyAction === "clear_empty") {
+          patchEntries.push(["embedding.api_key", ""]);
+          patchEntries.push(["embedding.api_key_env", ""]);
+          testKeyPayload = higherPrecedenceOverride ? { use_saved_key: true } : { api_key: "" };
+          return { patchEntries, unsetPaths, testKeyPayload, hasChanges: true };
+        }
+
+        if (apiKeyAction === "reset_default") {
+          if (fileHasAnyDirectKey) unsetPaths.push("embedding.api_key");
+          if (fileHasAnyKeyEnv) unsetPaths.push("embedding.api_key_env");
+          testKeyPayload = higherPrecedenceOverride
+            ? { use_saved_key: true }
+            : { api_key_env: "OPENAI_API_KEY" };
+          return {
+            patchEntries,
+            unsetPaths,
+            testKeyPayload,
+            hasChanges: unsetPaths.length > 0,
+          };
+        }
+
+        if (apiKeyMode === "direct") {
+          if (apiKeyInput.length > 0) {
+            patchEntries.push(["embedding.api_key", apiKeyInput]);
+            if (fileHasAnyKeyEnv) unsetPaths.push("embedding.api_key_env");
+            testKeyPayload = higherPrecedenceOverride
+              ? { use_saved_key: true }
+              : { api_key: apiKeyInput };
+            return { patchEntries, unsetPaths, testKeyPayload, hasChanges: true };
+          }
+          if (fileHasNonEmptyKeyEnv) {
+            if (fileHasDirectKey) {
+              unsetPaths.push("embedding.api_key_env");
+              testKeyPayload = higherPrecedenceOverride
+                ? { use_saved_key: true }
+                : { use_saved_key: true, api_key_env: "" };
+            } else {
+              patchEntries.push(["embedding.api_key", ""]);
+              patchEntries.push(["embedding.api_key_env", ""]);
+              testKeyPayload = higherPrecedenceOverride ? { use_saved_key: true } : { api_key: "" };
+            }
+            return { patchEntries, unsetPaths, testKeyPayload, hasChanges: true };
+          }
+          if (higherPrecedenceOverride || fileHasDirectKey) {
+            testKeyPayload = { use_saved_key: true };
+          } else if (fileHasExplicitEmptyDirectKey || fileKeyEnv === "") {
+            testKeyPayload = { api_key: "" };
+          } else {
+            testKeyPayload = { use_saved_key: true };
+          }
+          return { patchEntries, unsetPaths, testKeyPayload, hasChanges: false };
+        }
+
+        // apiKeyMode === "env"
+        const effectiveKeyEnv = unsetKeyEnv
+          ? undefined
+          : hasDraftKeyEnv
+            ? String(draftKeyEnv || "").trim()
+            : fileKeyEnv !== undefined
+              ? fileKeyEnv.trim()
+              : undefined;
+
+        if (unsetKeyEnv) {
+          if (fileHasAnyKeyEnv) unsetPaths.push("embedding.api_key_env");
+          if (fileHasAnyDirectKey) unsetPaths.push("embedding.api_key");
+          testKeyPayload = higherPrecedenceOverride
+            ? { use_saved_key: true }
+            : { api_key_env: "OPENAI_API_KEY" };
+          return {
+            patchEntries,
+            unsetPaths,
+            testKeyPayload,
+            hasChanges: unsetPaths.length > 0,
+          };
+        }
+
+        if (effectiveKeyEnv && effectiveKeyEnv.length > 0) {
+          const envChanged = hasDraftKeyEnv && effectiveKeyEnv !== (fileKeyEnv || "").trim();
+          if (envChanged || modeSwitched) {
+            patchEntries.push(["embedding.api_key_env", effectiveKeyEnv]);
+            if (fileHasAnyDirectKey) unsetPaths.push("embedding.api_key");
+          }
+          testKeyPayload = higherPrecedenceOverride
+            ? { use_saved_key: true }
+            : envChanged || modeSwitched
+              ? { api_key_env: effectiveKeyEnv }
+              : { use_saved_key: true };
+          return {
+            patchEntries,
+            unsetPaths,
+            testKeyPayload,
+            hasChanges: patchEntries.length > 0 || unsetPaths.length > 0,
+          };
+        }
+
+        if (hasDraftKeyEnv && effectiveKeyEnv === "") {
+          patchEntries.push(["embedding.api_key_env", ""]);
+          if (fileHasAnyDirectKey) unsetPaths.push("embedding.api_key");
+          testKeyPayload = higherPrecedenceOverride ? { use_saved_key: true } : { api_key: "" };
+          return { patchEntries, unsetPaths, testKeyPayload, hasChanges: true };
+        }
+
+        if (fileKeyEnv === "") {
+          testKeyPayload = higherPrecedenceOverride ? { use_saved_key: true } : { api_key: "" };
+          return { patchEntries, unsetPaths, testKeyPayload, hasChanges: false };
+        }
+
+        if (fileHasDirectKey) {
+          testKeyPayload = { use_saved_key: true };
+          return { patchEntries, unsetPaths, testKeyPayload, hasChanges: false };
+        }
+        if (fileHasExplicitEmptyDirectKey) {
+          testKeyPayload = higherPrecedenceOverride ? { use_saved_key: true } : { api_key: "" };
+          return { patchEntries, unsetPaths, testKeyPayload, hasChanges: false };
+        }
+
+        testKeyPayload = { use_saved_key: true };
+        return { patchEntries, unsetPaths, testKeyPayload, hasChanges: false };
       }
 
       function makeEmptyForm(defaultScope) {
@@ -1696,6 +2344,23 @@
         const [similarCandidates, setSimilarCandidates] = React.useState(null);
         const [restoreConflictMem, setRestoreConflictMem] = React.useState(null);
 
+        // Settings tab state
+        const [configSnapshot, setConfigSnapshot] = React.useState(null);
+        const [configLoading, setConfigLoading] = React.useState(false);
+        const [configSaving, setConfigSaving] = React.useState(false);
+        const [configDraft, setConfigDraft] = React.useState({});
+        const [configUnsets, setConfigUnsets] = React.useState({});
+        const [apiKeyMode, setApiKeyMode] = React.useState("env"); // "env" | "direct"
+        const [apiKeyInput, setApiKeyInput] = React.useState("");
+        const [apiKeyAction, setApiKeyAction] = React.useState("keep"); // "keep" | "clear_empty" | "reset_default"
+        const [embeddingTesting, setEmbeddingTesting] = React.useState(false);
+        const [embeddingTestResult, setEmbeddingTestResult] = React.useState(null);
+        const [reindexing, setReindexing] = React.useState(false);
+        const [configSaveResult, setConfigSaveResult] = React.useState(null);
+        const [configConflict, setConfigConflict] = React.useState(false);
+        const [overridesExpanded, setOverridesExpanded] = React.useState(false);
+        const [advancedExpanded, setAdvancedExpanded] = React.useState(false);
+
         const [notice, setNotice] = React.useState(null);
         const [errorMsg, setErrorMsg] = React.useState(null);
 
@@ -1705,6 +2370,7 @@
         const healthDoctorReqSeqRef = React.useRef(0);
         const consolidatorReqSeqRef = React.useRef(0);
         const recentWritesReqSeqRef = React.useRef(0);
+        const configReqSeqRef = React.useRef(0);
         const cooldownOpSeqRef = React.useRef(0);
         const tabNavSeqRef = React.useRef(0);
         const triggerConsolidationOpSeqRef = React.useRef(0);
@@ -1718,14 +2384,50 @@
           healthDoctorReqSeqRef.current++;
           consolidatorReqSeqRef.current++;
           recentWritesReqSeqRef.current++;
+          configReqSeqRef.current++;
           setListLoading(false);
           setDoctorLoading(false);
           setConsolidatorLoading(false);
           setRecentWritesLoading(false);
+          setConfigLoading(false);
           setCooldownBusyFp(null);
           setErrorMsg(null);
           setNotice(null);
         }, []);
+
+        const syncConfigDraftFromSnapshot = React.useCallback((snap, opts) => {
+          setConfigDraft({});
+          setConfigUnsets({});
+          setApiKeyInput("");
+          setApiKeyAction("keep");
+          setConfigConflict(false);
+          if (opts && opts.preserveKeyMode) return;
+          setApiKeyMode(deriveInitialApiKeyMode(snap));
+        }, []);
+
+        const loadConfig = React.useCallback(async () => {
+          const seq = ++configReqSeqRef.current;
+          setConfigLoading(true);
+          setErrorMsg(null);
+          try {
+            const res = await apiFetch(ENDPOINTS.config);
+            if (seq !== configReqSeqRef.current) return;
+            if (res.ok && res.data) {
+              setConfigSnapshot(res.data);
+              syncConfigDraftFromSnapshot(res.data);
+            } else {
+              setErrorMsg((res.data && res.data.message) || msg.serviceOffline);
+            }
+          } catch {
+            if (seq === configReqSeqRef.current) {
+              setErrorMsg(msg.serviceOffline);
+            }
+          } finally {
+            if (seq === configReqSeqRef.current) {
+              setConfigLoading(false);
+            }
+          }
+        }, [syncConfigDraftFromSnapshot, msg.serviceOffline]);
 
         const loadConsolidator = React.useCallback(async () => {
           const seq = ++consolidatorReqSeqRef.current;
@@ -1903,7 +2605,7 @@
         );
 
         const loadList = React.useCallback(async () => {
-          if (view === "doctor" || view === "logs") {
+          if (view === "doctor" || view === "logs" || view === "settings") {
             listReqSeqRef.current++;
             setListLoading(false);
             return;
@@ -2070,6 +2772,9 @@
           if (view === "logs") {
             void loadRecentWrites();
           }
+          if (view === "settings") {
+            void loadConfig();
+          }
           if (selectedId && panelMode === "view") {
             void loadLiveDetail(selectedId);
           }
@@ -2078,6 +2783,7 @@
           loadHealthAndDoctor,
           loadList,
           loadRecentWrites,
+          loadConfig,
           loadLiveDetail,
           selectedId,
           panelMode,
@@ -2578,6 +3284,332 @@
           }
         }, [consolidator, triggeringConsolidation, loadConsolidator, msg]);
 
+        const updateConfigField = React.useCallback((dotPath, value) => {
+          setConfigDraft((prev) => ({ ...prev, [dotPath]: value }));
+          setConfigUnsets((prev) => {
+            if (!prev[dotPath]) return prev;
+            const next = { ...prev };
+            delete next[dotPath];
+            return next;
+          });
+        }, []);
+
+        const resetConfigField = React.useCallback(
+          (dotPath) => {
+            setConfigDraft((prev) => {
+              if (!Object.prototype.hasOwnProperty.call(prev, dotPath)) return prev;
+              const next = { ...prev };
+              delete next[dotPath];
+              return next;
+            });
+            const inFile =
+              configSnapshot &&
+              configSnapshot.file &&
+              getByDotPath(configSnapshot.file, dotPath) !== undefined;
+            if (inFile) {
+              setConfigUnsets((prev) => ({ ...prev, [dotPath]: true }));
+            }
+          },
+          [configSnapshot],
+        );
+
+        const getSettingValue = React.useCallback(
+          (dotPath) => {
+            if (Object.prototype.hasOwnProperty.call(configDraft, dotPath)) {
+              return configDraft[dotPath];
+            }
+            const isAdapterOverride =
+              dotPath.startsWith("adapters.dsh.") || dotPath.startsWith("adapters.codex.");
+            if (configUnsets[dotPath]) {
+              return isAdapterOverride ? undefined : SETTINGS_COMMON_DEFAULTS[dotPath];
+            }
+            if (configSnapshot && configSnapshot.file) {
+              const fileVal = getByDotPath(configSnapshot.file, dotPath);
+              if (fileVal !== undefined) return fileVal;
+            }
+            if (isAdapterOverride) {
+              return undefined;
+            }
+            if (configSnapshot && configSnapshot.effective) {
+              const coreVal = getByDotPath(configSnapshot.effective.core, dotPath);
+              if (coreVal !== undefined) return coreVal;
+              // If [adapters.dsh] overrides this field in file, fall back to common default for the common card
+              const dshFileOverride =
+                configSnapshot.file &&
+                getByDotPath(configSnapshot.file, `adapters.dsh.${dotPath}`) !== undefined;
+              if (!dshFileOverride) {
+                const dshVal = getByDotPath(configSnapshot.effective.adapters.dsh, dotPath);
+                if (dshVal !== undefined && dshVal !== null) return dshVal;
+              }
+            }
+            return SETTINGS_COMMON_DEFAULTS[dotPath];
+          },
+          [configDraft, configUnsets, configSnapshot],
+        );
+
+        const pendingApiKeyIntent = resolvePendingApiKeyIntent({
+          snapshot: configSnapshot,
+          apiKeyMode,
+          apiKeyInput,
+          apiKeyAction,
+          hasDraftKeyEnv: Object.prototype.hasOwnProperty.call(configDraft, "embedding.api_key_env"),
+          draftKeyEnv: configDraft["embedding.api_key_env"],
+          unsetKeyEnv: Boolean(configUnsets["embedding.api_key_env"]),
+        });
+
+        const hasNonKeyConfigChanges =
+          Object.keys(configDraft).some(
+            (k) => k !== "embedding.api_key" && k !== "embedding.api_key_env",
+          ) ||
+          Object.keys(configUnsets).some(
+            (k) => k !== "embedding.api_key" && k !== "embedding.api_key_env",
+          );
+
+        const hasUnsavedConfigChanges = hasNonKeyConfigChanges || pendingApiKeyIntent.hasChanges;
+
+        const handleDiscardConfig = React.useCallback(() => {
+          syncConfigDraftFromSnapshot(configSnapshot);
+          setEmbeddingTestResult(null);
+          setConfigSaveResult(null);
+          setErrorMsg(null);
+          setNotice(null);
+        }, [configSnapshot, syncConfigDraftFromSnapshot]);
+
+        const handleSaveConfig = React.useCallback(async () => {
+          if (!configSnapshot || configSaving) return;
+          setErrorMsg(null);
+          setNotice(null);
+          setConfigConflict(false);
+
+          const patchObj = {};
+          const unsetSet = new Set(
+            Object.keys(configUnsets).filter(
+              (k) => k !== "embedding.api_key" && k !== "embedding.api_key_env",
+            ),
+          );
+
+          for (const [dotPath, rawVal] of Object.entries(configDraft)) {
+            if (dotPath === "embedding.api_key" || dotPath === "embedding.api_key_env") {
+              continue;
+            }
+            if (SETTINGS_INT_FIELDS.has(dotPath) || SETTINGS_FLOAT_FIELDS.has(dotPath)) {
+              const strVal = typeof rawVal === "string" ? rawVal.trim() : String(rawVal ?? "").trim();
+              if (strVal.length === 0) {
+                unsetSet.add(dotPath);
+                continue;
+              }
+              const parsed = Number(strVal);
+              if (!Number.isFinite(parsed) || (SETTINGS_INT_FIELDS.has(dotPath) && !Number.isInteger(parsed))) {
+                setErrorMsg(msg.settingsInvalidNumber(dotPath));
+                return;
+              }
+              setByDotPath(patchObj, dotPath, parsed);
+              unsetSet.delete(dotPath);
+            } else if (dotPath === "workspace.read_only_dirs") {
+              const arr = Array.isArray(rawVal)
+                ? rawVal.map((s) => String(s || "").trim()).filter((s) => s.length > 0)
+                : [];
+              setByDotPath(patchObj, dotPath, arr);
+              unsetSet.delete(dotPath);
+            } else if (dotPath === "sidecar.parallel_shadow_model_patterns") {
+              const arr = Array.isArray(rawVal)
+                ? rawVal.map((s) => String(s || "").trim()).filter((s) => s.length > 0)
+                : String(rawVal || "")
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter((s) => s.length > 0);
+              if (arr.length === 0) {
+                unsetSet.add(dotPath);
+              } else {
+                setByDotPath(patchObj, dotPath, arr);
+                unsetSet.delete(dotPath);
+              }
+            } else if (typeof rawVal === "string") {
+              const trimmed = rawVal.trim();
+              if (trimmed.length === 0 && !SETTINGS_ALLOW_EMPTY_STRINGS.has(dotPath)) {
+                unsetSet.add(dotPath);
+              } else {
+                setByDotPath(patchObj, dotPath, trimmed);
+                unsetSet.delete(dotPath);
+              }
+            } else if (rawVal === undefined || rawVal === null) {
+              unsetSet.add(dotPath);
+            } else {
+              setByDotPath(patchObj, dotPath, rawVal);
+              unsetSet.delete(dotPath);
+            }
+          }
+
+          for (const [keyPath, keyVal] of pendingApiKeyIntent.patchEntries) {
+            setByDotPath(patchObj, keyPath, keyVal);
+            unsetSet.delete(keyPath);
+          }
+          for (const keyPath of pendingApiKeyIntent.unsetPaths) {
+            unsetSet.add(keyPath);
+          }
+
+          const hasPatch = Object.keys(patchObj).length > 0;
+          const unsetList = [...unsetSet];
+          if (!hasPatch && unsetList.length === 0) return;
+
+          setConfigSaving(true);
+          const navSeq = tabNavSeqRef.current;
+          try {
+            const payload = {
+              expected_etag: configSnapshot.etag,
+              ...(hasPatch ? { patch: patchObj } : {}),
+              ...(unsetList.length > 0 ? { unset: unsetList } : {}),
+            };
+            const res = await apiFetch(ENDPOINTS.config, {
+              method: "PATCH",
+              body: JSON.stringify(payload),
+            });
+            const isSameTab =
+              currentViewRef.current === "settings" && navSeq === tabNavSeqRef.current;
+            if (res.status === 409) {
+              setConfigConflict(true);
+              if (isSameTab) {
+                setErrorMsg((res.data && res.data.message) || msg.settingsConflictTitle);
+              }
+              return;
+            }
+            if (res.ok && res.data) {
+              setConfigSnapshot(res.data);
+              syncConfigDraftFromSnapshot(res.data, { preserveKeyMode: true });
+              setConfigSaveResult({
+                applied_immediately: Array.isArray(res.data.applied_immediately)
+                  ? res.data.applied_immediately
+                  : [],
+                restart_required: Array.isArray(res.data.restart_required)
+                  ? res.data.restart_required
+                  : [],
+                restart_fields:
+                  res.data.restart_fields && typeof res.data.restart_fields === "object"
+                    ? res.data.restart_fields
+                    : {},
+                reindex_required: Boolean(res.data.reindex_required),
+              });
+              if (isSameTab) {
+                setNotice(msg.settingsSaveFeedbackTitle);
+              }
+              void loadHealthAndDoctor();
+            } else if (isSameTab) {
+              setErrorMsg((res.data && res.data.message) || msg.serviceOffline);
+            }
+          } catch {
+            if (currentViewRef.current === "settings" && navSeq === tabNavSeqRef.current) {
+              setErrorMsg(msg.serviceOffline);
+            }
+          } finally {
+            setConfigSaving(false);
+          }
+        }, [
+          configSnapshot,
+          configSaving,
+          configDraft,
+          configUnsets,
+          pendingApiKeyIntent,
+          syncConfigDraftFromSnapshot,
+          loadHealthAndDoctor,
+          msg,
+        ]);
+
+        const handleTestEmbedding = React.useCallback(async () => {
+          if (embeddingTesting) return;
+          setEmbeddingTesting(true);
+          setEmbeddingTestResult(null);
+          setErrorMsg(null);
+          try {
+            const enabled = Boolean(getSettingValue("embedding.enabled"));
+            const baseUrl = String(getSettingValue("embedding.base_url") || "").trim();
+            const model = String(getSettingValue("embedding.model") || "").trim();
+            const rawTimeout = getSettingValue("embedding.timeout_ms");
+            const parsedTimeout = Number(rawTimeout);
+            const queryInstruction = String(getSettingValue("embedding.query_instruction") || "");
+
+            const payload = {
+              enabled,
+              ...(baseUrl ? { base_url: baseUrl } : {}),
+              ...(model ? { model } : {}),
+              ...(Number.isInteger(parsedTimeout) && parsedTimeout >= 100
+                ? { timeout_ms: parsedTimeout }
+                : {}),
+              query_instruction: queryInstruction,
+              ...pendingApiKeyIntent.testKeyPayload,
+            };
+
+            const res = await apiFetch(ENDPOINTS.configTestEmbedding, {
+              method: "POST",
+              body: JSON.stringify(payload),
+            });
+            if (res.data) {
+              setEmbeddingTestResult(res.data);
+            } else {
+              setEmbeddingTestResult({
+                ok: false,
+                status: "failed",
+                error: msg.serviceOffline,
+              });
+            }
+          } catch {
+            setEmbeddingTestResult({
+              ok: false,
+              status: "failed",
+              error: msg.serviceOffline,
+            });
+          } finally {
+            setEmbeddingTesting(false);
+          }
+        }, [embeddingTesting, getSettingValue, pendingApiKeyIntent, msg.serviceOffline]);
+
+        const handleRunReindex = React.useCallback(async () => {
+          if (reindexing) return;
+          setReindexing(true);
+          setErrorMsg(null);
+          setNotice(null);
+          const navSeq = tabNavSeqRef.current;
+          try {
+            const res = await apiFetch(ENDPOINTS.reindex, {
+              method: "POST",
+              body: JSON.stringify({ force: false }),
+            });
+            const isSameTab =
+              currentViewRef.current === "settings" && navSeq === tabNavSeqRef.current;
+            if (res.status === 409) {
+              if (isSameTab) setErrorMsg(msg.settingsReindexBusy);
+              return;
+            }
+            if (res.ok && res.data) {
+              if (isSameTab) {
+                setNotice(
+                  msg.settingsReindexDone(
+                    Number(res.data.embeddings_updated || 0),
+                    Number(res.data.embeddings_skipped || 0),
+                    Number(res.data.embeddings_failed || 0),
+                  ),
+                );
+              }
+              if (res.data.embedding_status) {
+                setConfigSnapshot((prev) =>
+                  prev ? { ...prev, embedding_status: res.data.embedding_status } : prev,
+                );
+              }
+              setConfigSaveResult((prev) =>
+                prev ? { ...prev, reindex_required: false } : prev,
+              );
+              void loadHealthAndDoctor();
+            } else if (isSameTab) {
+              setErrorMsg((res.data && res.data.message) || msg.serviceOffline);
+            }
+          } catch {
+            if (currentViewRef.current === "settings" && navSeq === tabNavSeqRef.current) {
+              setErrorMsg(msg.serviceOffline);
+            }
+          } finally {
+            setReindexing(false);
+          }
+        }, [reindexing, loadHealthAndDoctor, msg]);
+
         const handleReloadConflict = React.useCallback(() => {
           if (!conflictRecord) return;
           setDetail(conflictRecord);
@@ -2776,6 +3808,28 @@
                 msg.tabLogs,
                 consolidator && consolidator.last_summary && consolidator.last_summary.status === "error"
                   ? h("span", { className: "lmm-dot-danger", "aria-hidden": "true" })
+                  : null,
+              ),
+              h(
+                "button",
+                {
+                  type: "button",
+                  role: "tab",
+                  "aria-selected": view === "settings",
+                  "data-testid": "lmm-tab-settings",
+                  className: `lmm-nav-tab ${view === "settings" ? "lmm-nav-tab-active" : ""}`,
+                  onClick: () => {
+                    if (view === "settings") return;
+                    invalidateTabRequests();
+                    setView("settings");
+                    void loadConfig();
+                  },
+                },
+                msg.tabSettings,
+                configSnapshot &&
+                  configSnapshot.embedding_status &&
+                  configSnapshot.embedding_status.reindex_recommended
+                  ? h("span", { className: "lmm-dot-warn", "aria-hidden": "true" })
                   : null,
               ),
             ),
@@ -4708,6 +5762,1314 @@
           );
         };
 
+        const renderSettingsView = () => {
+          if (configLoading && !configSnapshot) {
+            return h("div", { className: "lmm-empty", "data-testid": "lmm-settings-view" }, msg.loading);
+          }
+
+          const snap = configSnapshot;
+          const sources = (snap && snap.sources) || {};
+          const fileObj = (snap && snap.file) || {};
+          const embStatus = (snap && snap.embedding_status) || null;
+          const fileEmb = fileObj.embedding || {};
+          const effEmb =
+            snap && snap.effective && snap.effective.core && snap.effective.core.embedding
+              ? snap.effective.core.embedding
+              : {};
+
+          const testIdFor = (dotPath) => `lmm-cfg-${dotPath.replaceAll(".", "-")}`;
+
+          const renderRestartBadge = (target) => {
+            if (target === "core") {
+              return h("span", { className: "lmm-badge lmm-badge-pin" }, msg.settingsRestartCoreBadge);
+            }
+            if (target === "dsh") {
+              return h("span", { className: "lmm-badge" }, msg.settingsRestartDshBadge);
+            }
+            if (target === "codex") {
+              return h("span", { className: "lmm-badge" }, msg.settingsRestartCodexBadge);
+            }
+            if (target === "hot") {
+              return h("span", { className: "lmm-badge lmm-pill-ok" }, msg.settingsHotReloadBadge);
+            }
+            return null;
+          };
+
+          const renderFieldChrome = (dotPath, label, control, opts) => {
+            const src = sources[dotPath];
+            const isInFile = getByDotPath(fileObj, dotPath) !== undefined;
+            const isDrafted = Object.prototype.hasOwnProperty.call(configDraft, dotPath);
+            const isUnset = Boolean(configUnsets[dotPath]);
+            const canReset = (isInFile && !isUnset) || isDrafted;
+            const badges = [];
+            if (src && src.source === "env") {
+              badges.push(
+                h(
+                  "span",
+                  {
+                    key: "env",
+                    className: "lmm-pill lmm-pill-warn",
+                    "data-testid": `${testIdFor(dotPath)}-env-badge`,
+                  },
+                  msg.settingsEnvOverrideBadge(src.envVar),
+                ),
+              );
+            } else if (src && src.source === "cli") {
+              badges.push(
+                h("span", { key: "cli", className: "lmm-pill lmm-pill-warn" }, msg.settingsCliOverrideBadge),
+              );
+            } else if (isInFile && !isUnset) {
+              badges.push(
+                h(
+                  "span",
+                  { key: "file", className: "lmm-badge" },
+                  src && src.source === "file:adapter"
+                    ? msg.settingsAdapterOverrideBadge
+                    : msg.settingsCustomBadge,
+                ),
+              );
+            }
+            if (opts && opts.restartBadge) {
+              badges.push(
+                h(React.Fragment, { key: "restart" }, renderRestartBadge(opts.restartBadge)),
+              );
+            }
+            return h(
+              "div",
+              { className: "lmm-setting-field", "data-testid": `${testIdFor(dotPath)}-field` },
+              h(
+                "div",
+                { className: "lmm-setting-head" },
+                h("label", { className: "lmm-setting-label" }, label),
+                h(
+                  "div",
+                  { className: "lmm-setting-badges" },
+                  ...badges,
+                  canReset
+                    ? h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "lmm-reset-btn",
+                          "data-testid": `${testIdFor(dotPath)}-reset`,
+                          onClick: () => resetConfigField(dotPath),
+                        },
+                        msg.settingsResetField,
+                      )
+                    : null,
+                ),
+              ),
+              control,
+              opts && opts.hint ? h("span", { className: "lmm-subtitle" }, opts.hint) : null,
+            );
+          };
+
+          const renderTextField = (dotPath, label, opts) => {
+            const val = getSettingValue(dotPath);
+            return renderFieldChrome(
+              dotPath,
+              label,
+              h("input", {
+                type: "text",
+                className: "lmm-input",
+                "data-testid": testIdFor(dotPath),
+                value: val === undefined || val === null ? "" : String(val),
+                placeholder: (opts && opts.placeholder) || "",
+                onChange: (e) => updateConfigField(dotPath, e.target.value),
+              }),
+              opts,
+            );
+          };
+
+          const renderNumberField = (dotPath, label, opts) => {
+            const val = getSettingValue(dotPath);
+            return renderFieldChrome(
+              dotPath,
+              label,
+              h("input", {
+                type: "number",
+                step: (opts && opts.step) || "any",
+                className: "lmm-input",
+                "data-testid": testIdFor(dotPath),
+                value: val === undefined || val === null ? "" : String(val),
+                placeholder: (opts && opts.placeholder) || "",
+                onChange: (e) => updateConfigField(dotPath, e.target.value),
+              }),
+              opts,
+            );
+          };
+
+          const renderBoolField = (dotPath, label, opts) => {
+            const val = Boolean(getSettingValue(dotPath));
+            return renderFieldChrome(
+              dotPath,
+              label,
+              h(
+                "label",
+                { className: "lmm-settings-toggle-row" },
+                h("input", {
+                  type: "checkbox",
+                  "data-testid": testIdFor(dotPath),
+                  checked: val,
+                  onChange: (e) => updateConfigField(dotPath, Boolean(e.target.checked)),
+                }),
+                h("span", null, val ? msg.settingsOptOn : msg.settingsOptOff),
+              ),
+              opts,
+            );
+          };
+
+          const renderSelectField = (dotPath, label, options, opts) => {
+            const val = getSettingValue(dotPath);
+            return renderFieldChrome(
+              dotPath,
+              label,
+              h(
+                "select",
+                {
+                  className: "lmm-select",
+                  "data-testid": testIdFor(dotPath),
+                  value: val === undefined || val === null ? "" : String(val),
+                  onChange: (e) => updateConfigField(dotPath, e.target.value),
+                },
+                ...options.map((opt) =>
+                  h("option", { key: opt.value, value: opt.value }, opt.label),
+                ),
+              ),
+              opts,
+            );
+          };
+
+          const renderAdapterBoolOverride = (dotPath, label, inheritedVal) => {
+            const val = getSettingValue(dotPath);
+            const selectVal = val === undefined ? "__inherit__" : val ? "true" : "false";
+            const inheritedLabel = inheritedVal ? msg.settingsOptOn : msg.settingsOptOff;
+            return renderFieldChrome(
+              dotPath,
+              label,
+              h(
+                "select",
+                {
+                  className: "lmm-select",
+                  "data-testid": testIdFor(dotPath),
+                  value: selectVal,
+                  onChange: (e) => {
+                    const next = e.target.value;
+                    if (next === "__inherit__") {
+                      resetConfigField(dotPath);
+                    } else {
+                      updateConfigField(dotPath, next === "true");
+                    }
+                  },
+                },
+                h("option", { value: "__inherit__" }, msg.settingsInheritOption(inheritedLabel)),
+                h("option", { value: "true" }, msg.settingsOptOn),
+                h("option", { value: "false" }, msg.settingsOptOff),
+              ),
+            );
+          };
+
+          const renderAdapterEnumOverride = (dotPath, label, enumOptions, inheritedVal) => {
+            const val = getSettingValue(dotPath);
+            const selectVal = val === undefined ? "__inherit__" : String(val);
+            return renderFieldChrome(
+              dotPath,
+              label,
+              h(
+                "select",
+                {
+                  className: "lmm-select",
+                  "data-testid": testIdFor(dotPath),
+                  value: selectVal,
+                  onChange: (e) => {
+                    const next = e.target.value;
+                    if (next === "__inherit__") {
+                      resetConfigField(dotPath);
+                    } else {
+                      updateConfigField(dotPath, next);
+                    }
+                  },
+                },
+                h(
+                  "option",
+                  { value: "__inherit__" },
+                  msg.settingsInheritOption(String(inheritedVal || "")),
+                ),
+                ...enumOptions.map((opt) =>
+                  h("option", { key: opt.value, value: opt.value }, opt.label),
+                ),
+              ),
+            );
+          };
+
+          const readOnlyDirs = (() => {
+            const raw = getSettingValue("workspace.read_only_dirs");
+            return Array.isArray(raw) ? raw : [];
+          })();
+
+          const parallelPatternsRaw = getSettingValue("sidecar.parallel_shadow_model_patterns");
+          const parallelPatternsText = Array.isArray(parallelPatternsRaw)
+            ? parallelPatternsRaw.join(", ")
+            : String(parallelPatternsRaw || "");
+
+          const existingModelsSummary =
+            embStatus && embStatus.active_embedding_models
+              ? Object.entries(embStatus.active_embedding_models)
+                  .map(([m, count]) => `${m}: ${count}`)
+                  .join(", ")
+              : "";
+          const showReindexBanner = Boolean(
+            (embStatus && embStatus.reindex_recommended) ||
+              (configSaveResult && configSaveResult.reindex_required),
+          );
+
+          const formatRestartTarget = (target) => {
+            if (target === "core") return msg.settingsRestartTargetCore;
+            if (target === "dsh") return msg.settingsRestartTargetDsh;
+            if (target === "codex") return msg.settingsRestartTargetCodex;
+            return target;
+          };
+
+          const fileHasDirectKey = Boolean(fileEmb && fileEmb.api_key_configured === true);
+          const fileHasExplicitEmptyKey =
+            (fileEmb && fileEmb.api_key_configured === false) ||
+            (fileEmb && fileEmb.api_key_env === "");
+          const fileHasAnyKeyConfig =
+            (fileEmb && fileEmb.api_key_configured !== undefined) ||
+            (fileEmb && fileEmb.api_key_env !== undefined);
+          const maskedKey = (fileEmb && fileEmb.api_key_masked) || (effEmb && effEmb.api_key_masked) || "";
+
+          return h(
+            "div",
+            { className: "lmm-settings-view", "data-testid": "lmm-settings-view" },
+            // Top bar: config path + dirty status + Discard / Save
+            h(
+              "div",
+              { className: "lmm-settings-topbar", "data-testid": "lmm-settings-topbar" },
+              h(
+                "div",
+                { className: "lmm-badges" },
+                h("strong", null, `${msg.settingsPathLabel}:`),
+                h(
+                  "span",
+                  { className: "lmm-mono", "data-testid": "lmm-settings-path" },
+                  (snap && snap.config_path) || "~/.litemem/config.toml",
+                ),
+                snap && !snap.exists
+                  ? h("span", { className: "lmm-badge" }, msg.settingsNotCreated)
+                  : null,
+                hasUnsavedConfigChanges
+                  ? h(
+                      "span",
+                      { className: "lmm-pill lmm-pill-warn", "data-testid": "lmm-settings-dirty" },
+                      msg.settingsUnsaved,
+                    )
+                  : h("span", { className: "lmm-pill lmm-pill-ok" }, msg.settingsSynced),
+              ),
+              h(
+                "div",
+                { className: "lmm-detail-actions" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lmm-btn",
+                    "data-testid": "lmm-settings-discard",
+                    disabled: !hasUnsavedConfigChanges || configSaving,
+                    onClick: handleDiscardConfig,
+                  },
+                  msg.settingsDiscardBtn,
+                ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "lmm-btn lmm-btn-primary",
+                    "data-testid": "lmm-settings-save",
+                    disabled: !hasUnsavedConfigChanges || configSaving,
+                    onClick: handleSaveConfig,
+                  },
+                  configSaving ? msg.settingsSavingBtn : msg.settingsSaveBtn,
+                ),
+              ),
+            ),
+
+            // 409 Conflict Banner
+            configConflict
+              ? h(
+                  "div",
+                  {
+                    className: "lmm-banner lmm-banner-error",
+                    "data-testid": "lmm-settings-conflict",
+                  },
+                  h(
+                    "div",
+                    null,
+                    h("strong", null, msg.settingsConflictTitle),
+                    h("div", null, msg.settingsConflictHint),
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "lmm-btn",
+                      "data-testid": "lmm-settings-reload-conflict",
+                      onClick: () => void loadConfig(),
+                    },
+                    msg.settingsReloadLatest,
+                  ),
+                )
+              : null,
+
+            // Reindex Recommended Banner
+            showReindexBanner
+              ? h(
+                  "div",
+                  {
+                    className: "lmm-settings-reindex-banner",
+                    "data-testid": "lmm-settings-reindex-banner",
+                  },
+                  h(
+                    "div",
+                    null,
+                    h("strong", null, msg.settingsReindexBannerTitle),
+                    h(
+                      "div",
+                      { className: "lmm-subtitle" },
+                      msg.settingsReindexBannerHint(
+                        (embStatus && embStatus.configured_model) ||
+                          String(getSettingValue("embedding.model") || ""),
+                        existingModelsSummary,
+                      ),
+                    ),
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "lmm-btn lmm-btn-primary",
+                      "data-testid": "lmm-settings-reindex-btn",
+                      disabled: reindexing,
+                      onClick: handleRunReindex,
+                    },
+                    reindexing ? msg.settingsReindexingBtn : msg.settingsReindexBtn,
+                  ),
+                )
+              : null,
+
+            // Save Result Feedback (applied immediately vs restart required)
+            configSaveResult
+              ? h(
+                  "div",
+                  {
+                    className: "lmm-settings-feedback",
+                    "data-testid": "lmm-settings-save-feedback",
+                  },
+                  h("strong", null, msg.settingsSaveFeedbackTitle),
+                  configSaveResult.applied_immediately.length > 0
+                    ? h(
+                        "div",
+                        { className: "lmm-badges" },
+                        h("span", { className: "lmm-pill lmm-pill-ok" }, msg.settingsAppliedNowLabel),
+                        ...configSaveResult.applied_immediately.map((p) =>
+                          h("span", { key: p, className: "lmm-badge lmm-mono" }, p),
+                        ),
+                      )
+                    : null,
+                  configSaveResult.restart_required.length > 0
+                    ? h(
+                        "div",
+                        { className: "lmm-badges", "data-testid": "lmm-settings-restart-notice" },
+                        h(
+                          "span",
+                          { className: "lmm-pill lmm-pill-warn" },
+                          msg.settingsRestartRequiredLabel,
+                        ),
+                        ...configSaveResult.restart_required.map((t) =>
+                          h("span", { key: t, className: "lmm-badge" }, formatRestartTarget(t)),
+                        ),
+                      )
+                    : h("span", { className: "lmm-subtitle" }, msg.settingsNoRestartNeeded),
+                )
+              : null,
+
+            // 1. Embedding Service Card
+            h(
+              "section",
+              { className: "lmm-settings-card", "data-testid": "lmm-settings-card-embedding" },
+              h(
+                "div",
+                { className: "lmm-settings-card-head" },
+                h("h2", { className: "lmm-section-title" }, msg.settingsSecEmbedding),
+                h(
+                  "div",
+                  { className: "lmm-detail-actions" },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "lmm-btn",
+                      "data-testid": "lmm-settings-test-embedding-btn",
+                      disabled: embeddingTesting,
+                      onClick: handleTestEmbedding,
+                    },
+                    embeddingTesting ? msg.settingsTestingEmbeddingBtn : msg.settingsTestEmbeddingBtn,
+                  ),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "lmm-btn",
+                      "data-testid": "lmm-settings-card-reindex-btn",
+                      disabled: reindexing,
+                      onClick: handleRunReindex,
+                    },
+                    reindexing ? msg.settingsReindexingBtn : msg.settingsReindexBtn,
+                  ),
+                ),
+              ),
+              embeddingTestResult
+                ? h(
+                    "div",
+                    {
+                      className: `lmm-pill ${
+                        embeddingTestResult.status === "ready"
+                          ? "lmm-pill-ok"
+                          : embeddingTestResult.status === "disabled"
+                            ? "lmm-pill-warn"
+                            : "lmm-pill-danger"
+                      }`,
+                      "data-testid": "lmm-settings-test-embedding-result",
+                    },
+                    embeddingTestResult.status === "ready"
+                      ? msg.settingsTestReady(
+                          embeddingTestResult.model,
+                          embeddingTestResult.dims,
+                          embeddingTestResult.latency_ms,
+                        )
+                      : embeddingTestResult.status === "disabled"
+                        ? msg.settingsTestDisabled
+                        : msg.settingsTestFailed(embeddingTestResult.error),
+                  )
+                : null,
+              h(
+                "div",
+                { className: "lmm-settings-grid" },
+                renderBoolField("embedding.enabled", "embedding.enabled", { restartBadge: "hot" }),
+                renderTextField("embedding.base_url", "embedding.base_url", {
+                  placeholder: "http://localhost:4141/v1",
+                }),
+                renderTextField("embedding.model", "embedding.model", {
+                  placeholder: "text-embedding-3-small",
+                }),
+                renderTextField("embedding.query_instruction", "embedding.query_instruction", {
+                  placeholder: "Optional instruction prefix for query embeddings",
+                }),
+                renderNumberField("embedding.timeout_ms", "embedding.timeout_ms", { step: "100" }),
+                renderNumberField("embedding.batch_size", "embedding.batch_size", { step: "1" }),
+              ),
+              // API Key secure editor (env var reference vs direct masked key)
+              h(
+                "div",
+                { className: "lmm-settings-subcard", "data-testid": "lmm-settings-api-key-box" },
+                h(
+                  "div",
+                  { className: "lmm-setting-head" },
+                  h("span", { className: "lmm-setting-label" }, msg.settingsKeyModeLabel),
+                  h(
+                    "div",
+                    { className: "lmm-kind-tabs" },
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        "data-testid": "lmm-cfg-key-mode-env",
+                        className: `lmm-kind-tab ${apiKeyMode === "env" ? "lmm-kind-tab-active" : ""}`,
+                        onClick: () => {
+                          setApiKeyMode("env");
+                          if (apiKeyAction !== "keep") setApiKeyAction("keep");
+                        },
+                      },
+                      msg.settingsKeyModeEnv,
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        "data-testid": "lmm-cfg-key-mode-direct",
+                        className: `lmm-kind-tab ${apiKeyMode === "direct" ? "lmm-kind-tab-active" : ""}`,
+                        onClick: () => {
+                          setApiKeyMode("direct");
+                          if (apiKeyAction !== "keep") setApiKeyAction("keep");
+                        },
+                      },
+                      msg.settingsKeyModeDirect,
+                    ),
+                  ),
+                ),
+                apiKeyMode === "env"
+                  ? h(
+                      "div",
+                      { className: "lmm-setting-field" },
+                      sources["embedding.api_key"] && sources["embedding.api_key"].source === "cli"
+                        ? h(
+                            "div",
+                            { className: "lmm-setting-badges" },
+                            h(
+                              "span",
+                              {
+                                className: "lmm-pill lmm-pill-warn",
+                                "data-testid": "lmm-cfg-embedding-api-key-cli-badge",
+                              },
+                              msg.settingsCliOverrideBadge,
+                            ),
+                          )
+                        : sources["embedding.api_key"] &&
+                            sources["embedding.api_key"].source === "env" &&
+                            sources["embedding.api_key"].envVar === "LITEMEM_EMBEDDING_API_KEY"
+                          ? h(
+                              "div",
+                              { className: "lmm-setting-badges" },
+                              h(
+                                "span",
+                                {
+                                  className: "lmm-pill lmm-pill-warn",
+                                  "data-testid": "lmm-cfg-embedding-api-key-env-badge",
+                                },
+                                msg.settingsEnvOverrideBadge("LITEMEM_EMBEDDING_API_KEY"),
+                              ),
+                            )
+                          : null,
+                      renderTextField("embedding.api_key_env", "embedding.api_key_env", {
+                        placeholder: "e.g. OPENAI_API_KEY",
+                      }),
+                      fileHasAnyKeyConfig
+                        ? h(
+                            "div",
+                            { className: "lmm-setting-badges" },
+                            apiKeyAction !== "reset_default"
+                              ? h(
+                                  "button",
+                                  {
+                                    type: "button",
+                                    className: "lmm-reset-btn",
+                                    "data-testid": "lmm-cfg-embedding-api-key-reset",
+                                    onClick: () => {
+                                      setApiKeyAction("reset_default");
+                                      setApiKeyInput("");
+                                    },
+                                  },
+                                  msg.settingsKeyResetDefaultBtn,
+                                )
+                              : h(
+                                  React.Fragment,
+                                  null,
+                                  h("span", { className: "lmm-subtitle" }, msg.settingsKeyWillResetDefault),
+                                  h(
+                                    "button",
+                                    {
+                                      type: "button",
+                                      className: "lmm-reset-btn",
+                                      "data-testid": "lmm-cfg-embedding-api-key-undo-clear",
+                                      onClick: () => setApiKeyAction("keep"),
+                                    },
+                                    msg.settingsKeyCancelClear,
+                                  ),
+                                ),
+                          )
+                        : null,
+                    )
+                  : h(
+                      "div",
+                      { className: "lmm-setting-field" },
+                      h(
+                        "div",
+                        { className: "lmm-setting-head" },
+                        h("label", { className: "lmm-setting-label" }, "embedding.api_key"),
+                        h(
+                          "div",
+                          { className: "lmm-setting-badges" },
+                          sources["embedding.api_key"] &&
+                            sources["embedding.api_key"].source === "cli"
+                            ? h(
+                                "span",
+                                {
+                                  className: "lmm-pill lmm-pill-warn",
+                                  "data-testid": "lmm-cfg-embedding-api-key-cli-badge",
+                                },
+                                msg.settingsCliOverrideBadge,
+                              )
+                            : sources["embedding.api_key"] &&
+                                sources["embedding.api_key"].source === "env"
+                              ? h(
+                                  "span",
+                                  {
+                                    className: "lmm-pill lmm-pill-warn",
+                                    "data-testid": "lmm-cfg-embedding-api-key-env-badge",
+                                  },
+                                  msg.settingsEnvOverrideBadge(sources["embedding.api_key"].envVar),
+                                )
+                              : null,
+                          apiKeyAction !== "clear_empty" &&
+                            (fileHasDirectKey || !fileHasExplicitEmptyKey)
+                            ? h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "lmm-reset-btn",
+                                  "data-testid": "lmm-cfg-embedding-api-key-clear",
+                                  onClick: () => {
+                                    setApiKeyAction("clear_empty");
+                                    setApiKeyInput("");
+                                  },
+                                },
+                                fileHasDirectKey ? msg.settingsKeyClearBtn : msg.settingsKeyNoAuthBtn,
+                              )
+                            : null,
+                          fileHasAnyKeyConfig && apiKeyAction !== "reset_default"
+                            ? h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "lmm-reset-btn",
+                                  "data-testid": "lmm-cfg-embedding-api-key-reset",
+                                  onClick: () => {
+                                    setApiKeyAction("reset_default");
+                                    setApiKeyInput("");
+                                  },
+                                },
+                                msg.settingsKeyResetDefaultBtn,
+                              )
+                            : null,
+                          apiKeyAction !== "keep"
+                            ? h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "lmm-reset-btn",
+                                  "data-testid": "lmm-cfg-embedding-api-key-undo-clear",
+                                  onClick: () => setApiKeyAction("keep"),
+                                },
+                                msg.settingsKeyCancelClear,
+                              )
+                            : null,
+                        ),
+                      ),
+                      h("input", {
+                        type: "password",
+                        className: "lmm-input",
+                        autoComplete: "off",
+                        "data-testid": "lmm-cfg-embedding-api-key",
+                        value: apiKeyInput,
+                        placeholder: fileHasDirectKey
+                          ? msg.settingsKeyPlaceholderKeep
+                          : msg.settingsKeyPlaceholderNew,
+                        onChange: (e) => {
+                          setApiKeyInput(e.target.value);
+                          if (apiKeyAction !== "keep" && e.target.value.length > 0) {
+                            setApiKeyAction("keep");
+                          }
+                        },
+                      }),
+                      h(
+                        "span",
+                        {
+                          className: "lmm-subtitle",
+                          "data-testid": "lmm-cfg-embedding-api-key-status",
+                        },
+                        apiKeyAction === "clear_empty"
+                          ? msg.settingsKeyWillClear
+                          : apiKeyAction === "reset_default"
+                            ? msg.settingsKeyWillResetDefault
+                            : fileHasDirectKey
+                              ? msg.settingsKeyConfigured(fileEmb.api_key_masked || maskedKey)
+                              : fileHasExplicitEmptyKey
+                                ? msg.settingsKeyExplicitEmpty
+                                : msg.settingsKeyNotConfigured,
+                      ),
+                    ),
+              ),
+            ),
+
+            // 2. Recall Gate Card
+            h(
+              "section",
+              { className: "lmm-settings-card", "data-testid": "lmm-settings-card-recall" },
+              h("h2", { className: "lmm-section-title" }, msg.settingsSecRecall),
+              h(
+                "div",
+                { className: "lmm-settings-grid" },
+                renderSelectField(
+                  "recall.mode",
+                  "recall.mode",
+                  [
+                    { value: "session_gate", label: "session_gate" },
+                    { value: "heuristic", label: "heuristic" },
+                    { value: "off", label: "off" },
+                  ],
+                ),
+                renderNumberField("recall.limit", "recall.limit", { step: "1" }),
+                renderNumberField("recall.gate_candidate_limit", "recall.gate_candidate_limit", {
+                  step: "1",
+                }),
+                renderNumberField("recall.gate_timeout_ms", "recall.gate_timeout_ms", {
+                  step: "500",
+                }),
+                renderTextField("recall.gate_provider", "recall.gate_provider"),
+                renderTextField("recall.gate_model", "recall.gate_model"),
+                renderTextField("recall.gate_reasoning_effort", "recall.gate_reasoning_effort"),
+              ),
+            ),
+
+            // 3. Reminder Card
+            h(
+              "section",
+              { className: "lmm-settings-card", "data-testid": "lmm-settings-card-reminder" },
+              h("h2", { className: "lmm-section-title" }, msg.settingsSecReminder),
+              h(
+                "div",
+                { className: "lmm-settings-grid" },
+                renderBoolField("reminder.enabled", "reminder.enabled"),
+                renderNumberField("reminder.max_continuations", "reminder.max_continuations", {
+                  step: "1",
+                }),
+                renderNumberField("reminder.timeout_ms", "reminder.timeout_ms", { step: "500" }),
+              ),
+            ),
+
+            // 4. Sidecar Card
+            h(
+              "section",
+              { className: "lmm-settings-card", "data-testid": "lmm-settings-card-sidecar" },
+              h("h2", { className: "lmm-section-title" }, msg.settingsSecSidecar),
+              h(
+                "div",
+                { className: "lmm-settings-grid" },
+                renderSelectField("sidecar.mode", "sidecar.mode", [
+                  { value: "auto", label: "auto" },
+                  { value: "fork", label: "fork" },
+                  { value: "parallel_shadow", label: "parallel_shadow" },
+                ]),
+                renderFieldChrome(
+                  "sidecar.parallel_shadow_model_patterns",
+                  "sidecar.parallel_shadow_model_patterns",
+                  h("input", {
+                    type: "text",
+                    className: "lmm-input",
+                    "data-testid": "lmm-cfg-sidecar-parallel_shadow_model_patterns",
+                    value: parallelPatternsText,
+                    placeholder: "gemini",
+                    onChange: (e) =>
+                      updateConfigField("sidecar.parallel_shadow_model_patterns", e.target.value),
+                  }),
+                ),
+                renderTextField("sidecar.shadow_provider", "sidecar.shadow_provider"),
+                renderTextField("sidecar.shadow_model", "sidecar.shadow_model"),
+                renderTextField("sidecar.shadow_reasoning_effort", "sidecar.shadow_reasoning_effort"),
+                renderNumberField(
+                  "sidecar.shadow_max_context_tokens",
+                  "sidecar.shadow_max_context_tokens",
+                  { step: "1000" },
+                ),
+                renderNumberField(
+                  "sidecar.compaction_trigger_ratio",
+                  "sidecar.compaction_trigger_ratio",
+                  { step: "0.05" },
+                ),
+                renderNumberField(
+                  "sidecar.compaction_target_ratio",
+                  "sidecar.compaction_target_ratio",
+                  { step: "0.05" },
+                ),
+              ),
+            ),
+
+            // 5. Workspace & Session Search Card
+            h(
+              "section",
+              { className: "lmm-settings-card", "data-testid": "lmm-settings-card-workspace" },
+              h("h2", { className: "lmm-section-title" }, msg.settingsSecWorkspace),
+              renderFieldChrome(
+                "workspace.read_only_dirs",
+                "workspace.read_only_dirs",
+                h(
+                  "div",
+                  { className: "lmm-dir-list", "data-testid": "lmm-cfg-ro-list" },
+                  readOnlyDirs.length === 0
+                    ? h("span", { className: "lmm-subtitle" }, msg.settingsEmptyDirs)
+                    : readOnlyDirs.map((dirVal, idx) =>
+                        h(
+                          "div",
+                          { key: idx, className: "lmm-dir-row" },
+                          h("input", {
+                            type: "text",
+                            className: "lmm-input",
+                            "data-testid": `lmm-cfg-ro-input-${idx}`,
+                            value: String(dirVal || ""),
+                            placeholder: msg.settingsDirPlaceholder,
+                            onChange: (e) => {
+                              const next = [...readOnlyDirs];
+                              next[idx] = e.target.value;
+                              updateConfigField("workspace.read_only_dirs", next);
+                            },
+                          }),
+                          h(
+                            "button",
+                            {
+                              type: "button",
+                              className: "lmm-btn",
+                              "data-testid": `lmm-cfg-ro-remove-${idx}`,
+                              onClick: () => {
+                                const next = readOnlyDirs.filter((_, i) => i !== idx);
+                                updateConfigField("workspace.read_only_dirs", next);
+                              },
+                            },
+                            msg.settingsRemoveDirBtn,
+                          ),
+                        ),
+                      ),
+                  h(
+                    "div",
+                    null,
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "lmm-btn",
+                        "data-testid": "lmm-cfg-ro-add",
+                        onClick: () =>
+                          updateConfigField("workspace.read_only_dirs", [...readOnlyDirs, ""]),
+                      },
+                      msg.settingsAddDirBtn,
+                    ),
+                  ),
+                ),
+              ),
+              h(
+                "div",
+                { className: "lmm-settings-grid" },
+                renderBoolField("session_search.enabled", "session_search.enabled"),
+                renderTextField("session_search.sessions_dir", "session_search.sessions_dir"),
+                renderTextField("session_search.db_path", "session_search.db_path"),
+                renderNumberField(
+                  "session_search.default_max_tokens",
+                  "session_search.default_max_tokens",
+                  { step: "256" },
+                ),
+                renderNumberField("session_search.sync_budget_ms", "session_search.sync_budget_ms", {
+                  step: "100",
+                }),
+              ),
+            ),
+
+            // 6. Consolidator Card
+            h(
+              "section",
+              { className: "lmm-settings-card", "data-testid": "lmm-settings-card-consolidator" },
+              h("h2", { className: "lmm-section-title" }, msg.settingsSecConsolidator),
+              h(
+                "div",
+                { className: "lmm-settings-grid" },
+                renderBoolField("consolidator.enabled", "consolidator.enabled"),
+                renderNumberField("consolidator.write_threshold", "consolidator.write_threshold", {
+                  step: "1",
+                }),
+                renderNumberField("consolidator.min_interval_ms", "consolidator.min_interval_ms", {
+                  step: "60000",
+                }),
+                renderNumberField(
+                  "consolidator.weekly_interval_ms",
+                  "consolidator.weekly_interval_ms",
+                  { step: "60000" },
+                ),
+                renderTextField("consolidator.state_path", "consolidator.state_path"),
+              ),
+            ),
+
+            // 7. Server & Storage Card
+            h(
+              "section",
+              { className: "lmm-settings-card", "data-testid": "lmm-settings-card-server" },
+              h("h2", { className: "lmm-section-title" }, msg.settingsSecServer),
+              h(
+                "div",
+                { className: "lmm-settings-grid" },
+                renderTextField("server.host", "server.host", { restartBadge: "core" }),
+                renderNumberField("server.port", "server.port", {
+                  step: "1",
+                  restartBadge: "core",
+                }),
+                renderTextField("server.url", "server.url", {
+                  placeholder: "http://127.0.0.1:1940",
+                }),
+                renderNumberField("server.max_body_bytes", "server.max_body_bytes", {
+                  step: "1024",
+                  restartBadge: "hot",
+                }),
+                renderTextField("storage.db_path", "storage.db_path", { restartBadge: "core" }),
+                renderTextField("storage.skill_assets_dir", "storage.skill_assets_dir"),
+              ),
+            ),
+
+            // 8. Per-Adapter Overrides (DSH / Codex) — Collapsible
+            h(
+              "section",
+              { className: "lmm-settings-card", "data-testid": "lmm-settings-card-overrides" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "lmm-cooled-toggle",
+                  "data-testid": "lmm-settings-overrides-toggle",
+                  "aria-expanded": overridesExpanded,
+                  onClick: () => setOverridesExpanded((prev) => !prev),
+                },
+                h("span", { className: "lmm-section-title" }, msg.settingsSecOverrides),
+                h(
+                  "span",
+                  { className: "lmm-subtitle" },
+                  overridesExpanded ? msg.settingsHideSection : msg.settingsShowSection,
+                ),
+              ),
+              overridesExpanded
+                ? h(
+                    "div",
+                    { className: "lmm-settings-subgrid", "data-testid": "lmm-settings-overrides-body" },
+                    // DSH override subcard
+                    h(
+                      "div",
+                      { className: "lmm-settings-subcard", "data-testid": "lmm-settings-override-dsh" },
+                      h("strong", null, "DSH ([adapters.dsh])"),
+                      renderTextField("adapters.dsh.server.url", "adapters.dsh.server.url", {
+                        placeholder: String(getSettingValue("server.url") || "http://127.0.0.1:1940"),
+                      }),
+                      renderAdapterBoolOverride(
+                        "adapters.dsh.consolidator.enabled",
+                        "adapters.dsh.consolidator.enabled",
+                        Boolean(getSettingValue("consolidator.enabled")),
+                      ),
+                      renderAdapterEnumOverride(
+                        "adapters.dsh.recall.mode",
+                        "adapters.dsh.recall.mode",
+                        [
+                          { value: "session_gate", label: "session_gate" },
+                          { value: "heuristic", label: "heuristic" },
+                          { value: "off", label: "off" },
+                        ],
+                        getSettingValue("recall.mode"),
+                      ),
+                      renderAdapterBoolOverride(
+                        "adapters.dsh.reminder.enabled",
+                        "adapters.dsh.reminder.enabled",
+                        Boolean(getSettingValue("reminder.enabled")),
+                      ),
+                      renderAdapterEnumOverride(
+                        "adapters.dsh.sidecar.mode",
+                        "adapters.dsh.sidecar.mode",
+                        [
+                          { value: "auto", label: "auto" },
+                          { value: "fork", label: "fork" },
+                          { value: "parallel_shadow", label: "parallel_shadow" },
+                        ],
+                        getSettingValue("sidecar.mode"),
+                      ),
+                      renderAdapterBoolOverride(
+                        "adapters.dsh.session_search.enabled",
+                        "adapters.dsh.session_search.enabled",
+                        Boolean(getSettingValue("session_search.enabled")),
+                      ),
+                    ),
+                    // Codex override subcard
+                    h(
+                      "div",
+                      { className: "lmm-settings-subcard", "data-testid": "lmm-settings-override-codex" },
+                      h("strong", null, "Codex ([adapters.codex])"),
+                      h("span", { className: "lmm-subtitle" }, msg.settingsCodexForkNote),
+                      renderTextField("adapters.codex.server.url", "adapters.codex.server.url", {
+                        placeholder: String(getSettingValue("server.url") || "http://127.0.0.1:1940"),
+                      }),
+                      renderAdapterBoolOverride(
+                        "adapters.codex.consolidator.enabled",
+                        "adapters.codex.consolidator.enabled",
+                        Boolean(getSettingValue("consolidator.enabled")),
+                      ),
+                      renderAdapterEnumOverride(
+                        "adapters.codex.recall.mode",
+                        "adapters.codex.recall.mode",
+                        [
+                          { value: "session_gate", label: "session_gate" },
+                          { value: "heuristic", label: "heuristic" },
+                          { value: "off", label: "off" },
+                        ],
+                        getSettingValue("recall.mode"),
+                      ),
+                      renderAdapterBoolOverride(
+                        "adapters.codex.session_search.enabled",
+                        "adapters.codex.session_search.enabled",
+                        Boolean(getSettingValue("session_search.enabled")),
+                      ),
+                      renderNumberField("adapters.codex.idle_exit_ms", "adapters.codex.idle_exit_ms", {
+                        step: "1000",
+                        placeholder: String(
+                          (snap &&
+                            snap.effective &&
+                            snap.effective.adapters &&
+                            snap.effective.adapters.codex &&
+                            snap.effective.adapters.codex.idle_exit_ms) ||
+                            3600000,
+                        ),
+                      }),
+                    ),
+                  )
+                : null,
+            ),
+
+            // 9. Advanced Tuning — Collapsed by default
+            h(
+              "section",
+              { className: "lmm-settings-card", "data-testid": "lmm-settings-card-advanced" },
+              h(
+                "button",
+                {
+                  type: "button",
+                  className: "lmm-cooled-toggle",
+                  "data-testid": "lmm-settings-advanced-toggle",
+                  "aria-expanded": advancedExpanded,
+                  onClick: () => setAdvancedExpanded((prev) => !prev),
+                },
+                h("span", { className: "lmm-section-title" }, msg.settingsSecAdvanced),
+                h(
+                  "span",
+                  { className: "lmm-subtitle" },
+                  advancedExpanded ? msg.settingsHideSection : msg.settingsShowSection,
+                ),
+              ),
+              advancedExpanded
+                ? h(
+                    "div",
+                    { className: "lmm-logs-section", "data-testid": "lmm-settings-advanced-body" },
+                    h("strong", null, "[bootstrap]"),
+                    h(
+                      "div",
+                      { className: "lmm-settings-grid" },
+                      renderNumberField("bootstrap.max_tokens", "bootstrap.max_tokens", { step: "100" }),
+                      renderNumberField("bootstrap.title_map_limit", "bootstrap.title_map_limit", {
+                        step: "1",
+                      }),
+                      renderNumberField(
+                        "bootstrap.title_map_reserved_tokens",
+                        "bootstrap.title_map_reserved_tokens",
+                        { step: "100" },
+                      ),
+                    ),
+                    h("strong", null, "[retrieval]"),
+                    h(
+                      "div",
+                      { className: "lmm-settings-grid" },
+                      renderNumberField("retrieval.rrf_k", "retrieval.rrf_k", { step: "1" }),
+                      renderNumberField("retrieval.bm25_topk", "retrieval.bm25_topk", { step: "1" }),
+                      renderNumberField("retrieval.vec_topk", "retrieval.vec_topk", { step: "1" }),
+                      renderNumberField("retrieval.scope_boost", "retrieval.scope_boost", {
+                        step: "0.05",
+                      }),
+                      renderNumberField("retrieval.other_repo_boost", "retrieval.other_repo_boost", {
+                        step: "0.05",
+                      }),
+                      renderNumberField(
+                        "retrieval.default_search_limit",
+                        "retrieval.default_search_limit",
+                        { step: "1" },
+                      ),
+                      renderNumberField("retrieval.max_query_tokens", "retrieval.max_query_tokens", {
+                        step: "1",
+                      }),
+                    ),
+                    h("strong", null, "[conflict_guard] & [d2d_calibration]"),
+                    h(
+                      "div",
+                      { className: "lmm-settings-grid" },
+                      renderNumberField(
+                        "conflict_guard.cosine_threshold",
+                        "conflict_guard.cosine_threshold",
+                        { step: "0.01" },
+                      ),
+                      renderNumberField(
+                        "conflict_guard.lexical_overlap_threshold",
+                        "conflict_guard.lexical_overlap_threshold",
+                        { step: "0.01" },
+                      ),
+                      renderNumberField(
+                        "conflict_guard.title_overlap_threshold",
+                        "conflict_guard.title_overlap_threshold",
+                        { step: "0.01" },
+                      ),
+                      renderNumberField("conflict_guard.max_similar", "conflict_guard.max_similar", {
+                        step: "1",
+                      }),
+                      renderSelectField("d2d_calibration.mode", "d2d_calibration.mode", [
+                        { value: "auto", label: "auto" },
+                        { value: "off", label: "off" },
+                      ]),
+                    ),
+                    h("strong", null, "[recall.heuristic]"),
+                    h(
+                      "div",
+                      { className: "lmm-settings-grid" },
+                      renderNumberField(
+                        "recall.heuristic.consensus_min_vec",
+                        "recall.heuristic.consensus_min_vec",
+                        { step: "0.01" },
+                      ),
+                      renderNumberField(
+                        "recall.heuristic.strong_vec_threshold",
+                        "recall.heuristic.strong_vec_threshold",
+                        { step: "0.01" },
+                      ),
+                      renderNumberField(
+                        "recall.heuristic.strong_bm25_threshold",
+                        "recall.heuristic.strong_bm25_threshold",
+                        { step: "0.1" },
+                      ),
+                      renderNumberField(
+                        "recall.heuristic.title_keyword_min_coverage",
+                        "recall.heuristic.title_keyword_min_coverage",
+                        { step: "0.05" },
+                      ),
+                      renderNumberField(
+                        "recall.heuristic.cross_repo_consensus_min_vec",
+                        "recall.heuristic.cross_repo_consensus_min_vec",
+                        { step: "0.01" },
+                      ),
+                      renderNumberField(
+                        "recall.heuristic.cross_repo_strong_vec_threshold",
+                        "recall.heuristic.cross_repo_strong_vec_threshold",
+                        { step: "0.01" },
+                      ),
+                      renderNumberField(
+                        "recall.heuristic.cross_repo_strong_bm25_threshold",
+                        "recall.heuristic.cross_repo_strong_bm25_threshold",
+                        { step: "0.1" },
+                      ),
+                      renderNumberField(
+                        "recall.heuristic.cross_repo_title_keyword_min_coverage",
+                        "recall.heuristic.cross_repo_title_keyword_min_coverage",
+                        { step: "0.05" },
+                      ),
+                      renderNumberField(
+                        "recall.heuristic.embedding_timeout_ms",
+                        "recall.heuristic.embedding_timeout_ms",
+                        { step: "100" },
+                      ),
+                    ),
+                    h("strong", null, "[doctor]"),
+                    h(
+                      "div",
+                      { className: "lmm-settings-grid" },
+                      renderNumberField("doctor.stale_fact_days", "doctor.stale_fact_days", {
+                        step: "1",
+                      }),
+                      renderNumberField(
+                        "doctor.near_duplicate_cosine",
+                        "doctor.near_duplicate_cosine",
+                        { step: "0.01" },
+                      ),
+                      renderNumberField(
+                        "doctor.skill_promote_cosine",
+                        "doctor.skill_promote_cosine",
+                        { step: "0.01" },
+                      ),
+                      renderNumberField("doctor.skill_absorb_cosine", "doctor.skill_absorb_cosine", {
+                        step: "0.01",
+                      }),
+                      renderNumberField(
+                        "doctor.usage_flush_interval_ms",
+                        "doctor.usage_flush_interval_ms",
+                        { step: "500" },
+                      ),
+                    ),
+                    h("strong", null, "[watcher]"),
+                    h(
+                      "div",
+                      { className: "lmm-settings-grid" },
+                      renderNumberField("watcher.step_interval", "watcher.step_interval", {
+                        step: "1",
+                      }),
+                      renderNumberField("watcher.max_rounds", "watcher.max_rounds", { step: "1" }),
+                      renderNumberField("watcher.max_selected", "watcher.max_selected", {
+                        step: "1",
+                      }),
+                      renderNumberField("watcher.timeout_ms", "watcher.timeout_ms", { step: "500" }),
+                    ),
+                    h("strong", null, "[extractor]"),
+                    h(
+                      "div",
+                      { className: "lmm-settings-grid" },
+                      renderNumberField("extractor.max_rounds", "extractor.max_rounds", {
+                        step: "1",
+                      }),
+                      renderNumberField("extractor.timeout_ms", "extractor.timeout_ms", {
+                        step: "500",
+                      }),
+                      renderNumberField(
+                        "extractor.writer_lease_ttl_ms",
+                        "extractor.writer_lease_ttl_ms",
+                        { step: "1000" },
+                      ),
+                      renderNumberField(
+                        "extractor.writer_lease_wait_ms",
+                        "extractor.writer_lease_wait_ms",
+                        { step: "1000" },
+                      ),
+                      renderNumberField(
+                        "extractor.throttle_user_turns",
+                        "extractor.throttle_user_turns",
+                        { step: "1" },
+                      ),
+                      renderNumberField("extractor.idle_flush_ms", "extractor.idle_flush_ms", {
+                        step: "1000",
+                      }),
+                    ),
+                    h("strong", null, "[consolidator] (Guardrails & Cooldown)"),
+                    h(
+                      "div",
+                      { className: "lmm-settings-grid" },
+                      renderNumberField("consolidator.max_clusters", "consolidator.max_clusters", {
+                        step: "1",
+                      }),
+                      renderNumberField("consolidator.max_writes", "consolidator.max_writes", {
+                        step: "1",
+                      }),
+                      renderNumberField("consolidator.max_deletes", "consolidator.max_deletes", {
+                        step: "1",
+                      }),
+                      renderNumberField("consolidator.timeout_ms", "consolidator.timeout_ms", {
+                        step: "1000",
+                      }),
+                      renderNumberField(
+                        "consolidator.review_cooldown_ms",
+                        "consolidator.review_cooldown_ms",
+                        { step: "60000" },
+                      ),
+                    ),
+                    h("strong", null, "[client]"),
+                    h(
+                      "div",
+                      { className: "lmm-settings-grid" },
+                      renderNumberField("client.http_timeout_ms", "client.http_timeout_ms", {
+                        step: "500",
+                      }),
+                      renderBoolField(
+                        "client.skip_subagent_sessions",
+                        "client.skip_subagent_sessions",
+                      ),
+                      renderTextField("client.activity_store_path", "client.activity_store_path"),
+                    ),
+                  )
+                : null,
+            ),
+          );
+        };
+
         return h(
           "div",
           { className: "lmm-page", "data-testid": "lmm-page" },
@@ -4732,7 +7094,9 @@
             ? renderDoctorView()
             : view === "logs"
               ? renderLogsView()
-              : h(
+              : view === "settings"
+                ? renderSettingsView()
+                : h(
                 React.Fragment,
                 null,
                 renderToolbar(),
@@ -4936,6 +7300,10 @@
           formatKindLabel,
           formatRevAction,
           formatCooldownCategory,
+          getByDotPath,
+          setByDotPath,
+          deriveInitialApiKeyMode,
+          resolvePendingApiKeyIntent,
         },
       };
     },

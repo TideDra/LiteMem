@@ -111,6 +111,7 @@ export {
   resolveAdapterConfig,
   resolveDefaultSkillAssetsDir,
   resolveSidecarRoute,
+  type ResolveAdapterConfigOptions,
 } from "./runtime.ts";
 export {
   canonicalizeGitRemoteUrl,

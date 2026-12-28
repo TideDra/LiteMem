@@ -459,6 +459,8 @@ async function listedFiles(home: string, rpc: CodexRpc, scoped: boolean, signal?
 
 export class CodexHistory {
   private readonly client: LiteMemClient;
+  private readonly defaultMaxTokens?: number;
+  private readonly syncBudgetMs?: number;
   private readonly home = homeDir();
   private readonly abort = new AbortController();
   private rpc?: CodexRpc;
@@ -467,8 +469,13 @@ export class CodexHistory {
   private key?: string;
   private queue = Promise.resolve();
 
-  constructor(client: LiteMemClient) {
+  constructor(
+    client: LiteMemClient,
+    options?: { defaultMaxTokens?: number; syncBudgetMs?: number },
+  ) {
     this.client = client;
+    this.defaultMaxTokens = options?.defaultMaxTokens;
+    this.syncBudgetMs = options?.syncBudgetMs;
   }
 
   async search(params: SessionSearchParams, sessionId: string, socket?: string): Promise<unknown> {
@@ -524,6 +531,8 @@ export class CodexHistory {
       this.index = new SessionSearchIndex({
         sessionsDir: this.home,
         dbPath: join(dir, "history.sqlite"),
+        ...(this.defaultMaxTokens !== undefined ? { defaultMaxTokens: this.defaultMaxTokens } : {}),
+        ...(this.syncBudgetMs !== undefined ? { syncBudgetMs: this.syncBudgetMs } : {}),
         discoverArchives: async (signal) => {
           const archives = rpc
             ? await listedFiles(this.home, rpc, scoped, signal)

@@ -14,6 +14,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { isSea } from "node:sea";
 import { isDeepStrictEqual } from "node:util";
 import { parse } from "smol-toml";
+import { loadConfigFile, resolveClientServerUrl } from "../../src/config-file.ts";
 
 export const CODEX_TRUST_NOTICE =
   "Review and trust the new or changed LiteMem hooks in Codex /hooks. 请在 Codex /hooks 中检查并信任新增或变更的 LiteMem 钩子。";
@@ -73,6 +74,7 @@ function mcpBlock(node: string, entry: string) {
   // Codex passes only a limited set of variables to stdio MCP servers.
   const vars = [
     "CODEX_HOME",
+    "LITEMEM_CONFIG_PATH",
     "LITEMEM_URL",
     "LITEMEM_READ_ONLY_DIRS",
     "LITEMEM_SESSION_SEARCH_ENABLED",
@@ -242,6 +244,32 @@ function commit(base: string, changes: { path: string; before: string | null; af
   }
 }
 
+function resolveCodexSetupUrl(previousUrl?: string): string {
+  const envUrl = process.env.LITEMEM_URL?.trim().replace(/\/+$/, "");
+  if (envUrl) return envUrl;
+  const loaded = loadConfigFile({ env: process.env });
+  const hasConfiguredServerTarget =
+    loaded.config.adapters?.codex?.server?.url !== undefined ||
+    loaded.config.server?.url !== undefined ||
+    loaded.config.server?.host !== undefined ||
+    loaded.config.server?.port !== undefined ||
+    Boolean(process.env.LITEMEM_HOST?.trim()) ||
+    Boolean(process.env.LITEMEM_PORT?.trim());
+  if (hasConfiguredServerTarget) {
+    return resolveClientServerUrl(process.env, {
+      fileConfig: loaded.config,
+      adapter: "codex",
+    });
+  }
+  return (
+    previousUrl ||
+    resolveClientServerUrl(process.env, {
+      fileConfig: loaded.config,
+      adapter: "codex",
+    })
+  );
+}
+
 export function installCodex(options: Options, runtime: Runtime) {
   const requested = resolve(options.profile ?? (process.env.CODEX_HOME?.trim() || join(homedir(), ".codex")));
   if (options.uninstall && !lstatSync(join(requested, "litemem"), { throwIfNoEntry: false })) {
@@ -269,7 +297,7 @@ export function installCodex(options: Options, runtime: Runtime) {
     : {
         command: `${shellQuote(node)} ${shellQuote(entry)} hook`,
         block: mcpBlock(node, entry),
-        url: process.env.LITEMEM_URL?.trim().replace(/\/+$/, "") || previous?.url || "http://127.0.0.1:1940",
+        url: resolveCodexSetupUrl(previous?.url),
         originalHooks: previous ? previous.originalHooks : oldHooks,
         originalTomlMissing: previous ? previous.originalTomlMissing : oldConfig === null,
       };

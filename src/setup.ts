@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { resolveConfig } from "./config.ts";
+import { resolveClientServerUrl } from "./config-file.ts";
 import type { EmbedTextsResult, HealthResponse } from "./types.ts";
 
 const plugins = [
@@ -48,15 +49,22 @@ export function runtimeFiles(codex = false) {
   }
   // npm may hoist these outside this package. Materialize the runtime modules
   // with their licenses so installed commands do not depend on the npx cache.
+  // Both DSH and Codex runtimes parse ~/.litemem/config.toml via smol-toml;
+  // ws is additionally required by the Codex runtime.
+  const toml = dirname(dirname(fileURLToPath(import.meta.resolve("smol-toml"))));
+  const runtimeModules: Array<readonly [string, string, string]> = [["smol-toml", toml, "dist"]];
   if (codex) {
     const ws = dirname(fileURLToPath(import.meta.resolve("ws")));
-    const toml = dirname(dirname(fileURLToPath(import.meta.resolve("smol-toml"))));
-    for (const [name, dir, sub] of [["ws", ws, "lib"], ["smol-toml", toml, "dist"]] as const) {
-      const code = readdirSync(join(dir, sub)).filter(f => /\.c?js$/.test(f)).map(f => join(sub, f));
-      if (name === "ws") code.push("index.js", "wrapper.mjs");
-      for (const file of ["package.json", "LICENSE", ...code]) {
-        files.set(join("node_modules", name, file), readFileSync(join(dir, file)));
-      }
+    runtimeModules.unshift(["ws", ws, "lib"]);
+  }
+  for (const [name, dir, sub] of runtimeModules) {
+    const code = readdirSync(join(dir, sub))
+      .filter(f => /\.c?js$/.test(f))
+      .sort()
+      .map(f => join(sub, f));
+    if (name === "ws") code.push("index.js", "wrapper.mjs");
+    for (const file of ["package.json", "LICENSE", ...code]) {
+      files.set(join("node_modules", name, file), readFileSync(join(dir, file)));
     }
   }
   for (const [relative, data] of files) {
@@ -168,9 +176,10 @@ function install(options: SetupOptions) {
   return { profile, plugins: selected.map(p => p.name), changed: updateManifest || links.length > 0, backup };
 }
 
-export async function checkService(url?:string): Promise<SetupCheck> {
+export async function checkService(url?: string): Promise<SetupCheck> {
   const config = resolveConfig();
-  const base = (url || process.env.LITEMEM_URL)?.trim().replace(/\/+$/, "") || "http://127.0.0.1:1940";
+  const base =
+    url?.trim().replace(/\/+$/, "") || resolveClientServerUrl(process.env);
   const options = () => ({ signal: AbortSignal.timeout(config.embedding.timeoutMs), redirect: "error" as const });
   let model: string | undefined;
   try {

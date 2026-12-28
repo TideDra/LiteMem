@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,7 +18,7 @@ import { MemoryStore, startHttpServer } from "../../../src/index.ts";
 import { resolveAdapterConfig } from "../../dsh/runtime.ts";
 import type { LiteMemDshConfig } from "../../dsh/types.ts";
 import type { ModelTask } from "../model.ts";
-import { CodexRuntime, row, type Row } from "../runtime.ts";
+import { CodexRuntime, row, settings, type Row } from "../runtime.ts";
 
 const session = "user-session";
 const first = "first-turn";
@@ -490,4 +492,126 @@ test("an exit task cannot erase the next session's journal after immediate resum
   assert.match(readFileSync(join(f.runtime.stateDir, file), "utf8"), /new evidence/);
   await f.runtime.drain();
   assert.equal(f.runtime.busy, false);
+});
+
+test("Codex settings() applies [adapters.codex] overrides (including idle_exit_ms), pins sidecarMode to fork, and respects URL precedence", (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "lm-codex-settings-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const codexDir = join(tmp, ".codex");
+  mkdirSync(join(codexDir, "litemem"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(codexDir, "litemem", "install.json"), JSON.stringify({ url: "http://127.0.0.1:4100" }));
+
+  const cfgPath = join(tmp, "config.toml");
+  writeFileSync(
+    cfgPath,
+    `
+schema_version = 1
+
+[sidecar]
+mode = "parallel_shadow"
+
+[recall]
+mode = "session_gate"
+limit = 6
+
+[consolidator]
+enabled = true
+write_threshold = 20
+
+[extractor]
+idle_flush_ms = 90000
+throttle_user_turns = 4
+
+[adapters.dsh.consolidator]
+enabled = true
+write_threshold = 50
+
+[adapters.codex]
+idle_exit_ms = 12345
+
+[adapters.codex.sidecar]
+mode = "parallel_shadow"
+
+[adapters.codex.recall]
+mode = "off"
+limit = 3
+
+[adapters.codex.consolidator]
+enabled = false
+write_threshold = 12
+
+[adapters.codex.watcher]
+step_interval = 7
+
+[adapters.codex.session_search]
+default_max_tokens = 2048
+sync_budget_ms = 900
+`,
+  );
+
+  // Without server target in config.toml or env, falls back to install.json url
+  const fromConfig = settings({
+    CODEX_HOME: codexDir,
+    LITEMEM_CONFIG_PATH: cfgPath,
+    LITEMEM_SIDECAR_MODE: "parallel_shadow",
+  });
+  assert.equal(fromConfig.baseUrl, "http://127.0.0.1:4100");
+  assert.equal(fromConfig.sidecarMode, "fork");
+  assert.equal(fromConfig.recallMode, "off");
+  assert.equal(fromConfig.recallLimit, 3);
+  assert.equal(fromConfig.enableAutoConsolidation, false);
+  assert.equal(fromConfig.consolidateWriteThreshold, 12);
+  assert.equal(fromConfig.readWatcherStepInterval, 7);
+  assert.equal(fromConfig.writeThrottleUserTurns, 4);
+  assert.equal(fromConfig.idleFlushMs, 90000);
+  assert.equal(fromConfig.idleExitMs, 12345);
+  assert.equal(fromConfig.sessionSearchDefaultMaxTokens, 2048);
+  assert.equal(fromConfig.sessionSearchSyncBudgetMs, 900);
+
+  // Env vars override [adapters.codex]
+  const fromEnv = settings({
+    CODEX_HOME: codexDir,
+    LITEMEM_CONFIG_PATH: cfgPath,
+    LITEMEM_CODEX_IDLE_MS: "54321",
+    LITEMEM_AUTO_CONSOLIDATION: "true",
+    LITEMEM_RECALL_MODE: "heuristic",
+  });
+  assert.equal(fromEnv.idleExitMs, 54321);
+  assert.equal(fromEnv.enableAutoConsolidation, true);
+  assert.equal(fromEnv.recallMode, "heuristic");
+  assert.equal(fromEnv.sidecarMode, "fork");
+
+  // Explicit [server].url & [adapters.codex.server].url override install.json; LITEMEM_URL beats all
+  writeFileSync(cfgPath, '[server]\nurl = "http://127.0.0.1:4200"\n');
+  assert.equal(
+    settings({ CODEX_HOME: codexDir, LITEMEM_CONFIG_PATH: cfgPath }).baseUrl,
+    "http://127.0.0.1:4200",
+  );
+  writeFileSync(
+    cfgPath,
+    '[server]\nurl = "http://127.0.0.1:4200"\n[adapters.codex.server]\nurl = "http://127.0.0.1:4300"\n',
+  );
+  assert.equal(
+    settings({ CODEX_HOME: codexDir, LITEMEM_CONFIG_PATH: cfgPath }).baseUrl,
+    "http://127.0.0.1:4300",
+  );
+  assert.equal(
+    settings({
+      CODEX_HOME: codexDir,
+      LITEMEM_CONFIG_PATH: cfgPath,
+      LITEMEM_URL: "http://127.0.0.1:4400/",
+    }).baseUrl,
+    "http://127.0.0.1:4400",
+  );
+});
+
+test("CodexRuntime skips UserPromptSubmit recall when recallMode is off", async (t) => {
+  const f = await fixture(t, { recallMode: "off" });
+  await f.store.create({
+    kind: "fact",
+    title: "SkipRecallProbe",
+    content: "SHOULD_NOT_BE_RECALLED",
+  });
+  const out = await f.hook("UserPromptSubmit", { prompt: "SkipRecallProbe" });
+  assert.deepEqual(out, {});
 });

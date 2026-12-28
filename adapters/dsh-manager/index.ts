@@ -12,6 +12,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+  expandHomePath,
+  isValidHttpUrl,
+  resolveClientServerUrl,
+  resolveEffectiveAdapterConfig,
+} from "../../src/config-file.ts";
+import type { ResolveConfigOptions } from "../../src/types.ts";
 
 export const name = "litemem-manager";
 export const inject = ["connection"] as const;
@@ -34,6 +41,10 @@ export const MANAGER_REVISIONS_PATH = "/api/local/litemem-manager/revisions";
 export const MANAGER_REVISIONS_RECENT_PATH = "/api/local/litemem-manager/revisions/recent";
 export const MANAGER_CONSOLIDATOR_PATH = "/api/local/litemem-manager/consolidator";
 export const MANAGER_CONSOLIDATOR_RUN_PATH = "/api/local/litemem-manager/consolidator/run";
+export const MANAGER_CONFIG_PATH = "/api/local/litemem-manager/config";
+export const MANAGER_CONFIG_TEST_EMBEDDING_PATH =
+  "/api/local/litemem-manager/config/test-embedding";
+export const MANAGER_REINDEX_PATH = "/api/local/litemem-manager/reindex";
 
 const ALLOWED_KINDS = new Set(["preference", "experience", "fact", "skill"]);
 const ALLOWED_STATUSES = new Set(["active", "superseded", "deleted", "all"]);
@@ -110,6 +121,24 @@ const COOLDOWN_POST_TOP_ALLOWED_KEYS = new Set([
   "items",
 ]);
 const COOLDOWN_DELETE_ALLOWED_KEYS = new Set(["fingerprint", "fingerprints"]);
+const CONFIG_PATCH_ALLOWED_KEYS = new Set(["expected_etag", "patch", "unset"]);
+const CONFIG_TEST_EMBEDDING_ALLOWED_KEYS = new Set([
+  "enabled",
+  "base_url",
+  "model",
+  "api_key",
+  "api_key_env",
+  "use_saved_key",
+  "timeout_ms",
+  "query_instruction",
+]);
+const REINDEX_ALLOWED_KEYS = new Set(["force", "fts_only"]);
+const FORBIDDEN_PATCH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const CONFIG_DOT_PATH_RE = /^[a-z0-9_]+(\.[a-z0-9_]+)*$/u;
+const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/u;
+const MAX_CONFIG_BODY_BYTES = 128 * 1024;
+const MAX_CONFIG_UNSET_PATHS = 128;
+const MAX_CONFIG_PATCH_DEPTH = 8;
 const MAX_COOLDOWN_BATCH = 50;
 const MAX_COOLDOWN_FINGERPRINT_CHARS = 512;
 const MAX_COOLDOWN_REASON_CHARS = 500;
@@ -241,6 +270,7 @@ export interface LiteMemManagerConfig {
   readonly timeoutMs: number;
   readonly fetchImpl: typeof globalThis.fetch;
   readonly consolidatorStatePath: string | null;
+  readonly configPath?: string;
 }
 
 export interface PartialLiteMemManagerConfig {
@@ -248,6 +278,7 @@ export interface PartialLiteMemManagerConfig {
   timeoutMs?: number;
   fetchImpl?: typeof globalThis.fetch;
   consolidatorStatePath?: string | null;
+  configPath?: string;
 }
 
 function jsonResponse(
@@ -306,40 +337,29 @@ export function normalizeUpstreamBaseUrl(raw: string): string {
 export function resolveManagerConsolidatorStatePath(
   inputPath: string | null | undefined,
   env: NodeJS.ProcessEnv = process.env,
+  options?: ResolveConfigOptions,
 ): string | null {
   if (inputPath !== undefined) {
     if (inputPath === null) return null;
     const trimmed = inputPath.trim();
-    return trimmed.length > 0 ? trimmed : null;
+    return trimmed.length > 0 ? expandHomePath(trimmed) : null;
   }
   const envPath = env["LITEMEM_CONSOLIDATOR_STATE_PATH"];
   if (envPath !== undefined) {
     const trimmed = envPath.trim();
-    return trimmed.length > 0 ? trimmed : null;
+    return trimmed.length > 0 ? expandHomePath(trimmed) : null;
+  }
+  const resolved = resolveEffectiveAdapterConfig("dsh", { ...options, env });
+  const source = resolved.sources["consolidator.state_path"]?.source;
+  if (source === "file:adapter" || source === "file") {
+    return resolved.config.consolidator.state_path;
   }
   const xdgDataHome = env["XDG_DATA_HOME"]?.trim();
   const dataRoot =
     xdgDataHome && xdgDataHome.length > 0
-      ? xdgDataHome
+      ? expandHomePath(xdgDataHome)
       : path.join(os.homedir(), ".local", "share");
   return path.join(dataRoot, "litemem", "consolidator-state.json");
-}
-
-function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
-  if (typeof raw !== "string") return fallback;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0) return fallback;
-  const parsed = Number(trimmed);
-  if (!Number.isFinite(parsed) || parsed <= 0) return fallback;
-  return Math.floor(parsed);
-}
-
-function parseBooleanEnv(raw: string | undefined, fallback: boolean): boolean {
-  if (typeof raw !== "string") return fallback;
-  const lower = raw.trim().toLowerCase();
-  if (lower === "1" || lower === "true" || lower === "yes" || lower === "on") return true;
-  if (lower === "0" || lower === "false" || lower === "no" || lower === "off") return false;
-  return fallback;
 }
 
 function toStringArray(raw: unknown): string[] {
@@ -456,20 +476,13 @@ export async function readConsolidatorStateResponse(
   filePath: string | null,
   env: NodeJS.ProcessEnv = process.env,
   nowMs: number = Date.now(),
+  options?: ResolveConfigOptions,
 ): Promise<ManagerConsolidatorResponse> {
-  const auto_enabled = parseBooleanEnv(env["LITEMEM_AUTO_CONSOLIDATION"], true);
-  const write_threshold = parsePositiveIntEnv(
-    env["LITEMEM_CONSOLIDATE_WRITE_THRESHOLD"],
-    DEFAULT_CONSOLIDATE_WRITE_THRESHOLD,
-  );
-  const min_interval_ms = parsePositiveIntEnv(
-    env["LITEMEM_CONSOLIDATE_MIN_INTERVAL_MS"],
-    DEFAULT_CONSOLIDATE_MIN_INTERVAL_MS,
-  );
-  const weekly_interval_ms = parsePositiveIntEnv(
-    env["LITEMEM_CONSOLIDATE_WEEKLY_INTERVAL_MS"],
-    DEFAULT_CONSOLIDATE_WEEKLY_INTERVAL_MS,
-  );
+  const consolidator = resolveEffectiveAdapterConfig("dsh", { ...options, env }).config.consolidator;
+  const auto_enabled = consolidator.enabled;
+  const write_threshold = consolidator.write_threshold;
+  const min_interval_ms = consolidator.min_interval_ms;
+  const weekly_interval_ms = consolidator.weekly_interval_ms;
 
   const base = {
     ok: true as const,
@@ -603,13 +616,17 @@ export async function readConsolidatorStateResponse(
 
 export function resolveManagerConfig(
   input: PartialLiteMemManagerConfig = {},
+  env: NodeJS.ProcessEnv = process.env,
+  options?: ResolveConfigOptions,
 ): LiteMemManagerConfig {
+  const configOptions: ResolveConfigOptions = {
+    ...options,
+    ...(input.configPath !== undefined ? { configPath: input.configPath } : {}),
+  };
   const rawBaseUrl =
     typeof input.baseUrl === "string" && input.baseUrl.trim().length > 0
       ? input.baseUrl
-      : typeof process.env["LITEMEM_URL"] === "string" && process.env["LITEMEM_URL"].trim().length > 0
-        ? process.env["LITEMEM_URL"]
-        : DEFAULT_LITEMEM_URL;
+      : resolveClientServerUrl(env, { ...configOptions, adapter: "dsh" });
   const baseUrl = normalizeUpstreamBaseUrl(rawBaseUrl);
 
   const timeoutMs =
@@ -618,9 +635,19 @@ export function resolveManagerConfig(
       : DEFAULT_UPSTREAM_TIMEOUT_MS;
 
   const fetchImpl = input.fetchImpl ?? globalThis.fetch;
-  const consolidatorStatePath = resolveManagerConsolidatorStatePath(input.consolidatorStatePath);
+  const consolidatorStatePath = resolveManagerConsolidatorStatePath(
+    input.consolidatorStatePath,
+    env,
+    configOptions,
+  );
 
-  return { baseUrl, timeoutMs, fetchImpl, consolidatorStatePath };
+  return {
+    baseUrl,
+    timeoutMs,
+    fetchImpl,
+    consolidatorStatePath,
+    ...(configOptions.configPath !== undefined ? { configPath: configOptions.configPath } : {}),
+  };
 }
 
 /**
@@ -917,6 +944,24 @@ export class LiteMemManagerHost {
           requestBody: "buffered",
           fetch: (req) => this.handleConsolidatorRun(req),
         },
+        {
+          path: MANAGER_CONFIG_PATH,
+          methods: ["GET", "PATCH"],
+          requestBody: "buffered",
+          fetch: (req) => this.handleConfig(req),
+        },
+        {
+          path: MANAGER_CONFIG_TEST_EMBEDDING_PATH,
+          methods: ["POST"],
+          requestBody: "buffered",
+          fetch: (req) => this.handleConfigTestEmbedding(req),
+        },
+        {
+          path: MANAGER_REINDEX_PATH,
+          methods: ["POST"],
+          requestBody: "buffered",
+          fetch: (req) => this.handleReindex(req),
+        },
       ];
 
       for (const route of routes) {
@@ -980,10 +1025,14 @@ export class LiteMemManagerHost {
   private async proxyUpstream(
     method: string,
     upstreamPath: string,
-    options: { body?: unknown; signal?: AbortSignal } = {},
+    options: { body?: unknown; signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<Response> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.config.timeoutMs);
+    const effectiveTimeoutMs =
+      typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+        ? Math.floor(options.timeoutMs)
+        : this.config.timeoutMs;
+    const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
     timer.unref?.();
 
     const onCallerAbort = (): void => controller.abort();
@@ -1886,7 +1935,12 @@ export class LiteMemManagerHost {
       return methodNotAllowedResponse("GET");
     }
 
-    const payload = await readConsolidatorStateResponse(this.config.consolidatorStatePath);
+    const payload = await readConsolidatorStateResponse(
+      this.config.consolidatorStatePath,
+      process.env,
+      Date.now(),
+      this.config.configPath !== undefined ? { configPath: this.config.configPath } : undefined,
+    );
     const svc = this.getConsolidatorService();
     const can_trigger = Boolean(svc && typeof svc.triggerManualRun === "function");
     let running = false;
@@ -1983,6 +2037,347 @@ export class LiteMemManagerHost {
       already_running: false,
       running: Boolean(outcome?.running),
       message: outcome?.message || "Failed to start consolidation",
+    });
+  }
+
+  private validateConfigPatchTree(value: unknown, depth: number): Response | null {
+    if (depth > MAX_CONFIG_PATCH_DEPTH) {
+      return jsonResponse(400, {
+        ok: false,
+        error: "VALIDATION_ERROR",
+        message: "patch nesting depth exceeds maximum allowed limit",
+      });
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (item !== null && typeof item === "object") {
+          const err = this.validateConfigPatchTree(item, depth + 1);
+          if (err) return err;
+        }
+      }
+      return null;
+    }
+    if (value && typeof value === "object") {
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (FORBIDDEN_PATCH_KEYS.has(k) || CONTROL_CHARS_RE.test(k) || k.length > 128) {
+          return jsonResponse(400, {
+            ok: false,
+            error: "VALIDATION_ERROR",
+            message: `Invalid key in patch: ${k}`,
+          });
+        }
+        if (v !== null && typeof v === "object") {
+          const err = this.validateConfigPatchTree(v, depth + 1);
+          if (err) return err;
+        }
+      }
+    }
+    return null;
+  }
+
+  private async handleConfig(request: Request): Promise<Response> {
+    const method = (request.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "PATCH") {
+      return methodNotAllowedResponse("GET, PATCH");
+    }
+
+    if (method === "GET") {
+      return this.proxyUpstream("GET", "/v1/config", { signal: request.signal });
+    }
+
+    const parsed = await readJsonObjectBody(request, {
+      required: true,
+      maxBytes: MAX_CONFIG_BODY_BYTES,
+    });
+    if (!parsed.ok) {
+      return jsonResponse(parsed.status, {
+        ok: false,
+        error: parsed.error,
+        message: parsed.message,
+      });
+    }
+
+    const body = parsed.value;
+    const keyErr = validateAllowedKeys(body, CONFIG_PATCH_ALLOWED_KEYS);
+    if (keyErr) return keyErr;
+
+    const forwardBody: Record<string, unknown> = {};
+
+    if (body["expected_etag"] !== undefined) {
+      if (
+        typeof body["expected_etag"] !== "string" ||
+        body["expected_etag"].length === 0 ||
+        body["expected_etag"].length > 128 ||
+        CONTROL_CHARS_RE.test(body["expected_etag"])
+      ) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "expected_etag" must be a valid non-empty string',
+        });
+      }
+      forwardBody["expected_etag"] = body["expected_etag"];
+    }
+
+    if (body["patch"] !== undefined) {
+      if (!body["patch"] || typeof body["patch"] !== "object" || Array.isArray(body["patch"])) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "patch" must be a JSON object',
+        });
+      }
+      const treeErr = this.validateConfigPatchTree(body["patch"], 0);
+      if (treeErr) return treeErr;
+      forwardBody["patch"] = body["patch"];
+    }
+
+    if (body["unset"] !== undefined) {
+      if (!Array.isArray(body["unset"])) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "unset" must be an array of config dot-paths',
+        });
+      }
+      if (body["unset"].length > MAX_CONFIG_UNSET_PATHS) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: `Field "unset" exceeds maximum length of ${MAX_CONFIG_UNSET_PATHS}`,
+        });
+      }
+      const unsetPaths: string[] = [];
+      for (const item of body["unset"]) {
+        if (
+          typeof item !== "string" ||
+          item.length === 0 ||
+          item.length > 128 ||
+          !CONFIG_DOT_PATH_RE.test(item)
+        ) {
+          return jsonResponse(400, {
+            ok: false,
+            error: "VALIDATION_ERROR",
+            message: `Invalid dot-path in "unset": ${String(item)}`,
+          });
+        }
+        unsetPaths.push(item);
+      }
+      forwardBody["unset"] = unsetPaths;
+    }
+
+    if (forwardBody["patch"] === undefined && forwardBody["unset"] === undefined) {
+      return jsonResponse(400, {
+        ok: false,
+        error: "VALIDATION_ERROR",
+        message: 'Provide at least one of "patch" or "unset"',
+      });
+    }
+
+    return this.proxyUpstream("PATCH", "/v1/config", {
+      body: forwardBody,
+      signal: request.signal,
+    });
+  }
+
+  private async handleConfigTestEmbedding(request: Request): Promise<Response> {
+    const method = (request.method || "GET").toUpperCase();
+    if (method !== "POST") {
+      return methodNotAllowedResponse("POST");
+    }
+
+    const parsed = await readJsonObjectBody(request, {
+      required: true,
+      maxBytes: MAX_READ_BODY_BYTES,
+    });
+    if (!parsed.ok) {
+      return jsonResponse(parsed.status, {
+        ok: false,
+        error: parsed.error,
+        message: parsed.message,
+      });
+    }
+
+    const body = parsed.value;
+    const keyErr = validateAllowedKeys(body, CONFIG_TEST_EMBEDDING_ALLOWED_KEYS);
+    if (keyErr) return keyErr;
+
+    const forwardBody: Record<string, unknown> = {};
+
+    if (body["enabled"] !== undefined) {
+      if (typeof body["enabled"] !== "boolean") {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "enabled" must be a boolean',
+        });
+      }
+      forwardBody["enabled"] = body["enabled"];
+    }
+
+    if (body["base_url"] !== undefined) {
+      if (typeof body["base_url"] !== "string" || CONTROL_CHARS_RE.test(body["base_url"])) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "base_url" must be a valid http(s) URL string',
+        });
+      }
+      const trimmedUrl = body["base_url"].trim();
+      if (trimmedUrl.length > 0 && !isValidHttpUrl(trimmedUrl)) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "base_url" must be a valid http(s) URL',
+        });
+      }
+      forwardBody["base_url"] = trimmedUrl;
+    }
+
+    if (body["model"] !== undefined) {
+      if (
+        typeof body["model"] !== "string" ||
+        body["model"].length > 256 ||
+        CONTROL_CHARS_RE.test(body["model"])
+      ) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "model" must be a valid string',
+        });
+      }
+      forwardBody["model"] = body["model"];
+    }
+
+    if (body["api_key"] !== undefined) {
+      if (
+        typeof body["api_key"] !== "string" ||
+        body["api_key"].length > 4096 ||
+        CONTROL_CHARS_RE.test(body["api_key"])
+      ) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "api_key" must be a valid string',
+        });
+      }
+      forwardBody["api_key"] = body["api_key"];
+    }
+
+    if (body["api_key_env"] !== undefined) {
+      if (typeof body["api_key_env"] !== "string") {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "api_key_env" must be a string',
+        });
+      }
+      const trimmedEnv = body["api_key_env"].trim();
+      if (trimmedEnv.length > 0 && !ENV_VAR_NAME_RE.test(trimmedEnv)) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "api_key_env" must be a valid environment variable name',
+        });
+      }
+      forwardBody["api_key_env"] = trimmedEnv;
+    }
+
+    if (body["use_saved_key"] !== undefined) {
+      if (typeof body["use_saved_key"] !== "boolean") {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "use_saved_key" must be a boolean',
+        });
+      }
+      forwardBody["use_saved_key"] = body["use_saved_key"];
+    }
+
+    let upstreamTimeoutMs = this.config.timeoutMs;
+    if (body["timeout_ms"] !== undefined) {
+      if (
+        typeof body["timeout_ms"] !== "number" ||
+        !Number.isInteger(body["timeout_ms"]) ||
+        body["timeout_ms"] < 100 ||
+        body["timeout_ms"] > 120_000
+      ) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "timeout_ms" must be an integer between 100 and 120000',
+        });
+      }
+      forwardBody["timeout_ms"] = body["timeout_ms"];
+      upstreamTimeoutMs = Math.max(upstreamTimeoutMs, body["timeout_ms"] + 2000);
+    }
+
+    if (body["query_instruction"] !== undefined) {
+      if (typeof body["query_instruction"] !== "string" || body["query_instruction"].length > 4096) {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "query_instruction" must be a string of at most 4096 characters',
+        });
+      }
+      forwardBody["query_instruction"] = body["query_instruction"];
+    }
+
+    return this.proxyUpstream("POST", "/v1/config/test-embedding", {
+      body: forwardBody,
+      signal: request.signal,
+      timeoutMs: upstreamTimeoutMs,
+    });
+  }
+
+  private async handleReindex(request: Request): Promise<Response> {
+    const method = (request.method || "GET").toUpperCase();
+    if (method !== "POST") {
+      return methodNotAllowedResponse("POST");
+    }
+
+    const parsed = await readJsonObjectBody(request, {
+      required: false,
+      maxBytes: MAX_READ_BODY_BYTES,
+    });
+    if (!parsed.ok) {
+      return jsonResponse(parsed.status, {
+        ok: false,
+        error: parsed.error,
+        message: parsed.message,
+      });
+    }
+
+    const body = parsed.value;
+    const keyErr = validateAllowedKeys(body, REINDEX_ALLOWED_KEYS);
+    if (keyErr) return keyErr;
+
+    const forwardBody: Record<string, unknown> = {};
+    if (body["force"] !== undefined) {
+      if (typeof body["force"] !== "boolean") {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "force" must be a boolean',
+        });
+      }
+      forwardBody["force"] = body["force"];
+    }
+    if (body["fts_only"] !== undefined) {
+      if (typeof body["fts_only"] !== "boolean") {
+        return jsonResponse(400, {
+          ok: false,
+          error: "VALIDATION_ERROR",
+          message: 'Field "fts_only" must be a boolean',
+        });
+      }
+      forwardBody["fts_only"] = body["fts_only"];
+    }
+
+    return this.proxyUpstream("POST", "/v1/reindex", {
+      body: forwardBody,
+      signal: request.signal,
+      timeoutMs: Math.max(this.config.timeoutMs, 120_000),
     });
   }
 }

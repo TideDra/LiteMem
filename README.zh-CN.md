@@ -140,16 +140,18 @@ DSH 与 Codex CLI 可以共用同一个本地 LiteMem 服务。
 
 启动一次服务并保持运行。BM25 擅长精确命中 `SQLITE_BUSY` 这类标识符，Embedding 则能把“多个进程争用同一份数据”与“每个测试进程使用独立数据库”联系起来，LiteMem 通过倒数排名融合（RRF）合并两路结果。
 
+推荐使用统一配置文件 `~/.litemem/config.toml`（无需每次在各个终端重复 `export` 环境变量；原有 `LITEMEM_*` 环境变量继续优先生效）：
+
 ```sh
 ollama pull qwen3-embedding:0.6b
-export LITEMEM_EMBEDDING_URL=http://127.0.0.1:11434/v1
-export LITEMEM_EMBEDDING_MODEL=qwen3-embedding:0.6b
-export LITEMEM_EMBEDDING_API_KEY=''
-export LITEMEM_EMBEDDING_QUERY_INSTRUCTION='Given a web search query, retrieve relevant passages that answer the query'
+npx github:TideDra/LiteMem config init --non-interactive --preset ollama
+npx github:TideDra/LiteMem config set embedding.query_instruction 'Given a web search query, retrieve relevant passages that answer the query'
 npx github:TideDra/LiteMem serve
 ```
 
-*空密钥 `LITEMEM_EMBEDDING_API_KEY=''` 用于本地免认证服务，避免把环境变量中继承的 `OPENAI_API_KEY` 发给 Ollama。*
+也可以运行 `npx github:TideDra/LiteMem config init` 进入交互式配置向导，或安装 `--with-manager` 后在 DSH Web 管理器 **「设置」Tab** 可视化修改配置、测试 Embedding 连接并在换模型后一键重建向量索引。详见[统一配置与 CLI `config` 命令说明](docs/setup.zh-CN.md#统一配置-configtoml)。
+
+*本机免认证服务（如 Ollama）使用 `api_key = ""`（或 `LITEMEM_EMBEDDING_API_KEY=''`），避免把环境中继承的 `OPENAI_API_KEY` 发给本机。*
 
 > [!IMPORTANT]
 > 请保持服务仅监听本机回环地址（`127.0.0.1`）。HTTP API 未内置身份验证，任何能访问端口的进程都可读写记忆。作用域仅用于控制检索范围，不提供权限隔离。Embedding 服务会收到记忆文本、查询词及脱敏后的会话片段。
@@ -203,7 +205,7 @@ codex
 <details>
 <summary><strong>更换 Embedding 模型后重建向量索引</strong></summary>
 
-先停止服务，沿用相同环境变量与数据库路径（默认 `~/.litemem/litemem.db`，可通过 `LITEMEM_DB_PATH` 覆盖，详见[配置源码](src/config.ts)）执行：
+在 DSH Web 管理器 **「设置」Tab** 更换模型并保存后，可直接点击顶部提示条的 **「立即重建向量索引」**（无需停服）。也可通过 CLI 执行（自动读取 `~/.litemem/config.toml` 或 `LITEMEM_*` 环境变量）：
 
 ```sh
 npx github:TideDra/LiteMem reindex

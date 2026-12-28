@@ -86,6 +86,7 @@ import {
   type EmbedMode,
   type EmbedTextsParams,
   type EmbedTextsResult,
+  type EmbeddingStatusSummary,
   type HealthResponse,
   type ListMemoriesPageParams,
   type ListMemoriesPageResponse,
@@ -802,6 +803,7 @@ function extractLocalDeadPaths(text: string, skillAssetsDir: string): string[] {
 
 export interface MemoryStoreOptions {
   config?: PartialLiteMemConfig;
+  configPath?: string;
   embeddingProvider?: EmbeddingProvider;
   onWarning?: (message: string, err?: unknown) => void;
 }
@@ -816,11 +818,15 @@ export interface WriteFenceOptions {
 }
 
 export class MemoryStore {
-  readonly config: LiteMemConfig;
+  private _config: LiteMemConfig;
+  readonly cliOverrides: PartialLiteMemConfig;
+  readonly configPath?: string;
   readonly db: DatabaseSync;
   readonly vectorCache: VectorCache;
   readonly writeQueue: WriteQueue;
-  private readonly embeddingProvider: EmbeddingProvider;
+  private embeddingProvider: EmbeddingProvider;
+  private readonly hasInjectedEmbeddingProvider: boolean;
+  private configReloaded = false;
   private readonly onWarning?: (message: string, err?: unknown) => void;
   private readonly startedAt = Date.now();
   private lastDataVersion = 0;
@@ -832,16 +838,117 @@ export class MemoryStore {
   private readonly pendingConflictCandidates = new Map<string, PendingConflictGuardEntry>();
 
   constructor(options: MemoryStoreOptions = {}) {
-    this.config = resolveConfig(options.config);
-    this.db = openDatabase(this.config.dbPath);
+    this.cliOverrides = options.config ? structuredClone(options.config) : {};
+    this.configPath = options.configPath;
+    this._config = resolveConfig(options.config, process.env, {
+      configPath: options.configPath,
+    });
+    this.db = openDatabase(this._config.dbPath);
     this.vectorCache = new VectorCache();
     this.writeQueue = new WriteQueue();
+    this.hasInjectedEmbeddingProvider = options.embeddingProvider !== undefined;
     this.embeddingProvider =
-      options.embeddingProvider ?? new OpenAIEmbeddingClient(this.config.embedding);
+      options.embeddingProvider ?? new OpenAIEmbeddingClient(this._config.embedding);
     this.onWarning = options.onWarning;
 
     this.lastDataVersion = this.readDataVersion();
     this.loadVectorCacheFromDb();
+  }
+
+  get config(): LiteMemConfig {
+    return this._config;
+  }
+
+  /**
+   * Safely hot-reload mutable Core configuration fields in memory without reopening
+   * SQLite or rebinding the HTTP listener. Rebuilds `OpenAIEmbeddingClient` when not
+   * using an injected test provider, and resets D2D calibration caches so updated
+   * thresholds / `explicitOverrides` / calibration mode take effect immediately.
+   */
+  reloadMutableConfig(nextConfig: LiteMemConfig): void {
+    const prev = this._config;
+    this._config = {
+      // Immutable process-lifetime bindings require Core restart:
+      dbPath: prev.dbPath,
+      host: prev.host,
+      port: prev.port,
+      // Mutable runtime configuration hot-reloaded immediately:
+      maxBodyBytes: nextConfig.maxBodyBytes,
+      skillAssetsDir: nextConfig.skillAssetsDir,
+      embedding: { ...nextConfig.embedding },
+      retrieval: {
+        ...nextConfig.retrieval,
+        bm25Weights: [...nextConfig.retrieval.bm25Weights] as [
+          number,
+          number,
+          number,
+          number,
+          number,
+          number,
+        ],
+      },
+      conflictGuard: { ...nextConfig.conflictGuard },
+      recall: { ...nextConfig.recall },
+      bootstrap: { ...nextConfig.bootstrap },
+      consolidation: { ...nextConfig.consolidation },
+      d2dCalibration: { ...nextConfig.d2dCalibration },
+      explicitOverrides: { ...nextConfig.explicitOverrides },
+    };
+    this.configReloaded = true;
+    if (!this.hasInjectedEmbeddingProvider) {
+      this.embeddingProvider = new OpenAIEmbeddingClient(this._config.embedding);
+    }
+    this.d2dStateCache.clear();
+    this.pendingConflictCandidates.clear();
+  }
+
+  /**
+   * Inspect active memories vs active embeddings to determine whether reindexing is
+   * recommended (e.g. after switching `embedding.model` or enabling embeddings).
+   */
+  embeddingStatus(): EmbeddingStatusSummary {
+    this.syncVectorCacheIfExternallyModified();
+    const activeRow = this.db
+      .prepare("SELECT COUNT(*) AS c FROM memories WHERE status = 'active'")
+      .get() as { c: number };
+    const activeMemories = Number(activeRow.c);
+
+    const activeEmbeddingModels: Record<string, number> = {};
+    for (const row of this.db
+      .prepare(
+        `SELECT e.model AS model, COUNT(*) AS c
+         FROM memory_embeddings e
+         JOIN memories m ON m.id = e.memory_id
+         WHERE m.status = 'active'
+         GROUP BY e.model`,
+      )
+      .all() as unknown as Array<{ model: string; c: number }>) {
+      activeEmbeddingModels[row.model] = Number(row.c);
+    }
+
+    const useConfigEmb = !this.hasInjectedEmbeddingProvider || this.configReloaded;
+    const configuredModel = useConfigEmb
+      ? this._config.embedding.model
+      : this.embeddingProvider.model;
+    const embeddingEnabled = useConfigEmb
+      ? this._config.embedding.enabled
+      : this.embeddingProvider.enabled;
+
+    let reindexRecommended = false;
+    if (embeddingEnabled && activeMemories > 0) {
+      const matchingCount = activeEmbeddingModels[configuredModel] ?? 0;
+      const hasOtherModel = Object.entries(activeEmbeddingModels).some(
+        ([model, count]) => model !== configuredModel && count > 0,
+      );
+      reindexRecommended = hasOtherModel || matchingCount < activeMemories;
+    }
+
+    return {
+      configured_model: configuredModel,
+      active_embedding_models: activeEmbeddingModels,
+      active_memories: activeMemories,
+      reindex_recommended: reindexRecommended,
+    };
   }
 
   private readDataVersion(): number {

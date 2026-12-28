@@ -112,4 +112,104 @@ describe("DSH setup", () => {
     assert.equal(degraded.changed, false);
     assert.equal(store.health().total_memories, 0);
   });
+
+  it("materializes smol-toml in isolated DSH runtime so installed memory and manager plugins load config.toml standalone", async (t) => {
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const server = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    t.after(async () => {
+      await server.close();
+      store.close();
+    });
+
+    const { home, profile, manifest } = isolated(t);
+    const configPath = join(home, "custom-litemem.toml");
+    fs.writeFileSync(
+      configPath,
+      [
+        "schema_version = 1",
+        "[server]",
+        `url = ${JSON.stringify(server.url)}`,
+        "[recall]",
+        'mode = "heuristic"',
+        "limit = 7",
+        "[consolidator]",
+        "enabled = false",
+        "write_threshold = 13",
+        "[adapters.dsh.watcher]",
+        "step_interval = 6",
+      ].join("\n") + "\n",
+      { mode: 0o600 },
+    );
+
+    // Run `litemem setup --with-manager` WITHOUT LITEMEM_URL so checkService reads server.url from config.toml
+    const envNoUrl: NodeJS.ProcessEnv = {
+      ...process.env,
+      HOME: home,
+      DSH_HOME: home,
+      LITEMEM_CONFIG_PATH: configPath,
+    };
+    delete envNoUrl["LITEMEM_URL"];
+    delete envNoUrl["LITEMEM_HOST"];
+    delete envNoUrl["LITEMEM_PORT"];
+
+    const { stdout } = await run(
+      process.execPath,
+      [cli, "setup", "--with-manager", "--json"],
+      { cwd: home, env: envNoUrl },
+    );
+    const installed = JSON.parse(stdout);
+    assert.equal(installed.changed, true);
+    assert.equal(installed.service.status, "disabled");
+
+    // Verify smol-toml is materialized inside the isolated .litemem/<id>/node_modules/smol-toml
+    const pkg = JSON.parse(fs.readFileSync(manifest, "utf8"));
+    const memRel = pkg.dependencies[memory].slice("link:".length);
+    const releaseRoot = join(profile, memRel, "..", "..");
+    assert.ok(fs.existsSync(join(releaseRoot, "node_modules", "smol-toml", "package.json")));
+    assert.ok(fs.existsSync(join(releaseRoot, "node_modules", "smol-toml", "LICENSE")));
+
+    // Execute an isolated Node process from the DSH profile (outside repo node_modules)
+    // and verify both installed plugins parse config.toml cleanly via materialized smol-toml.
+    const isolatedEnv: NodeJS.ProcessEnv = {
+      PATH: process.env.PATH,
+      HOME: home,
+      DSH_HOME: home,
+      LITEMEM_CONFIG_PATH: configPath,
+    };
+    const probe = await run(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        [
+          `import { resolveAdapterConfig } from "${memory}";`,
+          `import { resolveManagerConfig, readConsolidatorStateResponse } from "${manager}";`,
+          `const dsh = resolveAdapterConfig();`,
+          `const mgr = resolveManagerConfig();`,
+          `const cons = await readConsolidatorStateResponse(null);`,
+          `console.log(JSON.stringify({`,
+          `  dshUrl: dsh.baseUrl,`,
+          `  dshRecallMode: dsh.recallMode,`,
+          `  dshRecallLimit: dsh.recallLimit,`,
+          `  dshWatcherStep: dsh.readWatcherStepInterval,`,
+          `  mgrUrl: mgr.baseUrl,`,
+          `  consEnabled: cons.auto_enabled,`,
+          `  consThreshold: cons.write_threshold,`,
+          `}));`,
+        ].join("\n"),
+      ],
+      { cwd: profile, env: isolatedEnv },
+    );
+    assert.deepEqual(JSON.parse(probe.stdout), {
+      dshUrl: server.url,
+      dshRecallMode: "heuristic",
+      dshRecallLimit: 7,
+      dshWatcherStep: 6,
+      mgrUrl: server.url,
+      consEnabled: false,
+      consThreshold: 13,
+    });
+  });
 });

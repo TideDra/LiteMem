@@ -1,11 +1,16 @@
 import fs from "node:fs";
-import os from "node:os";
-import path, { delimiter } from "node:path";
+import path from "node:path";
 import {
   DEFAULT_SKILL_ASSETS_PLACEHOLDER,
   formatSkillAssetsPlaceholder,
   resolveDefaultSkillAssetsDir,
 } from "../../src/config.ts";
+import { resolveEffectiveAdapterConfig } from "../../src/config-file.ts";
+import type {
+  AdapterConfigOverrides,
+  ConfigAdapterName,
+  ResolveConfigOptions,
+} from "../../src/types.ts";
 import { LiteMemClient, LiteMemClientError } from "./client.ts";
 import {
   DEFAULT_CONSOLIDATE_MAX_CLUSTERS_PER_RUN,
@@ -241,261 +246,231 @@ function parseRatioOption(raw: string | number | undefined): number | undefined 
   return undefined;
 }
 
-function parseBooleanEnv(raw: string | undefined): boolean | undefined {
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim().toLowerCase();
-  if (trimmed === "1" || trimmed === "true" || trimmed === "yes" || trimmed === "on") return true;
-  if (trimmed === "0" || trimmed === "false" || trimmed === "no" || trimmed === "off") return false;
-  return undefined;
-}
-
-function parseReadOnlyDirsEnv(raw: string | undefined): string[] | undefined {
-  if (raw === undefined) return undefined;
+function parseNonEmptyStringOption(raw: string | undefined): string | undefined {
+  if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
-  if (trimmed.length === 0) return [];
-  return trimmed
-    .split(delimiter)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0);
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
-function resolveDefaultActivityStorePath(
-  inputPath: string | null | undefined,
-  env: NodeJS.ProcessEnv,
-): string | null {
-  if (inputPath !== undefined) {
-    if (inputPath === null) return null;
-    const trimmed = inputPath.trim();
-    return trimmed.length > 0 ? trimmed : null;
-  }
-  const envActivity = env["LITEMEM_ACTIVITY_STORE_PATH"];
-  if (envActivity !== undefined) {
-    const trimmed = envActivity.trim();
-    return trimmed.length > 0 ? trimmed : null;
-  }
-  const envDb = env["LITEMEM_DB_PATH"]?.trim();
-  if (envDb && envDb !== ":memory:" && !envDb.startsWith("file:")) {
-    return path.join(path.dirname(path.resolve(envDb)), "dsh-turn-activity.json");
-  }
-  if (Boolean(env["NODE_TEST_CONTEXT"]) || process.execArgv.includes("--test")) {
-    return null;
-  }
-  return path.join(os.homedir(), ".litemem", "dsh-turn-activity.json");
+export interface ResolveAdapterConfigOptions extends ResolveConfigOptions {
+  adapter?: ConfigAdapterName;
 }
 
 export function resolveAdapterConfig(
   input: PartialLiteMemDshConfig = {},
   env: NodeJS.ProcessEnv = process.env,
+  options?: ResolveAdapterConfigOptions,
 ): LiteMemDshConfig {
-  const envUrl = env["LITEMEM_URL"]?.trim();
-  const envBootstrapMaxTokens = parsePositiveIntOption(env["LITEMEM_BOOTSTRAP_MAX_TOKENS"]);
-  const envRecallMode = parseRecallModeEnv(env["LITEMEM_RECALL_MODE"]);
-  const envRecallGateCandidateLimit = parsePositiveIntOption(
-    env["LITEMEM_RECALL_GATE_CANDIDATE_LIMIT"],
-  );
-  const envRecallGateTimeoutMs = parsePositiveIntOption(
-    env["LITEMEM_RECALL_GATE_TIMEOUT_MS"],
-  );
-  const envRecallGateProvider = env["LITEMEM_RECALL_GATE_PROVIDER"]?.trim();
-  const envRecallGateModel = env["LITEMEM_RECALL_GATE_MODEL"]?.trim();
-  const envRecallGateReasoningEffort = env["LITEMEM_RECALL_GATE_REASONING_EFFORT"]?.trim();
-  const envSidecarMode = parseSidecarModeEnv(env["LITEMEM_SIDECAR_MODE"]);
-  const envShadowProvider = env["LITEMEM_SHADOW_PROVIDER"]?.trim();
-  const envShadowModel = env["LITEMEM_SHADOW_MODEL"]?.trim();
-  const envShadowReasoningEffort = env["LITEMEM_SHADOW_REASONING_EFFORT"]?.trim();
-  const envShadowMaxContextTokens = parsePositiveIntOption(
-    env["LITEMEM_SHADOW_MAX_CONTEXT_TOKENS"],
-  );
-  const envShadowTriggerRatio = parseRatioOption(env["LITEMEM_SHADOW_COMPACTION_TRIGGER_RATIO"]);
-  const envShadowTargetRatio = parseRatioOption(env["LITEMEM_SHADOW_COMPACTION_TARGET_RATIO"]);
-  const envReadOnlyDirs = parseReadOnlyDirsEnv(env["LITEMEM_READ_ONLY_DIRS"]);
-  const envEnableSessionSearch = parseBooleanEnv(env["LITEMEM_SESSION_SEARCH_ENABLED"]);
-  const envEnableAutoConsolidation = parseBooleanEnv(env["LITEMEM_AUTO_CONSOLIDATION"]);
-  const envConsolidateMinIntervalMs = parsePositiveIntOption(
-    env["LITEMEM_CONSOLIDATE_MIN_INTERVAL_MS"],
-  );
-  const envConsolidateWeeklyIntervalMs = parsePositiveIntOption(
-    env["LITEMEM_CONSOLIDATE_WEEKLY_INTERVAL_MS"],
-  );
-  const envConsolidateWriteThreshold = parsePositiveIntOption(
-    env["LITEMEM_CONSOLIDATE_WRITE_THRESHOLD"],
-  );
-  const envConsolidateMaxClusters = parsePositiveIntOption(
-    env["LITEMEM_CONSOLIDATE_MAX_CLUSTERS"],
-  );
-  const envConsolidateMaxDeletes = parsePositiveIntOption(
-    env["LITEMEM_CONSOLIDATE_MAX_DELETES"],
-  );
-  const envConsolidateMaxWrites = parsePositiveIntOption(
-    env["LITEMEM_CONSOLIDATE_MAX_WRITES"],
-  );
-  const envConsolidateTimeoutMs = parsePositiveIntOption(
-    env["LITEMEM_CONSOLIDATE_TIMEOUT_MS"],
-  );
-  const envConsolidateReviewCooldownMs = parseNonNegativeIntOption(
-    env["LITEMEM_CONSOLIDATE_REVIEW_COOLDOWN_MS"],
-  );
-  const resolvedSkillAssetsDir =
-    input.skillAssetsDir !== undefined && input.skillAssetsDir.trim().length > 0
-      ? input.skillAssetsDir.trim()
-      : resolveDefaultSkillAssetsDir(env);
-  const resolvedSessionsDir =
-    input.sessionsDir !== undefined && input.sessionsDir.trim().length > 0
-      ? input.sessionsDir.trim()
-      : resolveDefaultSessionsDir(env);
-  const resolvedSessionSearchDbPath =
-    input.sessionSearchDbPath !== undefined && input.sessionSearchDbPath.trim().length > 0
-      ? input.sessionSearchDbPath.trim()
-      : resolveDefaultSessionSearchDbPath(env);
-  const resolvedEnableSessionSearch =
-    input.enableSessionSearch !== undefined
-      ? Boolean(input.enableSessionSearch)
-      : (envEnableSessionSearch ?? DEFAULT_LITEMEM_DSH_CONFIG.enableSessionSearch);
-  const resolvedSessionSearchMaxTokens =
-    parsePositiveIntOption(input.sessionSearchDefaultMaxTokens) ??
-    DEFAULT_LITEMEM_DSH_CONFIG.sessionSearchDefaultMaxTokens;
-  const resolvedSessionSearchSyncBudgetMs =
-    typeof input.sessionSearchSyncBudgetMs === "number" &&
-    Number.isFinite(input.sessionSearchSyncBudgetMs) &&
-    input.sessionSearchSyncBudgetMs >= 0
-      ? Math.floor(input.sessionSearchSyncBudgetMs)
-      : DEFAULT_LITEMEM_DSH_CONFIG.sessionSearchSyncBudgetMs;
+  const adapter: ConfigAdapterName = options?.adapter ?? "dsh";
 
-  const resolvedReadOnlyDirectories =
-    input.readOnlyDirectories !== undefined
-      ? [...input.readOnlyDirectories]
-      : (envReadOnlyDirs ?? getDefaultReadOnlyDirectories(env));
+  const inputBaseUrl = parseNonEmptyStringOption(input.baseUrl);
+  const inputSkillAssetsDir = parseNonEmptyStringOption(input.skillAssetsDir);
+  const inputRecallGateProvider = parseNonEmptyStringOption(input.recallGateProvider);
+  const inputRecallGateModel = parseNonEmptyStringOption(input.recallGateModel);
+  const inputRecallGateReasoningEffort = parseNonEmptyStringOption(input.recallGateReasoningEffort);
+  const inputShadowProvider = parseNonEmptyStringOption(input.shadowProvider);
+  const inputShadowModel = parseNonEmptyStringOption(input.shadowModel);
+  const inputShadowReasoningEffort = parseNonEmptyStringOption(input.shadowReasoningEffort);
+  const inputSessionsDir = parseNonEmptyStringOption(input.sessionsDir);
+  const inputSessionSearchDbPath = parseNonEmptyStringOption(input.sessionSearchDbPath);
 
-  const resolvedMaxContextTokens =
-    input.shadowMaxContextTokens !== undefined
-      ? parsePositiveIntOption(input.shadowMaxContextTokens)
-      : envShadowMaxContextTokens;
-  const clampedRatios = clampCompactionRatios(
-    input.shadowCompactionTriggerRatio ?? envShadowTriggerRatio,
-    input.shadowCompactionTargetRatio ?? envShadowTargetRatio,
-  );
-  const resolvedActivityStorePath = resolveDefaultActivityStorePath(input.activityStorePath, env);
-  const resolvedConsolidatorStatePath = resolveDefaultConsolidatorStatePath(
-    input.consolidatorStatePath,
-    env,
-  );
-  const resolvedEnableAutoConsolidation =
-    input.enableAutoConsolidation !== undefined
-      ? Boolean(input.enableAutoConsolidation)
-      : (envEnableAutoConsolidation ?? DEFAULT_LITEMEM_DSH_CONFIG.enableAutoConsolidation);
-  const resolvedConsolidateMinIntervalMs =
-    typeof input.consolidateMinIntervalMs === "number" &&
-    Number.isFinite(input.consolidateMinIntervalMs) &&
-    input.consolidateMinIntervalMs >= 0
-      ? Math.floor(input.consolidateMinIntervalMs)
-      : (envConsolidateMinIntervalMs ?? DEFAULT_LITEMEM_DSH_CONFIG.consolidateMinIntervalMs);
-  const resolvedConsolidateWeeklyIntervalMs =
-    typeof input.consolidateWeeklyIntervalMs === "number" &&
-    Number.isFinite(input.consolidateWeeklyIntervalMs) &&
-    input.consolidateWeeklyIntervalMs >= 0
-      ? Math.floor(input.consolidateWeeklyIntervalMs)
-      : (envConsolidateWeeklyIntervalMs ?? DEFAULT_LITEMEM_DSH_CONFIG.consolidateWeeklyIntervalMs);
-  const resolvedConsolidateWriteThreshold =
-    parsePositiveIntOption(input.consolidateWriteThreshold) ??
-    envConsolidateWriteThreshold ??
-    DEFAULT_LITEMEM_DSH_CONFIG.consolidateWriteThreshold;
-  const resolvedConsolidateMaxClusters =
-    parsePositiveIntOption(input.consolidateMaxClustersPerRun) ??
-    envConsolidateMaxClusters ??
-    DEFAULT_LITEMEM_DSH_CONFIG.consolidateMaxClustersPerRun;
-  const resolvedConsolidateMaxDeletes =
-    typeof input.consolidateMaxDeletesPerRun === "number" &&
-    Number.isFinite(input.consolidateMaxDeletesPerRun) &&
-    input.consolidateMaxDeletesPerRun >= 0
-      ? Math.floor(input.consolidateMaxDeletesPerRun)
-      : (envConsolidateMaxDeletes ?? DEFAULT_LITEMEM_DSH_CONFIG.consolidateMaxDeletesPerRun);
-  const resolvedConsolidateMaxWrites =
-    parsePositiveIntOption(input.consolidateMaxWritesPerRun) ??
-    envConsolidateMaxWrites ??
-    DEFAULT_LITEMEM_DSH_CONFIG.consolidateMaxWritesPerRun;
-  const resolvedConsolidateTimeoutMs = Math.min(
-    MAX_CONSOLIDATE_TIMEOUT_MS,
-    parsePositiveIntOption(input.consolidateTimeoutMs) ??
-      envConsolidateTimeoutMs ??
-      DEFAULT_LITEMEM_DSH_CONFIG.consolidateTimeoutMs,
-  );
-  const resolvedConsolidateReviewCooldownMs = Math.min(
-    MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS,
-    parseNonNegativeIntOption(input.consolidateReviewCooldownMs) ??
-      envConsolidateReviewCooldownMs ??
-      DEFAULT_LITEMEM_DSH_CONFIG.consolidateReviewCooldownMs,
+  const inputConsolidateTimeoutMs = parsePositiveIntOption(input.consolidateTimeoutMs);
+  const inputConsolidateReviewCooldownMs = parseNonNegativeIntOption(
+    input.consolidateReviewCooldownMs,
   );
 
-  const merged: LiteMemDshConfig = {
-    ...DEFAULT_LITEMEM_DSH_CONFIG,
-    ...(envUrl ? { baseUrl: envUrl } : {}),
-    ...(envBootstrapMaxTokens !== undefined ? { bootstrapMaxTokens: envBootstrapMaxTokens } : {}),
-    ...(envRecallMode ? { recallMode: envRecallMode } : {}),
-    ...(envRecallGateCandidateLimit !== undefined
-      ? { recallGateCandidateLimit: envRecallGateCandidateLimit }
-      : {}),
-    ...(envRecallGateTimeoutMs !== undefined
-      ? { recallGateTimeoutMs: envRecallGateTimeoutMs }
-      : {}),
-    ...(envRecallGateProvider ? { recallGateProvider: envRecallGateProvider } : {}),
-    ...(envRecallGateModel ? { recallGateModel: envRecallGateModel } : {}),
-    ...(envRecallGateReasoningEffort
-      ? { recallGateReasoningEffort: envRecallGateReasoningEffort }
-      : {}),
-    ...(envSidecarMode ? { sidecarMode: envSidecarMode } : {}),
-    ...(envShadowProvider ? { shadowProvider: envShadowProvider } : {}),
-    ...(envShadowModel ? { shadowModel: envShadowModel } : {}),
-    ...(envShadowReasoningEffort ? { shadowReasoningEffort: envShadowReasoningEffort } : {}),
-    ...input,
-    recallMode:
-      (input.recallMode !== undefined ? parseRecallModeEnv(input.recallMode) : undefined) ??
-      envRecallMode ??
-      DEFAULT_LITEMEM_DSH_CONFIG.recallMode,
-    recallGateCandidateLimit:
-      parsePositiveIntOption(input.recallGateCandidateLimit) ??
-      envRecallGateCandidateLimit ??
-      DEFAULT_LITEMEM_DSH_CONFIG.recallGateCandidateLimit,
-    recallGateTimeoutMs:
-      parsePositiveIntOption(input.recallGateTimeoutMs) ??
-      envRecallGateTimeoutMs ??
-      DEFAULT_LITEMEM_DSH_CONFIG.recallGateTimeoutMs,
-    enableReminder: input.enableReminder ?? parseBooleanEnv(env["LITEMEM_REMINDER_ENABLED"]) ??
-      DEFAULT_LITEMEM_DSH_CONFIG.enableReminder,
-    reminderTimeoutMs: parsePositiveIntOption(input.reminderTimeoutMs) ??
-      parsePositiveIntOption(env["LITEMEM_REMINDER_TIMEOUT_MS"]) ?? DEFAULT_LITEMEM_DSH_CONFIG.reminderTimeoutMs,
-    reminderMaxContinuations: parseNonNegativeIntOption(input.reminderMaxContinuations) ??
-      parseNonNegativeIntOption(env["LITEMEM_REMINDER_MAX_CONTINUATIONS"]) ??
-      DEFAULT_LITEMEM_DSH_CONFIG.reminderMaxContinuations,
-    readOnlyDirectories: resolvedReadOnlyDirectories,
-    shadowCompactionTriggerRatio: clampedRatios.triggerRatio,
-    shadowCompactionTargetRatio: clampedRatios.targetRatio,
-    activityStorePath: resolvedActivityStorePath,
-    enableSessionSearch: resolvedEnableSessionSearch,
-    skillAssetsDir: resolvedSkillAssetsDir,
-    sessionsDir: resolvedSessionsDir,
-    sessionSearchDbPath: resolvedSessionSearchDbPath,
-    sessionSearchDefaultMaxTokens: resolvedSessionSearchMaxTokens,
-    sessionSearchSyncBudgetMs: resolvedSessionSearchSyncBudgetMs,
-    enableAutoConsolidation: resolvedEnableAutoConsolidation,
-    consolidatorStatePath: resolvedConsolidatorStatePath,
-    consolidateMinIntervalMs: resolvedConsolidateMinIntervalMs,
-    consolidateWeeklyIntervalMs: resolvedConsolidateWeeklyIntervalMs,
-    consolidateWriteThreshold: resolvedConsolidateWriteThreshold,
-    consolidateMaxClustersPerRun: resolvedConsolidateMaxClusters,
-    consolidateMaxDeletesPerRun: resolvedConsolidateMaxDeletes,
-    consolidateMaxWritesPerRun: resolvedConsolidateMaxWrites,
-    consolidateTimeoutMs: resolvedConsolidateTimeoutMs,
-    consolidateReviewCooldownMs: resolvedConsolidateReviewCooldownMs,
-    allowAutoConsolidationInTests: Boolean(input.allowAutoConsolidationInTests),
-    // Always enforce Step 0 KV-Cache probe finding for Fork mode: never downgrade fork reasoning effort.
-    forkReasoningPolicy: "inherit_main_effort",
+  const overrides: AdapterConfigOverrides = {
+    server: {
+      ...(inputBaseUrl !== undefined ? { url: inputBaseUrl } : {}),
+    },
+    storage: {
+      ...(inputSkillAssetsDir !== undefined ? { skill_assets_dir: inputSkillAssetsDir } : {}),
+    },
+    workspace: {
+      ...(input.readOnlyDirectories !== undefined
+        ? { read_only_dirs: [...input.readOnlyDirectories] }
+        : {}),
+    },
+    bootstrap: {
+      max_tokens: parsePositiveIntOption(input.bootstrapMaxTokens),
+      title_map_limit: parsePositiveIntOption(input.bootstrapTitleMapLimit),
+    },
+    recall: {
+      mode: input.recallMode !== undefined ? parseRecallModeEnv(input.recallMode) : undefined,
+      limit: parsePositiveIntOption(input.recallLimit),
+      gate_candidate_limit: parsePositiveIntOption(input.recallGateCandidateLimit),
+      gate_timeout_ms: parsePositiveIntOption(input.recallGateTimeoutMs),
+      gate_provider: inputRecallGateProvider,
+      gate_model: inputRecallGateModel,
+      gate_reasoning_effort: inputRecallGateReasoningEffort,
+    },
+    reminder: {
+      ...(input.enableReminder !== undefined ? { enabled: Boolean(input.enableReminder) } : {}),
+      timeout_ms: parsePositiveIntOption(input.reminderTimeoutMs),
+      max_continuations: parseNonNegativeIntOption(input.reminderMaxContinuations),
+    },
+    sidecar: {
+      mode: input.sidecarMode !== undefined ? parseSidecarModeEnv(input.sidecarMode) : undefined,
+      ...(input.parallelShadowModelPatterns !== undefined
+        ? { parallel_shadow_model_patterns: [...input.parallelShadowModelPatterns] }
+        : {}),
+      shadow_provider: inputShadowProvider,
+      shadow_model: inputShadowModel,
+      shadow_reasoning_effort: inputShadowReasoningEffort,
+      shadow_max_context_tokens: parsePositiveIntOption(input.shadowMaxContextTokens),
+    },
+    watcher: {
+      step_interval: parsePositiveIntOption(input.readWatcherStepInterval),
+      max_rounds: parsePositiveIntOption(input.readWatcherMaxRounds),
+      max_selected: parsePositiveIntOption(input.readWatcherMaxSelected),
+      timeout_ms: parsePositiveIntOption(input.readWatcherTimeoutMs),
+    },
+    extractor: {
+      max_rounds: parsePositiveIntOption(input.writeExtractorMaxRounds),
+      timeout_ms: parsePositiveIntOption(input.writeExtractorTimeoutMs),
+      writer_lease_ttl_ms: parsePositiveIntOption(input.writerLeaseTtlMs),
+      writer_lease_wait_ms: parseNonNegativeIntOption(input.writerLeaseWaitMs),
+      throttle_user_turns: parsePositiveIntOption(input.writeThrottleUserTurns),
+      idle_flush_ms: parseNonNegativeIntOption(input.idleFlushMs),
+    },
+    consolidator: {
+      ...(input.enableAutoConsolidation !== undefined
+        ? { enabled: Boolean(input.enableAutoConsolidation) }
+        : {}),
+      ...(input.consolidatorStatePath !== undefined
+        ? { state_path: input.consolidatorStatePath }
+        : {}),
+      write_threshold: parsePositiveIntOption(input.consolidateWriteThreshold),
+      min_interval_ms: parseNonNegativeIntOption(input.consolidateMinIntervalMs),
+      weekly_interval_ms: parseNonNegativeIntOption(input.consolidateWeeklyIntervalMs),
+      max_clusters: parsePositiveIntOption(input.consolidateMaxClustersPerRun),
+      max_writes: parsePositiveIntOption(input.consolidateMaxWritesPerRun),
+      max_deletes: parseNonNegativeIntOption(input.consolidateMaxDeletesPerRun),
+      timeout_ms:
+        inputConsolidateTimeoutMs !== undefined
+          ? Math.min(MAX_CONSOLIDATE_TIMEOUT_MS, inputConsolidateTimeoutMs)
+          : undefined,
+      review_cooldown_ms:
+        inputConsolidateReviewCooldownMs !== undefined
+          ? Math.min(MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS, inputConsolidateReviewCooldownMs)
+          : undefined,
+    },
+    session_search: {
+      ...(input.enableSessionSearch !== undefined
+        ? { enabled: Boolean(input.enableSessionSearch) }
+        : {}),
+      ...(inputSessionsDir !== undefined ? { sessions_dir: inputSessionsDir } : {}),
+      ...(inputSessionSearchDbPath !== undefined ? { db_path: inputSessionSearchDbPath } : {}),
+      default_max_tokens: parsePositiveIntOption(input.sessionSearchDefaultMaxTokens),
+      sync_budget_ms: parseNonNegativeIntOption(input.sessionSearchSyncBudgetMs),
+    },
+    client: {
+      http_timeout_ms: parsePositiveIntOption(input.httpTimeoutMs),
+      ...(input.skipSubagentSessions !== undefined
+        ? { skip_subagent_sessions: Boolean(input.skipSubagentSessions) }
+        : {}),
+      ...(input.activityStorePath !== undefined
+        ? { activity_store_path: input.activityStorePath }
+        : {}),
+    },
   };
 
-  if (resolvedMaxContextTokens !== undefined) {
-    merged.shadowMaxContextTokens = resolvedMaxContextTokens;
-  } else {
-    delete merged.shadowMaxContextTokens;
-  }
+  const resolved = resolveEffectiveAdapterConfig(adapter, {
+    ...options,
+    env,
+    overrides,
+    sourceKind: options?.sourceKind ?? "plugin",
+  });
+  const effective = resolved.config;
+
+  // Preserve clampCompactionRatios behavior even for out-of-range / inverted input or env values.
+  const rawTriggerRatio =
+    parseRatioOption(input.shadowCompactionTriggerRatio) ??
+    parseRatioOption(env["LITEMEM_SHADOW_COMPACTION_TRIGGER_RATIO"]) ??
+    effective.sidecar.compaction_trigger_ratio;
+  const rawTargetRatio =
+    parseRatioOption(input.shadowCompactionTargetRatio) ??
+    parseRatioOption(env["LITEMEM_SHADOW_COMPACTION_TARGET_RATIO"]) ??
+    effective.sidecar.compaction_target_ratio;
+  const clampedRatios = clampCompactionRatios(rawTriggerRatio, rawTargetRatio);
+
+  const merged: LiteMemDshConfig = {
+    baseUrl: effective.server.url,
+    httpTimeoutMs: effective.client.http_timeout_ms,
+    skipSubagentSessions: effective.client.skip_subagent_sessions,
+    readOnlyDirectories: [...effective.workspace.read_only_dirs],
+    bootstrapMaxTokens: effective.bootstrap.max_tokens,
+    bootstrapTitleMapLimit: effective.bootstrap.title_map_limit,
+    recallLimit: effective.recall.limit,
+    recallMode: effective.recall.mode,
+    recallGateCandidateLimit: effective.recall.gate_candidate_limit,
+    recallGateTimeoutMs: effective.recall.gate_timeout_ms,
+    ...(effective.recall.gate_provider !== undefined
+      ? { recallGateProvider: effective.recall.gate_provider }
+      : {}),
+    ...(effective.recall.gate_model !== undefined
+      ? { recallGateModel: effective.recall.gate_model }
+      : {}),
+    ...(effective.recall.gate_reasoning_effort !== undefined
+      ? { recallGateReasoningEffort: effective.recall.gate_reasoning_effort }
+      : {}),
+    readWatcherStepInterval: effective.watcher.step_interval,
+    readWatcherMaxRounds: effective.watcher.max_rounds,
+    readWatcherMaxSelected: effective.watcher.max_selected,
+    readWatcherTimeoutMs: effective.watcher.timeout_ms,
+    enableReminder: effective.reminder.enabled,
+    reminderTimeoutMs: effective.reminder.timeout_ms,
+    reminderMaxContinuations: effective.reminder.max_continuations,
+    writeExtractorMaxRounds: effective.extractor.max_rounds,
+    writeExtractorTimeoutMs: effective.extractor.timeout_ms,
+    writerLeaseTtlMs: effective.extractor.writer_lease_ttl_ms,
+    writerLeaseWaitMs: effective.extractor.writer_lease_wait_ms,
+    writeThrottleUserTurns: effective.extractor.throttle_user_turns,
+    idleFlushMs: effective.extractor.idle_flush_ms,
+    // Always enforce Step 0 KV-Cache probe finding for Fork mode: never downgrade fork reasoning effort.
+    forkReasoningPolicy: "inherit_main_effort",
+    sidecarMode: adapter === "codex" ? "fork" : effective.sidecar.mode,
+    parallelShadowModelPatterns: [...effective.sidecar.parallel_shadow_model_patterns],
+    ...(effective.sidecar.shadow_provider !== undefined
+      ? { shadowProvider: effective.sidecar.shadow_provider }
+      : {}),
+    ...(effective.sidecar.shadow_model !== undefined
+      ? { shadowModel: effective.sidecar.shadow_model }
+      : {}),
+    ...(effective.sidecar.shadow_reasoning_effort !== undefined
+      ? { shadowReasoningEffort: effective.sidecar.shadow_reasoning_effort }
+      : {}),
+    ...(effective.sidecar.shadow_max_context_tokens !== undefined
+      ? { shadowMaxContextTokens: effective.sidecar.shadow_max_context_tokens }
+      : {}),
+    shadowCompactionTriggerRatio: clampedRatios.triggerRatio,
+    shadowCompactionTargetRatio: clampedRatios.targetRatio,
+    ...(input.isAgentLoopRequest !== undefined
+      ? { isAgentLoopRequest: input.isAgentLoopRequest }
+      : {}),
+    activityStorePath: effective.client.activity_store_path,
+    enableSessionSearch: effective.session_search.enabled,
+    skillAssetsDir: effective.storage.skill_assets_dir,
+    sessionsDir: effective.session_search.sessions_dir,
+    sessionSearchDbPath: effective.session_search.db_path,
+    sessionSearchDefaultMaxTokens: effective.session_search.default_max_tokens,
+    sessionSearchSyncBudgetMs: effective.session_search.sync_budget_ms,
+    enableAutoConsolidation: effective.consolidator.enabled,
+    consolidatorStatePath: effective.consolidator.state_path,
+    consolidateMinIntervalMs: effective.consolidator.min_interval_ms,
+    consolidateWeeklyIntervalMs: effective.consolidator.weekly_interval_ms,
+    consolidateWriteThreshold: effective.consolidator.write_threshold,
+    consolidateMaxClustersPerRun: effective.consolidator.max_clusters,
+    consolidateMaxDeletesPerRun: effective.consolidator.max_deletes,
+    consolidateMaxWritesPerRun: effective.consolidator.max_writes,
+    consolidateTimeoutMs: Math.min(MAX_CONSOLIDATE_TIMEOUT_MS, effective.consolidator.timeout_ms),
+    consolidateReviewCooldownMs: Math.min(
+      MAX_CONSOLIDATE_REVIEW_COOLDOWN_MS,
+      effective.consolidator.review_cooldown_ms,
+    ),
+    allowAutoConsolidationInTests: Boolean(input.allowAutoConsolidationInTests),
+    now: input.now ?? DEFAULT_LITEMEM_DSH_CONFIG.now,
+  };
 
   return merged;
 }

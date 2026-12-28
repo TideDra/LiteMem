@@ -10,6 +10,8 @@ import { startHttpServer } from "../../../src/server.ts";
 import { MemoryStore } from "../../../src/store.ts";
 import * as managerPlugin from "../index.ts";
 import {
+  MANAGER_CONFIG_PATH,
+  MANAGER_CONFIG_TEST_EMBEDDING_PATH,
   MANAGER_CONSOLIDATOR_PATH,
   MANAGER_CONSOLIDATOR_RUN_PATH,
   MANAGER_DOCTOR_COOLDOWNS_PATH,
@@ -18,6 +20,7 @@ import {
   MANAGER_MEMORIES_PATH,
   MANAGER_MEMORY_PATH,
   MANAGER_MEMORY_RESTORE_PATH,
+  MANAGER_REINDEX_PATH,
   MANAGER_REVISIONS_PATH,
   MANAGER_REVISIONS_RECENT_PATH,
   MANAGER_SEARCH_PATH,
@@ -238,13 +241,18 @@ describe("@local/dsh-litemem-manager: real DSH 0.4.0-rc.1 Host E2E (positive + n
     );
     const { Peer } = connectionMod;
 
-    // 1. Spin up real LiteMem MemoryStore + HTTP daemon + temp consolidator-state.json
+    // 1. Spin up real LiteMem MemoryStore + HTTP daemon + temp consolidator-state.json & config.toml
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-dsh-e2e-"));
     const statePath = path.join(tmpDir, "consolidator-state.json");
+    const configPath = path.join(tmpDir, "config.toml");
     const store = new MemoryStore({
       config: { dbPath: ":memory:", embedding: { enabled: false } },
     });
-    const litememSrv = await startHttpServer(store, { host: "127.0.0.1", port: 0 });
+    const litememSrv = await startHttpServer(store, {
+      host: "127.0.0.1",
+      port: 0,
+      configPath,
+    });
 
     // Seed real consolidator write & session write in SQLite
     const consMem = (
@@ -358,6 +366,7 @@ describe("@local/dsh-litemem-manager: real DSH 0.4.0-rc.1 Host E2E (positive + n
       const mgrFork = ctx.plugin(managerPlugin, {
         baseUrl: litememSrv.url,
         consolidatorStatePath: statePath,
+        configPath,
       });
 
       await Promise.all([webFork.await(), connFork.await(), mgrFork.await()]);
@@ -454,6 +463,34 @@ describe("@local/dsh-litemem-manager: real DSH 0.4.0-rc.1 Host E2E (positive + n
         "Unauthenticated POST /consolidator/run must return 401",
       );
 
+      const unauthConfigGet = await fetch(`${origin}${MANAGER_CONFIG_PATH}`);
+      assert.equal(unauthConfigGet.status, 401, "Unauthenticated GET /config must return 401");
+
+      const unauthConfigPatch = await fetch(`${origin}${MANAGER_CONFIG_PATH}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ patch: { reminder: { enabled: false } } }),
+      });
+      assert.equal(unauthConfigPatch.status, 401, "Unauthenticated PATCH /config must return 401");
+
+      const unauthTestEmb = await fetch(`${origin}${MANAGER_CONFIG_TEST_EMBEDDING_PATH}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      });
+      assert.equal(
+        unauthTestEmb.status,
+        401,
+        "Unauthenticated POST /config/test-embedding must return 401",
+      );
+
+      const unauthReindex = await fetch(`${origin}${MANAGER_REINDEX_PATH}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ fts_only: true }),
+      });
+      assert.equal(unauthReindex.status, 401, "Unauthenticated POST /reindex must return 401");
+
       // N2: Non-owner (guest) principal -> 403
       const guestMemories = await fetch(`${origin}${MANAGER_MEMORIES_PATH}`, {
         headers: { authorization: `Bearer ${GUEST_TOKEN}` },
@@ -505,6 +542,45 @@ describe("@local/dsh-litemem-manager: real DSH 0.4.0-rc.1 Host E2E (positive + n
         headers: { authorization: `Bearer ${GUEST_TOKEN}` },
       });
       assert.equal(guestConsRun.status, 403, "Guest POST /consolidator/run must return 403");
+
+      const guestConfigGet = await fetch(`${origin}${MANAGER_CONFIG_PATH}`, {
+        headers: { authorization: `Bearer ${GUEST_TOKEN}` },
+      });
+      assert.equal(guestConfigGet.status, 403, "Guest GET /config must return 403");
+
+      const guestConfigPatch = await fetch(`${origin}${MANAGER_CONFIG_PATH}`, {
+        method: "PATCH",
+        headers: {
+          authorization: `Bearer ${GUEST_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ patch: { reminder: { enabled: false } } }),
+      });
+      assert.equal(guestConfigPatch.status, 403, "Guest PATCH /config must return 403");
+
+      const guestTestEmb = await fetch(`${origin}${MANAGER_CONFIG_TEST_EMBEDDING_PATH}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${GUEST_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ enabled: false }),
+      });
+      assert.equal(
+        guestTestEmb.status,
+        403,
+        "Guest POST /config/test-embedding must return 403",
+      );
+
+      const guestReindex = await fetch(`${origin}${MANAGER_REINDEX_PATH}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${GUEST_TOKEN}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ fts_only: true }),
+      });
+      assert.equal(guestReindex.status, 403, "Guest POST /reindex must return 403");
 
       // N3: Cross-site request (even with owner token) -> 403
       const crossSiteRev = await fetch(`${origin}${MANAGER_REVISIONS_RECENT_PATH}`, {
@@ -570,6 +646,55 @@ describe("@local/dsh-litemem-manager: real DSH 0.4.0-rc.1 Host E2E (positive + n
         403,
         "Cross-site POST /consolidator/run must return 403",
       );
+
+      const crossSiteConfigGet = await fetch(`${origin}${MANAGER_CONFIG_PATH}`, {
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          origin: "https://evil.example",
+          "sec-fetch-site": "cross-site",
+        },
+      });
+      assert.equal(crossSiteConfigGet.status, 403, "Cross-site GET /config must return 403");
+
+      const crossSiteConfigPatch = await fetch(`${origin}${MANAGER_CONFIG_PATH}`, {
+        method: "PATCH",
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          "content-type": "application/json",
+          origin: "https://evil.example",
+          "sec-fetch-site": "cross-site",
+        },
+        body: JSON.stringify({ patch: { reminder: { enabled: false } } }),
+      });
+      assert.equal(crossSiteConfigPatch.status, 403, "Cross-site PATCH /config must return 403");
+
+      const crossSiteTestEmb = await fetch(`${origin}${MANAGER_CONFIG_TEST_EMBEDDING_PATH}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          "content-type": "application/json",
+          origin: "https://evil.example",
+          "sec-fetch-site": "cross-site",
+        },
+        body: JSON.stringify({ enabled: false }),
+      });
+      assert.equal(
+        crossSiteTestEmb.status,
+        403,
+        "Cross-site POST /config/test-embedding must return 403",
+      );
+
+      const crossSiteReindex = await fetch(`${origin}${MANAGER_REINDEX_PATH}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${OWNER_TOKEN}`,
+          "content-type": "application/json",
+          origin: "https://evil.example",
+          "sec-fetch-site": "cross-site",
+        },
+        body: JSON.stringify({ fts_only: true }),
+      });
+      assert.equal(crossSiteReindex.status, 403, "Cross-site POST /reindex must return 403");
 
       // -----------------------------------------------------------------------
       // POSITIVE PATHS (authenticated owner through real DSH 0.4.0-rc.1 stack)
@@ -950,6 +1075,63 @@ describe("@local/dsh-litemem-manager: real DSH 0.4.0-rc.1 Host E2E (positive + n
       assert.equal(doc3Json.dead_path_candidates.length, 1);
       assert.equal(doc3Json.dead_path_candidates[0].fingerprint, candidateFp);
 
+      // P5: Owner GET/PATCH /config, POST /config/test-embedding, and POST /reindex through REAL DSH WebServer
+      const cfgGetRes = await fetch(`${origin}${MANAGER_CONFIG_PATH}`, { headers: ownerHeaders });
+      assert.equal(cfgGetRes.status, 200);
+      const cfgGetJson: any = await cfgGetRes.json();
+      assert.equal(cfgGetJson.ok, true);
+      assert.equal(cfgGetJson.config_path, configPath);
+      assert.equal(cfgGetJson.etag, "empty");
+
+      const e2eSecret = "sk-real-dsh-e2e-secret-9876543210";
+      const cfgPatchRes = await fetch(`${origin}${MANAGER_CONFIG_PATH}`, {
+        method: "PATCH",
+        headers: { ...ownerHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          expected_etag: cfgGetJson.etag,
+          patch: {
+            embedding: {
+              enabled: false,
+              model: "e2e-embed-model",
+              api_key: e2eSecret,
+            },
+            reminder: { enabled: false },
+          },
+        }),
+      });
+      assert.equal(cfgPatchRes.status, 200);
+      const cfgPatchJson: any = await cfgPatchRes.json();
+      assert.equal(cfgPatchJson.ok, true);
+      assert.ok(
+        !JSON.stringify(cfgPatchJson).includes(e2eSecret),
+        "Real DSH E2E PATCH /config must never echo plaintext api_key",
+      );
+      assert.equal(cfgPatchJson.file.embedding.api_key_configured, true);
+      assert.equal(cfgPatchJson.file.embedding.api_key_masked, "sk-****3210");
+      assert.ok(cfgPatchJson.applied_immediately.includes("embedding.model"));
+      assert.ok(cfgPatchJson.restart_required.includes("dsh"));
+
+      const testEmbRes = await fetch(`${origin}${MANAGER_CONFIG_TEST_EMBEDDING_PATH}`, {
+        method: "POST",
+        headers: { ...ownerHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false, model: "e2e-embed-model" }),
+      });
+      assert.equal(testEmbRes.status, 200);
+      const testEmbJson: any = await testEmbRes.json();
+      assert.equal(testEmbJson.ok, true);
+      assert.equal(testEmbJson.status, "disabled");
+
+      const reindexRes = await fetch(`${origin}${MANAGER_REINDEX_PATH}`, {
+        method: "POST",
+        headers: { ...ownerHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ fts_only: true }),
+      });
+      assert.equal(reindexRes.status, 200);
+      const reindexJson: any = await reindexRes.json();
+      assert.equal(reindexJson.ok, true);
+      assert.ok(reindexJson.fts_indexed >= 2);
+      assert.ok(reindexJson.embedding_status);
+
       // -----------------------------------------------------------------------
       // CLIENT.JS SYNTAX + MODULE LOADER + LIVE HTTP REACT RENDER SMOKE CHECK
       // -----------------------------------------------------------------------
@@ -1230,6 +1412,28 @@ describe("@local/dsh-litemem-manager: real DSH 0.4.0-rc.1 Host E2E (positive + n
         assert.ok(liveLogsText.includes("Real E2E Manual Preference"));
         assert.ok(liveLogsText.includes("Real E2E Consolidated Experience"));
         assert.ok(liveLogsText.includes("Real E2E Session Fact"));
+
+        // Switch to Settings tab -> verify live GET /config, masked key, and live Test Connection
+        findNodeByTestId(tree, "lmm-tab-settings").props.onClick();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        await waitTicks();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        assert.equal(collectText(findNodeByTestId(tree, "lmm-settings-path")), configPath);
+        assert.ok(
+          collectText(findNodeByTestId(tree, "lmm-cfg-embedding-api-key-status")).includes(
+            "sk-****3210",
+          ),
+        );
+        assert.ok(!collectText(tree).includes(e2eSecret));
+        findNodeByTestId(tree, "lmm-settings-test-embedding-btn").props.onClick();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        await waitTicks();
+        tree = hookRunner.renderTree(clientMod.MemoryManagerPage);
+        assert.ok(
+          collectText(findNodeByTestId(tree, "lmm-settings-test-embedding-result")).includes(
+            "Embedding 已禁用",
+          ),
+        );
       } finally {
         hookRunner.unmount();
       }

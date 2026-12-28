@@ -1,4 +1,4 @@
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   appendFileSync,
   existsSync,
@@ -9,6 +9,8 @@ import {
   unlinkSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
+import { resolveEffectiveAdapterConfig } from "../../src/config-file.ts";
+import type { ResolveConfigOptions } from "../../src/types.ts";
 import { LiteMemClient } from "../dsh/client.ts";
 import { GlobalConsolidator } from "../dsh/consolidator.ts";
 import { runForkReadWatcher } from "../dsh/read-watcher.ts";
@@ -35,15 +37,37 @@ function warn(err: unknown) {
   console.warn("[litemem:codex]", err instanceof Error ? err.message : String(err));
 }
 
-export function settings() {
+export type CodexAdapterConfig = LiteMemDshConfig & { idleExitMs?: number };
+
+export function settings(
+  env: NodeJS.ProcessEnv = process.env,
+  options?: ResolveConfigOptions,
+): LiteMemDshConfig & { idleExitMs: number } {
   let installed: Row = {};
+  const home = env["CODEX_HOME"]?.trim() ? resolve(env["CODEX_HOME"].trim()) : codexHome();
   try {
-    installed = JSON.parse(readFileSync(join(codexHome(), "litemem", "install.json"), "utf8"));
+    installed = JSON.parse(readFileSync(join(home, "litemem", "install.json"), "utf8"));
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
   }
-  const url = process.env.LITEMEM_URL?.trim() || str(installed.url);
-  return resolveAdapterConfig({ sidecarMode: "fork", ...(url ? { baseUrl: url } : {}) });
+  const resolved = resolveEffectiveAdapterConfig("codex", { ...options, env });
+  const hasExplicitServerTarget =
+    resolved.sources["server.url"]?.source !== "default" ||
+    Boolean(env["LITEMEM_HOST"]?.trim()) ||
+    Boolean(env["LITEMEM_PORT"]?.trim()) ||
+    resolved.file.server?.host !== undefined ||
+    resolved.file.server?.port !== undefined;
+  const installedUrl = str(installed.url).trim();
+  const base = resolveAdapterConfig(
+    {
+      sidecarMode: "fork",
+      ...(!hasExplicitServerTarget && installedUrl ? { baseUrl: installedUrl } : {}),
+    },
+    env,
+    { ...options, adapter: "codex" },
+  );
+  const idleExitMs = resolved.config.idle_exit_ms ?? base.idleFlushMs;
+  return { ...base, sidecarMode: "fork", idleExitMs };
 }
 
 const mcpPrefix = "mcp__litemem__";
@@ -262,6 +286,7 @@ class Session {
       this.seenPrompt = true;
     }
     this.append("user", text);
+    if (this.host.config.recallMode === "off") return null;
     const epoch = this.epoch;
     const { results } = await this.host.client.recall({
       query: text,
@@ -425,7 +450,7 @@ interface ModelFactory {
 
 export class CodexRuntime {
   readonly socket?: string;
-  readonly config: LiteMemDshConfig;
+  readonly config: CodexAdapterConfig;
   readonly client: LiteMemClient;
   readonly history: CodexHistory;
   readonly model: Pick<CodexModel, "run" | "close">;
@@ -441,13 +466,16 @@ export class CodexRuntime {
 
   constructor(
     socket?: string,
-    config = settings(),
+    config: CodexAdapterConfig = settings(),
     factory: ModelFactory = (registry) => new CodexModel(registry),
   ) {
     this.socket = socket;
     this.config = config;
     this.client = new LiteMemClient({ baseUrl: config.baseUrl, timeoutMs: config.httpTimeoutMs });
-    this.history = new CodexHistory(this.client);
+    this.history = new CodexHistory(this.client, {
+      defaultMaxTokens: config.sessionSearchDefaultMaxTokens,
+      syncBudgetMs: config.sessionSearchSyncBudgetMs,
+    });
     this.stateDir = join(
       codexHome(),
       "litemem",

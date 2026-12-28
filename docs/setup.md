@@ -1,6 +1,58 @@
 # Install a LiteMem adapter
 
-[简体中文](setup.zh-CN.md) · [Start the memory service](../README.md#start-the-memory-service) · [Codex CLI](#codex-cli) · [DSH](#dsh)
+[简体中文](setup.zh-CN.md) · [Start the memory service](../README.md#start-the-memory-service) · [Unified Config](#unified-config-configtoml) · [Codex CLI](#codex-cli) · [DSH](#dsh)
+
+## Unified Config (`config.toml`)
+
+LiteMem supports a single persistent TOML config file shared across Core, DSH, and Codex CLI. By default it lives at `~/.litemem/config.toml` (mode `0600`; override with `LITEMEM_CONFIG_PATH`). The file uses **sparse storage**: only fields you explicitly set are persisted, while omitted fields automatically inherit the latest built-in defaults.
+
+Precedence from highest to lowest: **CLI flags / explicit plugin input > `LITEMEM_*` env vars > `[adapters.dsh]` / `[adapters.codex]` per-adapter overrides > common sections in `config.toml` > defaults**. All existing `LITEMEM_*` environment variables remain 100% backward compatible.
+
+### CLI config commands
+
+```sh
+# Interactive setup wizard (also supports --non-interactive --preset ollama|openai|bm25)
+npx github:TideDra/LiteMem config init
+
+# Inspect effective values and per-field provenance (API keys are always masked)
+npx github:TideDra/LiteMem config show
+
+# Get, set, unset (restore default), validate, print path, or edit in $EDITOR
+npx github:TideDra/LiteMem config get embedding.model
+npx github:TideDra/LiteMem config set reminder.enabled false
+npx github:TideDra/LiteMem config set adapters.codex.consolidator.enabled false
+npx github:TideDra/LiteMem config unset recall.gate_model
+npx github:TideDra/LiteMem config validate
+npx github:TideDra/LiteMem config path
+npx github:TideDra/LiteMem config edit
+```
+
+### Example `~/.litemem/config.toml`
+
+```toml
+schema_version = 1
+
+[embedding]
+enabled = true
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen3-embedding:0.6b"
+api_key = ""
+query_instruction = "Given a web search query, retrieve relevant passages that answer the query"
+
+[reminder]
+enabled = true
+max_continuations = 2
+
+# Optional per-adapter overrides
+[adapters.codex]
+idle_exit_ms = 3600000
+
+[adapters.codex.consolidator]
+enabled = false
+```
+
+- For credentials, prefer `embedding.api_key_env = "OPENAI_API_KEY"` to reference an environment variable dynamically, or set `embedding.api_key` directly (`0600` file permissions; always masked in CLI and HTTP responses). For unauthenticated local endpoints such as Ollama, set `api_key = ""` so an inherited `OPENAI_API_KEY` is never sent.
+- When `--with-manager` is installed in DSH, you can also edit `config.toml` visually in the **Settings** tab of the Web Manager, test embedding connectivity, trigger a one-click vector reindex after switching models, and see immediately which fields hot-reload in Core versus require restarting Core, DSH, or Codex.
 
 ## Codex CLI
 
@@ -29,7 +81,8 @@ The default interactive `codex` command can use the official local App Server da
 - Setup adds command hooks to `hooks.json` and a dedicated stdio MCP server named `litemem` to `config.toml`. It stages a versioned runtime under `$CODEX_HOME/litemem/runtime/`, tracks the installation in `litemem/install.json` and backs up changed files under `litemem/backup-*`. Protect this directory as you would the original configuration. Resolve a conflicting `mcp_servers.litemem` entry before retrying.
 - Each background task creates a temporary Prediction Fork of a live parent thread. This uses your existing Codex login and model configuration. No separate sidecar API key is needed. The provider can receive conversation and tool context. Forks consume additional tokens and prompt cache hits are not guaranteed.
 - If a tool result is missing or a shell exit status needs checking, `PreModelRequest` signals the worker to look it up. The worker can retry a missing result once at the next sampling request in the same turn. Only a later synchronous tool hook can deliver the Watcher’s findings. A short turn may end before delivery. LiteMem discards late results without requesting another turn.
-- Pending extraction data and consolidation status live in `$CODEX_HOME/litemem/state/`. Protect that directory even after uninstall. The Codex and DSH adapters keep their own consolidation counters. If both use the same Core, set `LITEMEM_AUTO_CONSOLIDATION=false` when launching one of them to avoid duplicate checks.
+- Pending extraction data and consolidation status live in `$CODEX_HOME/litemem/state/`. Protect that directory even after uninstall. The Codex and DSH adapters keep their own consolidation counters. If both use the same Core, disable consolidation on one side via `[adapters.codex.consolidator] enabled = false` in `~/.litemem/config.toml` (or `LITEMEM_AUTO_CONSOLIDATION=false`). You can also tune the worker idle exit delay via `[adapters.codex] idle_exit_ms` or `LITEMEM_CODEX_IDLE_MS`. Codex always runs in `fork` sidecar mode.
+- The installer adds `LITEMEM_CONFIG_PATH` to the MCP server `env_vars` allowlist so custom config paths are forwarded automatically.
 - When resuming, LiteMem looks for previously delivered memories after the latest compaction. An unreadable, ambiguous or oversized transcript can lead to repeated recall. The lookup reads at most the configured `LITEMEM_MAX_BODY_BYTES` budget.
 - `session_search` reads local history and builds a separate SQLite cache under `$XDG_CACHE_HOME/litemem/codex/` (default `~/.cache/litemem/codex/`). When connected to the local daemon, the adapter uses the App Server’s thread list and requests current-account filtering for ChatGPT. Local file discovery without a socket is scoped to `CODEX_HOME`. Keep separate homes for separate accounts in that mode. History IDs look like `codex:<threadId>`. Embeddings may send redacted history excerpts to the configured endpoint. Redaction cannot identify every secret.
 
@@ -96,9 +149,17 @@ Set these variables when starting DSH. Plugin settings take precedence. Once the
 - It links the selected plugins into `node_modules/@local/`, adds matching `link:` dependencies and appends missing bundle names. The adapter is `@local/dsh-litemem-memory`. The optional manager is `@local/dsh-litemem-manager`.
 - Before editing the manifest, setup saves its exact contents to a private backup under `.litemem/` and prints the path. Repeating setup with the same files keeps the manifest intact. An existing manual installation is left untouched and reported as a conflict.
 
+### Web Manager Settings tab
+
+When `@local/dsh-litemem-manager` is installed via `--with-manager`, the manager panel includes a **Settings** tab:
+
+- **Standard settings**: Embedding service (with **Test Connection** and a one-click **Rebuild Vector Index Now** banner when the embedding model changes), Recall Gate, Reminder, Sidecar, read-only workspace directory list editor, Session Search, Consolidator, Server & Storage, and collapsible **Per-Adapter Overrides (DSH / Codex)**.
+- **Advanced tuning (collapsed by default)**: Bootstrap budgets, RRF/BM25/vector weights, Conflict Guard & D2D calibration mode, heuristic Recall thresholds, Watcher/Extractor cadence and timeouts, Consolidator guardrails & cooldowns, and Client timeouts.
+- **Provenance & secret safety**: Fields overridden by environment variables display an explicit env badge; customized fields provide a per-field **Reset** action (`unset`) to keep `config.toml` sparse; saved direct API keys are always masked (leaving the input blank preserves the existing key, and an explicit clear button removes it); after saving, the UI clearly reports Core hot-reloaded fields and any processes (Core / DSH / Codex) that need a restart.
+
 ### Service check
 
-Setup checks the running service at `LITEMEM_URL` (default `http://127.0.0.1:1940`). It requests `/v1/health`, then sends the synthetic text `LiteMem setup` to `/v1/embed` in query mode. This can incur a provider request. Setup never stores provider credentials or writes a memory. Keep your embedding configuration in the environment that runs the service. When using a custom service address, provide the same `LITEMEM_URL` to DSH and setup.
+Setup checks `LITEMEM_URL` first, then falls back to `server.url` (or `server.host` + `server.port`) from `~/.litemem/config.toml` (default `http://127.0.0.1:1940`). It requests `/v1/health`, then sends the synthetic text `LiteMem setup` to `/v1/embed` in query mode. This can incur a provider request. Setup never stores provider credentials or writes a memory. When using a custom service address, configure `server.url` in `config.toml` or provide the same `LITEMEM_URL` to DSH and setup.
 
 Pass `--json` to inspect `service.status`. The command exits successfully if the plugin installation succeeded, even when the service needs attention.
 

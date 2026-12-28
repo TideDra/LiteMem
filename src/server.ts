@@ -1,5 +1,16 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { buildEffectiveConfigSnapshot, resolveConfigWithSources } from "./config.ts";
+import {
+  ConfigConflictError,
+  ConfigParseError,
+  ConfigValidationError,
+  isValidHttpUrl,
+  loadConfigFile,
+  patchConfigFile,
+  resolveEmbeddingApiKey,
+} from "./config-file.ts";
+import { formatQueryForEmbedding, OpenAIEmbeddingClient } from "./embedding.ts";
 import { isSupportedMcpProtocolVersion, McpHandler } from "./mcp.ts";
 import { LiteMemError, type MemoryStore, type WriteFenceOptions } from "./store.ts";
 import {
@@ -9,6 +20,7 @@ import {
   RECENT_REVISION_SOURCES,
   REVISION_ACTIONS,
   type BootstrapParams,
+  type ConfigTestEmbeddingResponse,
   type CreateParams,
   type DeleteParams,
   type EmbedTextsParams,
@@ -144,13 +156,33 @@ async function readJsonBody(
   }
 }
 
+const ALLOWED_CONFIG_PATCH_KEYS = new Set(["expected_etag", "patch", "unset"]);
+const ALLOWED_TEST_EMBEDDING_KEYS = new Set([
+  "enabled",
+  "base_url",
+  "model",
+  "api_key",
+  "api_key_env",
+  "use_saved_key",
+  "timeout_ms",
+  "query_instruction",
+]);
+const ALLOWED_REINDEX_KEYS = new Set(["force", "fts_only"]);
+const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function sanitizeSecretFromError(message: string, secret: string): string {
+  if (!secret || secret.length === 0) return message;
+  return message.split(secret).join("[REDACTED]");
+}
+
 export function createHttpServer(
   store: MemoryStore,
-  options: { leaseManager?: WriterLeaseManager } = {},
+  options: { leaseManager?: WriterLeaseManager; configPath?: string } = {},
 ): http.Server {
   const mcp = new McpHandler(store);
   const leaseManager = options.leaseManager ?? new WriterLeaseManager();
-  const maxBodyBytes = store.config.maxBodyBytes;
+  const serverConfigPath = options.configPath ?? store.configPath;
+  let reindexInProgress = false;
 
   const validateAndRenewLeaseFromHeader = (
     req: http.IncomingMessage,
@@ -222,6 +254,397 @@ export function createHttpServer(
         return;
       }
 
+      // 1-iia. GET & PATCH /v1/config (unified TOML config inspection & hot-reloadable mutation)
+      if (pathname === "/v1/config") {
+        if (method !== "GET" && method !== "PATCH") {
+          res.writeHead(405, { allow: "GET, PATCH" });
+          res.end();
+          return;
+        }
+
+        if (method === "GET") {
+          const snapshot = buildEffectiveConfigSnapshot(store.cliOverrides, process.env, {
+            configPath: serverConfigPath,
+          });
+          // Reflect the live Core process's immutable startup bindings in effective.core.
+          snapshot.effective.core.server.host = store.config.host;
+          snapshot.effective.core.server.port = store.config.port;
+          snapshot.effective.core.storage.db_path = store.config.dbPath;
+          sendJson(res, 200, {
+            ok: true,
+            ...snapshot,
+            embedding_status: store.embeddingStatus(),
+          });
+          return;
+        }
+
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "Expected JSON object body" });
+          return;
+        }
+        const body = parsed.value as Record<string, unknown>;
+        for (const key of Object.keys(body)) {
+          if (!ALLOWED_CONFIG_PATCH_KEYS.has(key)) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: `Unknown request field: "${key}"`,
+            });
+            return;
+          }
+        }
+
+        const expectedEtag = body["expected_etag"];
+        if (expectedEtag !== undefined && typeof expectedEtag !== "string") {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "expected_etag must be a string",
+          });
+          return;
+        }
+
+        const rawPatch = body["patch"];
+        if (
+          rawPatch !== undefined &&
+          (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch))
+        ) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "patch must be a JSON object",
+          });
+          return;
+        }
+
+        const rawUnset = body["unset"];
+        if (
+          rawUnset !== undefined &&
+          (!Array.isArray(rawUnset) || !rawUnset.every((item) => typeof item === "string"))
+        ) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "unset must be an array of dot-path strings",
+          });
+          return;
+        }
+
+        if (rawPatch === undefined && rawUnset === undefined) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "Provide at least one of patch or unset",
+          });
+          return;
+        }
+
+        const patched = patchConfigFile({
+          patch: rawPatch as Record<string, unknown> | undefined,
+          unset: rawUnset as string[] | undefined,
+          expectedEtag,
+          configPath: serverConfigPath,
+          env: process.env,
+        });
+
+        const nextCore = resolveConfigWithSources(store.cliOverrides, process.env, {
+          configPath: serverConfigPath,
+          fileConfig: patched.config,
+        });
+        store.reloadMutableConfig(nextCore.config);
+
+        const snapshot = buildEffectiveConfigSnapshot(store.cliOverrides, process.env, {
+          configPath: serverConfigPath,
+          fileConfig: patched.config,
+        });
+        snapshot.exists = true;
+        snapshot.etag = patched.etag;
+        snapshot.effective.core.server.host = store.config.host;
+        snapshot.effective.core.server.port = store.config.port;
+        snapshot.effective.core.storage.db_path = store.config.dbPath;
+
+        const embeddingStatus = store.embeddingStatus();
+        sendJson(res, 200, {
+          ok: true,
+          ...snapshot,
+          embedding_status: embeddingStatus,
+          changed_paths: patched.changedPaths,
+          applied_immediately: patched.effects.appliedImmediately,
+          restart_required: patched.effects.restartRequired,
+          restart_fields: patched.effects.restartFields,
+          reindex_required: embeddingStatus.reindex_recommended,
+        });
+        return;
+      }
+
+      // 1-iib. POST /v1/config/test-embedding (probe candidate or saved embedding provider)
+      if (pathname === "/v1/config/test-embedding") {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "Expected JSON object body" });
+          return;
+        }
+        const body = parsed.value as Record<string, unknown>;
+        for (const key of Object.keys(body)) {
+          if (!ALLOWED_TEST_EMBEDDING_KEYS.has(key)) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: `Unknown request field: "${key}"`,
+            });
+            return;
+          }
+        }
+
+        if (body["enabled"] !== undefined && typeof body["enabled"] !== "boolean") {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "enabled must be a boolean" });
+          return;
+        }
+        if (body["base_url"] !== undefined && typeof body["base_url"] !== "string") {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "base_url must be a string" });
+          return;
+        }
+        if (body["model"] !== undefined && typeof body["model"] !== "string") {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "model must be a string" });
+          return;
+        }
+        if (body["api_key"] !== undefined && typeof body["api_key"] !== "string") {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "api_key must be a string" });
+          return;
+        }
+        if (body["api_key_env"] !== undefined && typeof body["api_key_env"] !== "string") {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "api_key_env must be a string",
+          });
+          return;
+        }
+        if (body["use_saved_key"] !== undefined && typeof body["use_saved_key"] !== "boolean") {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "use_saved_key must be a boolean",
+          });
+          return;
+        }
+        if (
+          body["timeout_ms"] !== undefined &&
+          (typeof body["timeout_ms"] !== "number" ||
+            !Number.isInteger(body["timeout_ms"]) ||
+            body["timeout_ms"] < 100)
+        ) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "timeout_ms must be an integer >= 100",
+          });
+          return;
+        }
+        if (
+          body["query_instruction"] !== undefined &&
+          typeof body["query_instruction"] !== "string"
+        ) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "query_instruction must be a string",
+          });
+          return;
+        }
+
+        const enabled = (body["enabled"] as boolean | undefined) ?? true;
+        const model = ((body["model"] as string | undefined) ?? store.config.embedding.model).trim();
+        if (model.length === 0) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "model must be a non-empty string",
+          });
+          return;
+        }
+        if (!enabled) {
+          const disabledRes: ConfigTestEmbeddingResponse = {
+            ok: true,
+            status: "disabled",
+            model,
+            dims: 0,
+            latency_ms: 0,
+          };
+          sendJson(res, 200, disabledRes);
+          return;
+        }
+
+        const baseUrl = (
+          (body["base_url"] as string | undefined) ?? store.config.embedding.baseUrl
+        ).trim();
+        if (!isValidHttpUrl(baseUrl)) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "base_url must be a valid http(s) URL",
+          });
+          return;
+        }
+
+        const rawKeyEnv = (body["api_key_env"] as string | undefined)?.trim();
+        if (rawKeyEnv && !ENV_VAR_NAME_RE.test(rawKeyEnv)) {
+          sendJson(res, 400, {
+            error: "VALIDATION_ERROR",
+            message: "api_key_env must be a valid environment variable name",
+          });
+          return;
+        }
+
+        let testApiKey = "";
+        if (typeof body["api_key"] === "string") {
+          testApiKey = body["api_key"];
+        } else if (rawKeyEnv && rawKeyEnv.length > 0) {
+          testApiKey = process.env[rawKeyEnv] ?? "";
+        } else if (body["use_saved_key"] === true) {
+          if (typeof body["api_key_env"] === "string" && rawKeyEnv === "") {
+            // Explicit api_key_env="" with use_saved_key=true: skip any stale
+            // file.embedding.api_key_env while still honoring CLI > LITEMEM_EMBEDDING_API_KEY
+            // > saved file.embedding.api_key > "".
+            const loaded = loadConfigFile({
+              configPath: serverConfigPath,
+              env: process.env,
+            });
+            testApiKey = resolveEmbeddingApiKey({
+              cliApiKey: store.cliOverrides.embedding?.apiKey,
+              env: process.env,
+              fileEmbedding: {
+                ...(loaded.config.embedding ?? {}),
+                api_key_env: "",
+              },
+            }).value;
+          } else {
+            testApiKey = store.config.embedding.apiKey;
+          }
+        }
+
+        const timeoutMs =
+          (body["timeout_ms"] as number | undefined) ?? store.config.embedding.timeoutMs;
+        const queryInstruction = (
+          (body["query_instruction"] as string | undefined) ??
+          store.config.embedding.queryInstruction ??
+          ""
+        ).trim();
+
+        const probeClient = new OpenAIEmbeddingClient({
+          enabled: true,
+          baseUrl: baseUrl.replace(/\/+$/, ""),
+          model,
+          apiKey: testApiKey,
+          timeoutMs,
+          batchSize: 1,
+          queryInstruction,
+        });
+
+        const startedAt = Date.now();
+        try {
+          const probeText = formatQueryForEmbedding("LiteMem embedding test", queryInstruction);
+          const vectors = await probeClient.embed([probeText], { timeoutMs });
+          const latencyMs = Date.now() - startedAt;
+          const dims = vectors[0]?.length ?? 0;
+          if (vectors.length !== 1 || dims <= 0) {
+            const failedRes: ConfigTestEmbeddingResponse = {
+              ok: false,
+              status: "failed",
+              model,
+              dims: 0,
+              latency_ms: latencyMs,
+              error: "Embedding provider returned an empty or invalid vector",
+            };
+            sendJson(res, 200, failedRes);
+            return;
+          }
+          const okRes: ConfigTestEmbeddingResponse = {
+            ok: true,
+            status: "ready",
+            model,
+            dims,
+            latency_ms: latencyMs,
+          };
+          sendJson(res, 200, okRes);
+        } catch (err) {
+          const latencyMs = Date.now() - startedAt;
+          const rawMsg = err instanceof Error ? err.message : String(err);
+          const failedRes: ConfigTestEmbeddingResponse = {
+            ok: false,
+            status: "failed",
+            model,
+            dims: 0,
+            latency_ms: latencyMs,
+            error: sanitizeSecretFromError(rawMsg, testApiKey),
+          };
+          sendJson(res, 200, failedRes);
+        }
+        return;
+      }
+
+      // 1-iic. POST /v1/reindex (rebuild FTS5 & embeddings with single-flight concurrency lock)
+      if (pathname === "/v1/reindex") {
+        if (method !== "POST") {
+          res.writeHead(405, { allow: "POST" });
+          res.end();
+          return;
+        }
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
+        if (!parsed.ok) {
+          sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
+          return;
+        }
+        if (!parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "Expected JSON object body" });
+          return;
+        }
+        const body = parsed.value as Record<string, unknown>;
+        for (const key of Object.keys(body)) {
+          if (!ALLOWED_REINDEX_KEYS.has(key)) {
+            sendJson(res, 400, {
+              error: "VALIDATION_ERROR",
+              message: `Unknown request field: "${key}"`,
+            });
+            return;
+          }
+        }
+        if (body["force"] !== undefined && typeof body["force"] !== "boolean") {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "force must be a boolean" });
+          return;
+        }
+        if (body["fts_only"] !== undefined && typeof body["fts_only"] !== "boolean") {
+          sendJson(res, 400, { error: "VALIDATION_ERROR", message: "fts_only must be a boolean" });
+          return;
+        }
+
+        if (reindexInProgress) {
+          sendJson(res, 409, {
+            error: "REINDEX_IN_PROGRESS",
+            message: "A reindex operation is already in progress",
+          });
+          return;
+        }
+
+        reindexInProgress = true;
+        try {
+          const result = await store.reindex({
+            force: body["force"] as boolean | undefined,
+            fts_only: body["fts_only"] as boolean | undefined,
+          });
+          sendJson(res, 200, {
+            ok: true,
+            ...result,
+            embedding_status: store.embeddingStatus(),
+          });
+        } finally {
+          reindexInProgress = false;
+        }
+        return;
+      }
+
       // 1-iii. POST /v1/calibration/d2d-feedback (online D2D cosine threshold calibration)
       if (pathname === "/v1/calibration/d2d-feedback") {
         if (method !== "POST") {
@@ -230,7 +653,7 @@ export function createHttpServer(
           return;
         }
         const writeFence = validateAndRenewLeaseFromHeader(req);
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -282,7 +705,7 @@ export function createHttpServer(
           return;
         }
         const writeFence = validateAndRenewLeaseFromHeader(req);
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -503,7 +926,7 @@ export function createHttpServer(
           res.end();
           return;
         }
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -524,7 +947,7 @@ export function createHttpServer(
           res.end();
           return;
         }
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -545,7 +968,7 @@ export function createHttpServer(
           res.end();
           return;
         }
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -566,7 +989,7 @@ export function createHttpServer(
           res.end();
           return;
         }
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -620,7 +1043,7 @@ export function createHttpServer(
           return;
         }
         const writeFence = validateAndRenewLeaseFromHeader(req);
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -642,7 +1065,7 @@ export function createHttpServer(
           res.end();
           return;
         }
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -794,7 +1217,7 @@ export function createHttpServer(
           return;
         }
         const writeFence = validateAndRenewLeaseFromHeader(req);
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -836,7 +1259,7 @@ export function createHttpServer(
           return;
         }
         const writeFence = validateAndRenewLeaseFromHeader(req);
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -897,7 +1320,7 @@ export function createHttpServer(
           return;
         }
         const writeFence = validateAndRenewLeaseFromHeader(req);
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -959,7 +1382,7 @@ export function createHttpServer(
           res.end();
           return;
         }
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -1035,7 +1458,7 @@ export function createHttpServer(
           sendJson(res, 400, { error: "VALIDATION_ERROR", message: "lease token is required" });
           return;
         }
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, { error: "BAD_REQUEST", message: parsed.message });
           return;
@@ -1114,7 +1537,7 @@ export function createHttpServer(
         }
 
         const writeFence = validateAndRenewLeaseFromHeader(req);
-        const parsed = await readJsonBody(req, maxBodyBytes);
+        const parsed = await readJsonBody(req, store.config.maxBodyBytes);
         if (!parsed.ok) {
           sendJson(res, parsed.statusCode, {
             jsonrpc: "2.0",
@@ -1144,6 +1567,32 @@ export function createHttpServer(
         });
         return;
       }
+      if (err instanceof ConfigConflictError) {
+        sendJson(res, 409, {
+          error: err.code,
+          message: err.message,
+          expected_etag: err.expectedEtag,
+          actual_etag: err.actualEtag,
+        });
+        return;
+      }
+      if (err instanceof ConfigValidationError) {
+        sendJson(res, 400, {
+          error: err.code,
+          message: err.message,
+          issues: err.issues,
+        });
+        return;
+      }
+      if (err instanceof ConfigParseError) {
+        sendJson(res, 400, {
+          error: err.code,
+          message: err.message,
+          ...(err.line !== undefined ? { line: err.line } : {}),
+          ...(err.column !== undefined ? { column: err.column } : {}),
+        });
+        return;
+      }
       sendJson(res, 500, {
         error: "INTERNAL_ERROR",
         message: err instanceof Error ? err.message : String(err),
@@ -1160,12 +1609,12 @@ export function createHttpServer(
 
 export async function startHttpServer(
   store: MemoryStore,
-  options: { host?: string; port?: number; leaseManager?: WriterLeaseManager } = {},
+  options: { host?: string; port?: number; leaseManager?: WriterLeaseManager; configPath?: string } = {},
 ): Promise<StartedServer> {
   const host = options.host ?? store.config.host;
   const port = options.port ?? store.config.port;
   const leaseManager = options.leaseManager ?? new WriterLeaseManager();
-  const server = createHttpServer(store, { leaseManager });
+  const server = createHttpServer(store, { leaseManager, configPath: options.configPath });
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);

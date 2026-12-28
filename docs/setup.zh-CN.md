@@ -1,6 +1,58 @@
 # 安装 LiteMem 适配器
 
-[English](setup.md) · [启动记忆服务](../README.zh-CN.md#启动记忆服务) · [Codex CLI](#codex-cli) · [DSH](#dsh)
+[English](setup.md) · [启动记忆服务](../README.zh-CN.md#启动记忆服务) · [统一配置](#统一配置-configtoml) · [Codex CLI](#codex-cli) · [DSH](#dsh)
+
+## 统一配置 (`config.toml`)
+
+LiteMem 推荐使用单一 TOML 配置文件持久化 Core 与各适配器的配置，默认路径为 `~/.litemem/config.toml`（文件权限 `0600`，可通过 `LITEMEM_CONFIG_PATH` 覆盖）。配置采用**稀疏存储**，仅记录你显式修改过的字段，未写字段自动继承最新默认值。
+
+优先级从高到低依次为：**CLI 参数 / 插件显式入参 > `LITEMEM_*` 环境变量 > `[adapters.dsh]` / `[adapters.codex]` 分端覆写 > 通用配置节 > 默认值**。所有既有 `LITEMEM_*` 环境变量保持 100% 向后兼容。
+
+### CLI 配置管理
+
+```sh
+# 交互式初始化（支持 --non-interactive --preset ollama|openai|bm25）
+npx github:TideDra/LiteMem config init
+
+# 查看生效配置与字段来源（自动脱敏密钥）
+npx github:TideDra/LiteMem config show
+
+# 读写单项配置 / 恢复默认 / 校验 / 打开编辑器
+npx github:TideDra/LiteMem config get embedding.model
+npx github:TideDra/LiteMem config set reminder.enabled false
+npx github:TideDra/LiteMem config set adapters.codex.consolidator.enabled false
+npx github:TideDra/LiteMem config unset recall.gate_model
+npx github:TideDra/LiteMem config validate
+npx github:TideDra/LiteMem config path
+npx github:TideDra/LiteMem config edit
+```
+
+### 示例 `~/.litemem/config.toml`
+
+```toml
+schema_version = 1
+
+[embedding]
+enabled = true
+base_url = "http://127.0.0.1:11434/v1"
+model = "qwen3-embedding:0.6b"
+api_key = ""
+query_instruction = "Given a web search query, retrieve relevant passages that answer the query"
+
+[reminder]
+enabled = true
+max_continuations = 2
+
+# 可选：为 DSH 与 Codex 单独覆写配置
+[adapters.codex]
+idle_exit_ms = 3600000
+
+[adapters.codex.consolidator]
+enabled = false
+```
+
+- 密钥推荐使用 `embedding.api_key_env = "OPENAI_API_KEY"` 引用环境变量，或直填 `embedding.api_key`（`0600` 权限，API 与 CLI 输出均自动脱敏）。本机免认证服务（如 Ollama）可设置 `api_key = ""`，避免回退发送宿主的 `OPENAI_API_KEY`。
+- 安装 `--with-manager` 后，可直接在 DSH Web 侧边栏「记忆管理」的 **「设置」Tab** 可视化修改配置、测试 Embedding 连通性、更换模型后一键重建向量索引，并查看每个字段的环境变量覆盖状态以及是否即时热生效或需要重启 Core / DSH / Codex。
 
 ## Codex CLI
 
@@ -29,7 +81,8 @@
 - 安装器向 `hooks.json` 添加命令钩子，向 `config.toml` 添加专用的 stdio MCP 服务 `litemem`。运行文件按版本保存到 `$CODEX_HOME/litemem/runtime/`，安装记录存入 `litemem/install.json`，修改前的文件备份到 `litemem/backup-*`。请像保护原配置一样保护这个目录。若同名 `mcp_servers.litemem` 配置发生冲突，请先处理冲突再重试。
 - 每个后台任务从仍在运行的父线程创建临时 Prediction Fork。它沿用现有 Codex 登录和模型配置，无需另配旁路 API 密钥。模型供应商可能收到对话和工具上下文。Fork 会额外消耗 token，无法保证命中提示词缓存。
 - 缺少工具结果或需要核实 Shell 退出状态时，`PreModelRequest` 只通知工作进程按需回查，无法注入记忆。首次回查未拿到结果时，可在本轮下一次采样时再查一次。后续同步工具钩子可以带回已经选好的记忆。短任务可能先于召回结束，迟到结果会被丢弃，适配器不会追加用户轮次。
-- 待提取内容和整理状态存放在 `$CODEX_HOME/litemem/state/`。卸载后也请保护这个目录。Codex 与 DSH 各自记录整理计数。共用同一个 Core 时，可在启动其中一端时设置 `LITEMEM_AUTO_CONSOLIDATION=false`，减少重复检查。
+- 待提取内容和整理状态存放在 `$CODEX_HOME/litemem/state/`。卸载后也请保护这个目录。Codex 与 DSH 各自记录整理计数。共用同一个 Core 时，可在 `~/.litemem/config.toml` 中设置 `[adapters.codex.consolidator]` `enabled = false`（或在启动时设置 `LITEMEM_AUTO_CONSOLIDATION=false`），减少重复检查。自定义空闲退出时间可在 `[adapters.codex]` 中设置 `idle_exit_ms` 或通过 `LITEMEM_CODEX_IDLE_MS` 覆盖。Codex 适配器固定使用 `fork` 旁路模式。
+- 安装器写入的 `env_vars` 白名单会自动透传 `LITEMEM_CONFIG_PATH`，自定义配置文件路径无需额外修改 Codex 配置。
 - 恢复会话时，LiteMem 会检查最近一次压缩后已经送达的记忆。读取上限沿用 `LITEMEM_MAX_BODY_BYTES`。存档不可读、内容不明确或超过上限时，可能重复召回。
 - `session_search` 读取本地历史，建立独立的 SQLite 缓存，位于 `$XDG_CACHE_HOME/litemem/codex/`，默认是 `~/.cache/litemem/codex/`。连接本机守护进程后，通过 App Server 列举线程，并在使用 ChatGPT 时要求仅返回当前账号的历史。没有套接字时，本地文件发现仅按 `CODEX_HOME` 隔离，多账号请分开设置目录。历史 ID 形如 `codex:<threadId>`。向量服务可能收到脱敏后的会话片段，脱敏规则无法识别所有敏感信息。
 
@@ -96,9 +149,17 @@ Reminder 沿用宿主的工具设置。若提供商启用了托管搜索，模�
 - 安装命令会在 `node_modules/@local/` 下创建符号链接，添加相应的 `link:` 依赖，并将缺少的插件名追加到启用列表。主动记忆插件名为 `@local/dsh-litemem-memory`，可选的网页管理器名为 `@local/dsh-litemem-manager`。
 - 改写清单前，安装命令会将原文件完整备份到 `.litemem/` 并输出路径。重复安装相同版本时，无需改动的清单会原样保留。遇到已有的手动安装时会提示冲突并保留原配置。
 
+### Web 管理器「设置」Tab
+
+使用 `--with-manager` 安装 `@local/dsh-litemem-manager` 后，记忆管理面板内置第 5 个 **「设置」** Tab：
+
+- **常用设置分区**：集中管理 Embedding 服务（含「测试连接」与换模型后「立即重建向量索引」）、Recall Gate、Reminder、Sidecar、默认只读目录增删、Session Search、Consolidator、服务与存储，以及可折叠的 **DSH / Codex 分端覆写**。
+- **高级调优分区（默认折叠）**：提供 Bootstrap 预算、RRF / BM25 / 向量权重、Conflict Guard 与 D2D 校准、启发式 Recall 阈值、Watcher / Extractor 步频与超时、Consolidator 护栏与冷却时间等调优项。
+- **安全与溯源**：被环境变量覆盖的字段会显示覆盖徽章；每个非默认字段均支持单项「恢复默认」以保持稀疏配置；直填 API Key 永远脱敏展示（留空保存不覆盖原密钥，也可显式清除）；保存后明确列出 Core 即时热生效字段与需要重启的进程（Core / DSH / Codex）。
+
 ### 服务检查
 
-安装命令先访问 `LITEMEM_URL`（默认 `http://127.0.0.1:1940`）的 `/v1/health`，再以查询模式把测试文本 `LiteMem setup` 发给 `/v1/embed`。这可能产生一次对向量服务的调用。安装命令不会保存服务密钥或写入记忆。Embedding 参数由启动服务的环境提供。若使用自定义服务地址，请向 DSH 和安装命令提供相同的 `LITEMEM_URL`。
+安装命令优先读取 `LITEMEM_URL`，未设置时自动读取 `~/.litemem/config.toml` 中的 `server.url`（或由 `server.host` + `server.port` 推导，默认 `http://127.0.0.1:1940`）。先访问 `/v1/health`，再以查询模式把测试文本 `LiteMem setup` 发给 `/v1/embed`。这可能产生一次对向量服务的调用。安装命令不会保存服务密钥或写入记忆。若使用自定义服务地址，在 `config.toml` 中设置 `server.url` 或向两端提供相同的 `LITEMEM_URL` 即可。
 
 添加 `--json` 可查看 `service.status`。插件安装成功时命令退出码为零，即使服务检查仍有警告。
 

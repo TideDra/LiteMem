@@ -275,3 +275,57 @@ test(
     }
   },
 );
+
+test(
+  "worker respects [adapters.codex] idle_exit_ms from config.toml when LITEMEM_CODEX_IDLE_MS is unset",
+  lifecycle,
+  async (t) => {
+    const f = await fixture(t);
+    const cfgPath = join(f.home, "config.toml");
+    writeFileSync(
+      cfgPath,
+      '[adapters.codex]\nidle_exit_ms = 600\n[adapters.codex.consolidator]\nenabled = false\n',
+      { mode: 0o600 },
+    );
+    const env = {
+      HOME: f.home,
+      CODEX_HOME: join(f.home, ".codex"),
+      PATH: process.env.PATH,
+      LITEMEM_CONFIG_PATH: cfgPath,
+    };
+    async function sendHook(session: string, event: string) {
+      const child = spawn(process.execPath, [entry, "hook"], { cwd: f.home, env, stdio: "pipe" });
+      const done = once(child, "close");
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => {
+        out += d;
+      });
+      child.stderr.on("data", (d) => {
+        err += d;
+      });
+      child.stdin.end(
+        JSON.stringify({
+          session_id: session,
+          hook_event_name: event,
+          cwd: f.home,
+          turn_id: "turn",
+          transcript_path: join(f.home, session + ".jsonl"),
+        }),
+      );
+      const [code] = await done;
+      return { out, err, code };
+    }
+
+    const started = await sendHook("cfg-sess", "SessionStart");
+    assert.equal(started.code, 0, started.err);
+    assert.match(started.out, /TEST_WORKER_READY/);
+    const pid = await f.pid();
+    const ended = await sendHook("cfg-sess", "SessionEnd");
+    assert.equal(ended.code, 0, ended.err);
+    await t.waitFor(() => assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }), {
+      timeout: 4000,
+    });
+    assert.equal(existsSync(f.ipc), false);
+  },
+);

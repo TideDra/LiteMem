@@ -14,11 +14,11 @@ async function main() {
   const runtime = new CodexRuntime(daemon);
   const observer = new CodexObserver(daemon, runtime);
   const stop = Promise.withResolvers<void>();
-  const requested = Number(process.env.LITEMEM_CODEX_IDLE_MS);
+  const candidateIdleMs = runtime.config.idleExitMs ?? runtime.config.idleFlushMs;
   const idleMs =
-    Number.isSafeInteger(requested) && requested > 0 && requested <= 2147483647
-      ? requested
-      : runtime.config.idleFlushMs;
+    Number.isSafeInteger(candidateIdleMs) && candidateIdleMs > 0 && candidateIdleMs <= 2147483647
+      ? candidateIdleMs
+      : 3_600_000;
   let timer: NodeJS.Timeout | undefined;
   let server: Awaited<ReturnType<typeof listen>> | undefined;
   let changes: ReturnType<typeof watch> | undefined;

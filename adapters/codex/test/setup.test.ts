@@ -35,7 +35,7 @@ test("Codex setup preserves user settings, requires trust, backs up, upgrades an
   const root = join(profile, "litemem/runtime/test");
   assert.deepEqual(servers.litemem.args, [join(root, entry), "mcp"]);
   assert.equal(servers.litemem.tools.memory_create.approval_mode, "approve");
-  for (const name of ["CODEX_HOME", "LITEMEM_SESSION_SEARCH_ENABLED"]) {
+  for (const name of ["CODEX_HOME", "LITEMEM_CONFIG_PATH", "LITEMEM_SESSION_SEARCH_ENABLED"]) {
     assert.ok(servers.litemem.env_vars.includes(name));
   }
   assert.ok(
@@ -150,4 +150,43 @@ test("fresh Codex install and uninstall leave no config files behind", (t) => {
   run({ uninstall: true });
   assert.equal(existsSync(config), false);
   assert.equal(existsSync(hooks), false);
+});
+
+test("Codex setup forwards LITEMEM_CONFIG_PATH and resolves default server.url from config.toml with env precedence", (t) => {
+  const { profile, run, config } = fixture(t);
+  const cfgDir = mkdtempSync(join(tmpdir(), "lm-codex-setup-cfg-"));
+  const cfgPath = join(cfgDir, "config.toml");
+  const prevCfg = process.env.LITEMEM_CONFIG_PATH;
+  const prevUrl = process.env.LITEMEM_URL;
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.LITEMEM_CONFIG_PATH;
+    else process.env.LITEMEM_CONFIG_PATH = prevCfg;
+    if (prevUrl === undefined) delete process.env.LITEMEM_URL;
+    else process.env.LITEMEM_URL = prevUrl;
+    rmSync(cfgDir, { recursive: true, force: true });
+  });
+
+  // 1. Common [server].host + [server].port derived URL
+  delete process.env.LITEMEM_URL;
+  writeFileSync(cfgPath, '[server]\nhost = "127.0.0.1"\nport = 2940\n');
+  process.env.LITEMEM_CONFIG_PATH = cfgPath;
+  const first = run();
+  assert.equal(first.serviceUrl, "http://127.0.0.1:2940");
+  assert.equal(JSON.parse(readFileSync(join(profile, "litemem/install.json"), "utf8")).url, "http://127.0.0.1:2940");
+  const parsed = parse(readFileSync(config, "utf8")).mcp_servers as any;
+  assert.ok(parsed.litemem.env_vars.includes("LITEMEM_CONFIG_PATH"));
+
+  // 2. [adapters.codex.server].url overrides [server].url
+  writeFileSync(
+    cfgPath,
+    '[server]\nurl = "http://127.0.0.1:2950"\n[adapters.codex.server]\nurl = "http://127.0.0.1:2960/"\n',
+  );
+  const second = run();
+  assert.equal(second.serviceUrl, "http://127.0.0.1:2960");
+  assert.equal(second.changed, true);
+
+  // 3. LITEMEM_URL env var overrides config.toml
+  process.env.LITEMEM_URL = "http://127.0.0.1:2970/";
+  const third = run();
+  assert.equal(third.serviceUrl, "http://127.0.0.1:2970");
 });

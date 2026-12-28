@@ -140,16 +140,18 @@ Requires **Node.js 26+**, `npm`, `git`, and an OpenAI-compatible embedding endpo
 
 Start the service once and leave it running. BM25 matches exact identifiers like `SQLITE_BUSY`; embeddings connect *"workers competing for the same data"* with *"give each test worker its own database."* LiteMem fuses both with Reciprocal Rank Fusion (RRF).
 
+LiteMem persists configuration in `~/.litemem/config.toml` so Core, DSH, and Codex share one source of truth (all existing `LITEMEM_*` environment variables continue to work and take precedence):
+
 ```sh
 ollama pull qwen3-embedding:0.6b
-export LITEMEM_EMBEDDING_URL=http://127.0.0.1:11434/v1
-export LITEMEM_EMBEDDING_MODEL=qwen3-embedding:0.6b
-export LITEMEM_EMBEDDING_API_KEY=''
-export LITEMEM_EMBEDDING_QUERY_INSTRUCTION='Given a web search query, retrieve relevant passages that answer the query'
+npx github:TideDra/LiteMem config init --non-interactive --preset ollama
+npx github:TideDra/LiteMem config set embedding.query_instruction 'Given a web search query, retrieve relevant passages that answer the query'
 npx github:TideDra/LiteMem serve
 ```
 
-*Setting `LITEMEM_EMBEDDING_API_KEY=''` prevents LiteMem from forwarding an inherited `OPENAI_API_KEY` to your local Ollama server.*
+You can also run `npx github:TideDra/LiteMem config init` for the interactive wizard, or edit settings visually in the DSH Web Manager **Settings** tab (including connection tests and one-click vector reindexing). See the [Unified Config & CLI `config` guide](docs/setup.md#unified-config-configtoml).
+
+*For unauthenticated local servers like Ollama, `api_key = ""` (or `LITEMEM_EMBEDDING_API_KEY=''`) prevents forwarding an inherited `OPENAI_API_KEY`.*
 
 > [!IMPORTANT]
 > Keep the service bound to loopback (`127.0.0.1`). The HTTP API has no built-in authentication — anyone who can reach the port can read and modify memories. Scopes guide retrieval and do not enforce access control. The embedding endpoint receives memory text, search queries, and redacted history excerpts.
@@ -203,7 +205,7 @@ On interactive sessions backed by Codex's shared local App Server, `SessionStart
 <details>
 <summary><strong>Reindex vectors after changing embedding models</strong></summary>
 
-Stop the server and run `reindex` with the same environment variables and database path (default `~/.litemem/litemem.db`, override via `LITEMEM_DB_PATH`; see [configuration](src/config.ts)):
+When switching models in the DSH Web Manager **Settings** tab, click **Rebuild Vector Index Now** in the top banner to reindex live without restarting Core. You can also run `reindex` from the CLI (which reads `~/.litemem/config.toml` and `LITEMEM_*` env vars):
 
 ```sh
 npx github:TideDra/LiteMem reindex

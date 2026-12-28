@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -10,6 +11,8 @@ import type { EmbeddingProvider } from "../../../src/embedding.ts";
 import {
   apply,
   DEFAULT_MANAGER_SOURCE_SESSION,
+  MANAGER_CONFIG_PATH,
+  MANAGER_CONFIG_TEST_EMBEDDING_PATH,
   MANAGER_CONSOLIDATOR_PATH,
   MANAGER_CONSOLIDATOR_RUN_PATH,
   MANAGER_DOCTOR_COOLDOWNS_PATH,
@@ -18,6 +21,7 @@ import {
   MANAGER_MEMORIES_PATH,
   MANAGER_MEMORY_PATH,
   MANAGER_MEMORY_RESTORE_PATH,
+  MANAGER_REINDEX_PATH,
   MANAGER_REVISIONS_PATH,
   MANAGER_REVISIONS_RECENT_PATH,
   MANAGER_SEARCH_PATH,
@@ -26,6 +30,7 @@ import {
   parseStrictMemoryId,
   readBoundedTextFile,
   readConsolidatorStateResponse,
+  resolveManagerConfig,
   resolveManagerConsolidatorStatePath,
   type DshConsolidatorServiceLike,
   type DshManagerContextLike,
@@ -429,13 +434,13 @@ describe("@local/dsh-litemem-manager: strict decoupling & bundle manifest", () =
       baseUrl: "http://127.0.0.1:1940",
       consolidatorStatePath: null,
     });
-    assert.equal(harness.routes.size, 11);
+    assert.equal(harness.routes.size, 14);
     assert.deepEqual(harness.forbiddenTouches, []);
 
-    // Teardown cleanly unregisters all 11 routes
+    // Teardown cleanly unregisters all 14 routes
     harness.runEffectCleanup();
     assert.equal(harness.routes.size, 0);
-    assert.equal(harness.getDisposedRouteCount(), 11);
+    assert.equal(harness.getDisposedRouteCount(), 14);
     host.dispose();
   });
 
@@ -470,6 +475,100 @@ describe("@local/dsh-litemem-manager: strict decoupling & bundle manifest", () =
       resolveManagerConsolidatorStatePath(undefined, {}),
       path.join(os.homedir(), ".local", "share", "litemem", "consolidator-state.json"),
     );
+  });
+
+  it("reads baseUrl and consolidator config from config.toml with [adapters.dsh] overrides and env precedence", async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-manager-cfg-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const cfgPath = path.join(dir, "config.toml");
+    fs.writeFileSync(
+      cfgPath,
+      `
+schema_version = 1
+
+[server]
+host = "127.0.0.1"
+port = 2941
+
+[consolidator]
+enabled = true
+state_path = "~/common-consolidator.json"
+write_threshold = 24
+min_interval_ms = 7200000
+weekly_interval_ms = 345600000
+
+[adapters.dsh.server]
+url = "http://127.0.0.1:2942/"
+
+[adapters.dsh.consolidator]
+enabled = false
+state_path = "~/dsh-consolidator.json"
+write_threshold = 14
+min_interval_ms = 1800000
+weekly_interval_ms = 86400000
+
+[adapters.codex.server]
+url = "http://127.0.0.1:2943"
+
+[adapters.codex.consolidator]
+write_threshold = 99
+`,
+      { encoding: "utf8", mode: 0o600 },
+    );
+
+    // [adapters.dsh] beats common section and ignores [adapters.codex]
+    const fromFile = resolveManagerConfig({}, { LITEMEM_CONFIG_PATH: cfgPath });
+    assert.equal(fromFile.baseUrl, "http://127.0.0.1:2942");
+    assert.equal(
+      fromFile.consolidatorStatePath,
+      path.join(os.homedir(), "dsh-consolidator.json"),
+    );
+
+    const stateFromFile = await readConsolidatorStateResponse(
+      null,
+      { LITEMEM_CONFIG_PATH: cfgPath },
+      1234,
+    );
+    assert.equal(stateFromFile.auto_enabled, false);
+    assert.equal(stateFromFile.write_threshold, 14);
+    assert.equal(stateFromFile.min_interval_ms, 1800000);
+    assert.equal(stateFromFile.weekly_interval_ms, 86400000);
+
+    // Env vars beat config.toml
+    const fromEnv = resolveManagerConfig(
+      {},
+      {
+        LITEMEM_CONFIG_PATH: cfgPath,
+        LITEMEM_URL: "http://127.0.0.1:2999/",
+        LITEMEM_CONSOLIDATOR_STATE_PATH: "/env/consolidator.json",
+      },
+    );
+    assert.equal(fromEnv.baseUrl, "http://127.0.0.1:2999");
+    assert.equal(fromEnv.consolidatorStatePath, "/env/consolidator.json");
+
+    const stateFromEnv = await readConsolidatorStateResponse(
+      null,
+      {
+        LITEMEM_CONFIG_PATH: cfgPath,
+        LITEMEM_AUTO_CONSOLIDATION: "true",
+        LITEMEM_CONSOLIDATE_WRITE_THRESHOLD: "42",
+        LITEMEM_CONSOLIDATE_MIN_INTERVAL_MS: "5000",
+        LITEMEM_CONSOLIDATE_WEEKLY_INTERVAL_MS: "10000",
+      },
+      1234,
+    );
+    assert.equal(stateFromEnv.auto_enabled, true);
+    assert.equal(stateFromEnv.write_threshold, 42);
+    assert.equal(stateFromEnv.min_interval_ms, 5000);
+    assert.equal(stateFromEnv.weekly_interval_ms, 10000);
+
+    // Explicit input beats env
+    const fromInput = resolveManagerConfig(
+      { baseUrl: "http://127.0.0.1:3111", consolidatorStatePath: null, configPath: cfgPath },
+      { LITEMEM_URL: "http://127.0.0.1:2999", LITEMEM_CONSOLIDATOR_STATE_PATH: "/env/state.json" },
+    );
+    assert.equal(fromInput.baseUrl, "http://127.0.0.1:3111");
+    assert.equal(fromInput.consolidatorStatePath, null);
   });
 
   it("validates baseUrl and strict memory IDs against SSRF and path traversal", () => {
@@ -3671,6 +3770,943 @@ describe("@local/dsh-litemem-manager: client.js slots, i18n, and interactive Web
       host.dispose();
       await srv.close();
       store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates & proxies GET/PATCH /config, POST /config/test-embedding, and POST /reindex with strict allowlists and secret masking", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-mgr-cfg-proxy-"));
+    const cfgPath = path.join(tmpDir, "config.toml");
+    const prevCfgEnv = process.env["LITEMEM_CONFIG_PATH"];
+    process.env["LITEMEM_CONFIG_PATH"] = cfgPath;
+
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:", embedding: { enabled: false } },
+    });
+    const srv = await startHttpServer(store, {
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    });
+    const harness = createMockManagerContext({
+      hostShape: "dsh-cordis-proxy",
+      useCordisInject: true,
+    });
+    const host = apply(harness.ctx, {
+      baseUrl: srv.url,
+      consolidatorStatePath: null,
+      configPath: cfgPath,
+    });
+
+    try {
+      // 1. 405 Method Not Allowed guards
+      const cfgDelete = await harness.dispatch(MANAGER_CONFIG_PATH, { method: "DELETE" });
+      assert.equal(cfgDelete.status, 405);
+      assert.equal(cfgDelete.headers.get("allow"), "GET, PATCH");
+
+      const testEmbGet = await harness.dispatch(MANAGER_CONFIG_TEST_EMBEDDING_PATH, {
+        method: "GET",
+      });
+      assert.equal(testEmbGet.status, 405);
+      assert.equal(testEmbGet.headers.get("allow"), "POST");
+
+      const reindexGet = await harness.dispatch(MANAGER_REINDEX_PATH, { method: "GET" });
+      assert.equal(reindexGet.status, 405);
+      assert.equal(reindexGet.headers.get("allow"), "POST");
+
+      // 2. Strict validation errors
+      const badUnknownKey = await harness.dispatch(MANAGER_CONFIG_PATH, {
+        method: "PATCH",
+        body: { patch: {}, extra_field: true },
+      });
+      assert.equal(badUnknownKey.status, 400);
+
+      const emptyPatch = await harness.dispatch(MANAGER_CONFIG_PATH, {
+        method: "PATCH",
+        body: {},
+      });
+      assert.equal(emptyPatch.status, 400);
+
+      const badProtoKey = await harness.dispatch(MANAGER_CONFIG_PATH, {
+        method: "PATCH",
+        rawBody: '{"patch":{"constructor":{"polluted":true}}}',
+      });
+      assert.equal(badProtoKey.status, 400);
+
+      const badUnsetPath = await harness.dispatch(MANAGER_CONFIG_PATH, {
+        method: "PATCH",
+        body: { unset: ["../evil.path"] },
+      });
+      assert.equal(badUnsetPath.status, 400);
+
+      const badTestUrl = await harness.dispatch(MANAGER_CONFIG_TEST_EMBEDDING_PATH, {
+        method: "POST",
+        body: { base_url: "file:///etc/passwd", model: "m" },
+      });
+      assert.equal(badTestUrl.status, 400);
+
+      const badTestEnv = await harness.dispatch(MANAGER_CONFIG_TEST_EMBEDDING_PATH, {
+        method: "POST",
+        body: { api_key_env: "BAD-ENV-NAME!" },
+      });
+      assert.equal(badTestEnv.status, 400);
+
+      const badReindexField = await harness.dispatch(MANAGER_REINDEX_PATH, {
+        method: "POST",
+        body: { force: "yes" },
+      });
+      assert.equal(badReindexField.status, 400);
+
+      const badReindexUnknown = await harness.dispatch(MANAGER_REINDEX_PATH, {
+        method: "POST",
+        body: { unknown: true },
+      });
+      assert.equal(badReindexUnknown.status, 400);
+
+      // 3. GET /config initial snapshot -> PATCH with secret -> masked response -> preserve key on second PATCH -> 409 on stale etag
+      const initial = await harness.dispatch(MANAGER_CONFIG_PATH);
+      assert.equal(initial.status, 200);
+      assert.equal(initial.data.ok, true);
+      assert.equal(initial.data.config_path, cfgPath);
+      assert.equal(initial.data.etag, "empty");
+
+      const savedSecret = "sk-proxy-secret-9876543210abcd";
+      const patch1 = await harness.dispatch(MANAGER_CONFIG_PATH, {
+        method: "PATCH",
+        body: {
+          expected_etag: initial.data.etag,
+          patch: {
+            embedding: {
+              api_key: savedSecret,
+              model: "custom-embed-v1",
+            },
+            reminder: { enabled: false },
+          },
+        },
+      });
+      assert.equal(patch1.status, 200);
+      assert.equal(patch1.data.ok, true);
+      assert.ok(!JSON.stringify(patch1.data).includes(savedSecret), "Secret must never be echoed");
+      assert.equal(patch1.data.file.embedding.api_key_configured, true);
+      assert.equal(patch1.data.file.embedding.api_key_masked, "sk-****abcd");
+      assert.ok(patch1.data.applied_immediately.includes("embedding.model"));
+      assert.ok(patch1.data.restart_required.includes("dsh"));
+
+      // Stale etag returns 409 CONFIG_CONFLICT
+      const conflict = await harness.dispatch(MANAGER_CONFIG_PATH, {
+        method: "PATCH",
+        body: {
+          expected_etag: "empty",
+          patch: { reminder: { enabled: true } },
+        },
+      });
+      assert.equal(conflict.status, 409);
+
+      // Updating another field without embedding.api_key preserves saved secret
+      const patch2 = await harness.dispatch(MANAGER_CONFIG_PATH, {
+        method: "PATCH",
+        body: {
+          expected_etag: patch1.data.etag,
+          patch: { recall: { limit: 8 } },
+        },
+      });
+      assert.equal(patch2.status, 200);
+      assert.equal(patch2.data.file.embedding.api_key_configured, true);
+      assert.equal(patch2.data.file.embedding.api_key_masked, "sk-****abcd");
+
+      // Explicit unset removes saved key
+      const patch3 = await harness.dispatch(MANAGER_CONFIG_PATH, {
+        method: "PATCH",
+        body: {
+          expected_etag: patch2.data.etag,
+          unset: ["embedding.api_key"],
+        },
+      });
+      assert.equal(patch3.status, 200);
+      assert.equal(patch3.data.file.embedding.api_key_configured, undefined);
+
+      // 4. POST /config/test-embedding (disabled mode returns 200 status=disabled)
+      const disabledProbe = await harness.dispatch(MANAGER_CONFIG_TEST_EMBEDDING_PATH, {
+        method: "POST",
+        body: { enabled: false, model: "custom-embed-v1" },
+      });
+      assert.equal(disabledProbe.status, 200);
+      assert.equal(disabledProbe.data.status, "disabled");
+
+      // 5. POST /reindex succeeds and includes embedding_status
+      await store.create({
+        kind: "fact",
+        scope: "global",
+        title: "Reindex proxy smoke",
+        content: "Reindex proxy body",
+      });
+      const reindexRes = await harness.dispatch(MANAGER_REINDEX_PATH, {
+        method: "POST",
+        body: { fts_only: true },
+      });
+      assert.equal(reindexRes.status, 200);
+      assert.equal(reindexRes.data.ok, true);
+      assert.equal(reindexRes.data.fts_indexed, 1);
+      assert.ok(reindexRes.data.embedding_status);
+    } finally {
+      host.dispose();
+      await srv.close();
+      store.close();
+      if (prevCfgEnv === undefined) delete process.env["LITEMEM_CONFIG_PATH"];
+      else process.env["LITEMEM_CONFIG_PATH"] = prevCfgEnv;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("renders Settings Tab (ZH & EN): env badges, sparse edits/unset, masked API key preservation/clear, Test Embedding, Reindex banner, Overrides & Advanced sections, and 409 conflict reload", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-mgr-settings-ui-"));
+    const cfgPath = path.join(tmpDir, "config.toml");
+    const prevCfgEnv = process.env["LITEMEM_CONFIG_PATH"];
+    const prevReminderEnv = process.env["LITEMEM_REMINDER_ENABLED"];
+    process.env["LITEMEM_CONFIG_PATH"] = cfgPath;
+    process.env["LITEMEM_REMINDER_ENABLED"] = "false";
+
+    fs.writeFileSync(
+      cfgPath,
+      [
+        "schema_version = 1",
+        "[embedding]",
+        "enabled = false",
+        'model = "initial-model"',
+        'api_key = "sk-saved-secret-1234567890wxyz"',
+        "[recall]",
+        "limit = 7",
+        "[workspace]",
+        'read_only_dirs = ["/tmp/ro-a"]',
+      ].join("\n") + "\n",
+      { mode: 0o600 },
+    );
+
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:" },
+    });
+    await store.create({
+      kind: "fact",
+      scope: "global",
+      title: "Needs vector",
+      content: "Active memory for reindex banner test.",
+    });
+
+    const srv = await startHttpServer(store, {
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    });
+    const hostHarness = createMockManagerContext({
+      hostShape: "dsh-cordis-proxy",
+      useCordisInject: true,
+    });
+    const host = apply(hostHarness.ctx, {
+      baseUrl: srv.url,
+      consolidatorStatePath: null,
+      configPath: cfgPath,
+    });
+
+    const bridgeFetch: typeof globalThis.fetch = async (input, init) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const parsed = new URL(urlStr, "http://dsh.internal");
+      const route = hostHarness.routes.get(parsed.pathname);
+      assert.ok(route, `Unexpected fetch to ${parsed.pathname}`);
+      const req = new Request(`http://dsh.internal${parsed.pathname}${parsed.search}`, {
+        method: init?.method ?? "GET",
+        headers: init?.headers,
+        body: init?.body as any,
+      });
+      return route.fetch(req);
+    };
+
+    const zhHarness = createReactTestHarness();
+    try {
+      const { mod: zhMod } = loadManagerClientModule(zhHarness.ReactStub, {
+        fetchImpl: bridgeFetch,
+        language: "zh-CN",
+      });
+      const ZhPage = zhMod.MemoryManagerPage;
+      let tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      // 1. Switch to 5th tab "设置"
+      const settingsTab = findNodeByTestId(tree, "lmm-tab-settings");
+      assert.ok(settingsTab);
+      assert.equal(collectText(settingsTab), "设置");
+      settingsTab.props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      assert.ok(findNodeByTestId(tree, "lmm-settings-view"));
+      assert.equal(collectText(findNodeByTestId(tree, "lmm-settings-path")), cfgPath);
+
+      // Env override badge shown on reminder.enabled
+      const envBadge = findNodeByTestId(tree, "lmm-cfg-reminder-enabled-env-badge");
+      assert.ok(envBadge);
+      assert.ok(collectText(envBadge).includes("LITEMEM_REMINDER_ENABLED"));
+
+      // Masked saved key shown; plaintext never rendered anywhere in tree
+      const fullTreeText = collectText(tree);
+      assert.ok(!fullTreeText.includes("sk-saved-secret-1234567890wxyz"));
+      const keyStatus = findNodeByTestId(tree, "lmm-cfg-embedding-api-key-status");
+      assert.ok(keyStatus && collectText(keyStatus).includes("sk-****wxyz"));
+
+      // Overrides and Advanced sections collapsed by default
+      assert.equal(findNodeByTestId(tree, "lmm-settings-overrides-body"), null);
+      assert.equal(findNodeByTestId(tree, "lmm-settings-advanced-body"), null);
+
+      // Expand Overrides & Advanced
+      findNodeByTestId(tree, "lmm-settings-overrides-toggle").props.onClick();
+      findNodeByTestId(tree, "lmm-settings-advanced-toggle").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      assert.ok(findNodeByTestId(tree, "lmm-settings-overrides-body"));
+      assert.ok(findNodeByTestId(tree, "lmm-settings-advanced-body"));
+
+      // 2. Test Embedding connection (disabled -> shows disabled pill)
+      findNodeByTestId(tree, "lmm-settings-test-embedding-btn").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      const testResult = findNodeByTestId(tree, "lmm-settings-test-embedding-result");
+      assert.ok(testResult && collectText(testResult).includes("Embedding 已禁用"));
+
+      // 3. Edit embedding.model, add a read-only dir, set [adapters.codex].idle_exit_ms, and reset recall.limit -> Save (leaving api_key blank preserves saved key!)
+      findNodeByTestId(tree, "lmm-cfg-embedding-model").props.onChange({
+        target: { value: "new-embed-v2" },
+      });
+      findNodeByTestId(tree, "lmm-cfg-ro-add").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      findNodeByTestId(tree, "lmm-cfg-ro-input-1").props.onChange({
+        target: { value: "/tmp/ro-b" },
+      });
+      findNodeByTestId(tree, "lmm-cfg-adapters-codex-idle_exit_ms").props.onChange({
+        target: { value: "45000" },
+      });
+      findNodeByTestId(tree, "lmm-cfg-recall-limit-reset").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+
+      assert.ok(findNodeByTestId(tree, "lmm-settings-dirty"));
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      // Save feedback shows immediate Core hot reload + restart notices (dsh & codex)
+      const feedback = findNodeByTestId(tree, "lmm-settings-save-feedback");
+      assert.ok(feedback);
+      assert.ok(collectText(feedback).includes("embedding.model"));
+      const restartNotice = findNodeByTestId(tree, "lmm-settings-restart-notice");
+      assert.ok(restartNotice && collectText(restartNotice).includes("Codex"));
+
+      // Saved API key was preserved!
+      assert.ok(
+        collectText(findNodeByTestId(tree, "lmm-cfg-embedding-api-key-status")).includes(
+          "sk-****wxyz",
+        ),
+      );
+
+      // 4. Clear saved API key explicitly (local no-auth) and save
+      findNodeByTestId(tree, "lmm-cfg-embedding-api-key-clear").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      assert.ok(
+        collectText(findNodeByTestId(tree, "lmm-cfg-embedding-api-key-status")).includes(
+          "已设为本地免认证",
+        ),
+      );
+
+      // 5. Trigger Reindex banner by enabling embedding (store has 1 active memory with 0 vectors -> reindex_recommended = true)
+      findNodeByTestId(tree, "lmm-cfg-embedding-enabled").props.onChange({
+        target: { checked: true },
+      });
+      tree = zhHarness.renderTree(ZhPage);
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+
+      const reindexBanner = findNodeByTestId(tree, "lmm-settings-reindex-banner");
+      assert.ok(reindexBanner, "Reindex banner should show when embedding is enabled and active memories lack vectors");
+
+      // 6. Simulate external config.toml modification -> 409 conflict banner & reload button
+      fs.appendFileSync(cfgPath, "\n# external edit\n");
+      findNodeByTestId(tree, "lmm-cfg-embedding-batch_size").props.onChange({
+        target: { value: "16" },
+      });
+      tree = zhHarness.renderTree(ZhPage);
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      assert.ok(findNodeByTestId(tree, "lmm-settings-conflict"));
+
+      findNodeByTestId(tree, "lmm-settings-reload-conflict").props.onClick();
+      tree = zhHarness.renderTree(ZhPage);
+      await flushMicrotasks();
+      tree = zhHarness.renderTree(ZhPage);
+      assert.equal(findNodeByTestId(tree, "lmm-settings-conflict"), null);
+
+      // 7. English i18n smoke check
+      const enHarness = createReactTestHarness();
+      try {
+        const { mod: enMod } = loadManagerClientModule(enHarness.ReactStub, {
+          fetchImpl: bridgeFetch,
+          language: "en-US",
+        });
+        let enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        await flushMicrotasks();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+
+        const enTab = findNodeByTestId(enTree, "lmm-tab-settings");
+        assert.equal(collectText(enTab), "Settings");
+        enTab.props.onClick();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+        await flushMicrotasks();
+        enTree = enHarness.renderTree(enMod.MemoryManagerPage);
+
+        assert.ok(
+          collectText(findNodeByTestId(enTree, "lmm-cfg-reminder-enabled-env-badge")).includes(
+            "Env LITEMEM_REMINDER_ENABLED takes precedence",
+          ),
+        );
+        assert.equal(
+          collectText(findNodeByTestId(enTree, "lmm-settings-test-embedding-btn")),
+          "Test Connection",
+        );
+        assert.equal(
+          collectText(findNodeByTestId(enTree, "lmm-settings-save")),
+          "Save Settings",
+        );
+      } finally {
+        enHarness.unmount();
+      }
+    } finally {
+      zhHarness.unmount();
+      host.dispose();
+      await srv.close();
+      store.close();
+      if (prevCfgEnv === undefined) delete process.env["LITEMEM_CONFIG_PATH"];
+      else process.env["LITEMEM_CONFIG_PATH"] = prevCfgEnv;
+      if (prevReminderEnv === undefined) delete process.env["LITEMEM_REMINDER_ENABLED"];
+      else process.env["LITEMEM_REMINDER_ENABLED"] = prevReminderEnv;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Auditor A2 regression: keeps API key mode switches, explicit clear (no-auth), reset-to-default, and test-embedding payloads 100% consistent with Core", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-mgr-a2-key-"));
+    const cfgPath = path.join(tmpDir, "config.toml");
+    const prevCfgEnv = process.env["LITEMEM_CONFIG_PATH"];
+    const prevOpenAiEnv = process.env["OPENAI_API_KEY"];
+    const prevCustomEnv = process.env["LITEMEM_A2_CUSTOM_KEY"];
+    const prevEmbKeyEnv = process.env["LITEMEM_EMBEDDING_API_KEY"];
+    process.env["LITEMEM_CONFIG_PATH"] = cfgPath;
+    process.env["OPENAI_API_KEY"] = "sk-host-openai-fallback-9999";
+    process.env["LITEMEM_A2_CUSTOM_KEY"] = "sk-custom-env-key-7777";
+    delete process.env["LITEMEM_EMBEDDING_API_KEY"];
+
+    fs.writeFileSync(
+      cfgPath,
+      [
+        "schema_version = 1",
+        "[embedding]",
+        "enabled = false",
+        'model = "a2-model"',
+        'api_key = "sk-initial-direct-111122223333"',
+      ].join("\n") + "\n",
+      { mode: 0o600 },
+    );
+
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:" },
+    });
+    const srv = await startHttpServer(store, {
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    });
+    const hostHarness = createMockManagerContext({
+      hostShape: "dsh-cordis-proxy",
+      useCordisInject: true,
+    });
+    const host = apply(hostHarness.ctx, {
+      baseUrl: srv.url,
+      consolidatorStatePath: null,
+      configPath: cfgPath,
+    });
+
+    const recordedPayloads: Array<{ path: string; method: string; body: any }> = [];
+    const spyFetch: typeof globalThis.fetch = async (input, init) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const parsed = new URL(urlStr, "http://dsh.internal");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (init?.body && typeof init.body === "string") {
+        recordedPayloads.push({ path: parsed.pathname, method, body: JSON.parse(init.body) });
+      }
+      const route = hostHarness.routes.get(parsed.pathname);
+      assert.ok(route, `Unexpected fetch to ${parsed.pathname}`);
+      const req = new Request(`http://dsh.internal${parsed.pathname}${parsed.search}`, {
+        method,
+        headers: init?.headers,
+        body: init?.body as any,
+      });
+      return route.fetch(req);
+    };
+
+    const uiHarness = createReactTestHarness();
+    try {
+      const { mod } = loadManagerClientModule(uiHarness.ReactStub, {
+        fetchImpl: spyFetch,
+        language: "en-US",
+      });
+      const Page = mod.MemoryManagerPage;
+      let tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+
+      findNodeByTestId(tree, "lmm-tab-settings").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+
+      assert.equal(store.config.embedding.apiKey, "sk-initial-direct-111122223333");
+
+      // 1. Click Clear key (no auth): pre-save Test Connection MUST send { api_key: "" } (NEVER use_saved_key!)
+      findNodeByTestId(tree, "lmm-cfg-embedding-api-key-clear").props.onClick();
+      tree = uiHarness.renderTree(Page);
+
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-test-embedding-btn").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      const preSaveClearProbe = recordedPayloads.find((r) => r.path === MANAGER_CONFIG_TEST_EMBEDDING_PATH);
+      assert.ok(preSaveClearProbe);
+      assert.equal(preSaveClearProbe.body.api_key, "");
+      assert.equal(preSaveClearProbe.body.use_saved_key, undefined);
+      assert.equal(preSaveClearProbe.body.api_key_env, undefined);
+
+      // Save clear -> writes explicit empty api_key="" and api_key_env="", NEVER falls back to OPENAI_API_KEY!
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      const clearPatch = recordedPayloads.find((r) => r.path === MANAGER_CONFIG_PATH && r.method === "PATCH");
+      assert.ok(clearPatch);
+      assert.equal(clearPatch.body.patch.embedding.api_key, "");
+      assert.equal(clearPatch.body.patch.embedding.api_key_env, "");
+      assert.equal(store.config.embedding.apiKey, "", "Cleared key must NOT fall back to host OPENAI_API_KEY");
+
+      // Post-save Test Connection also sends { api_key: "" }
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-test-embedding-btn").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      const postSaveClearProbe = recordedPayloads.find((r) => r.path === MANAGER_CONFIG_TEST_EMBEDDING_PATH);
+      assert.equal(postSaveClearProbe?.body.api_key, "");
+      assert.equal(postSaveClearProbe?.body.use_saved_key, undefined);
+
+      // 2. Click Reset to default (allow env fallback): pre-save probe uses OPENAI_API_KEY, save unsets both fields -> Core falls back to OPENAI_API_KEY
+      findNodeByTestId(tree, "lmm-cfg-embedding-api-key-reset").props.onClick();
+      tree = uiHarness.renderTree(Page);
+
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-test-embedding-btn").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      const resetProbe = recordedPayloads.find((r) => r.path === MANAGER_CONFIG_TEST_EMBEDDING_PATH);
+      assert.equal(resetProbe?.body.api_key_env, "OPENAI_API_KEY");
+      assert.equal(resetProbe?.body.api_key, undefined);
+
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      const resetPatch = recordedPayloads.find((r) => r.path === MANAGER_CONFIG_PATH && r.method === "PATCH");
+      assert.ok(resetPatch?.body.unset.includes("embedding.api_key"));
+      assert.ok(resetPatch?.body.unset.includes("embedding.api_key_env"));
+      assert.equal(store.config.embedding.apiKey, "sk-host-openai-fallback-9999");
+
+      // 3. Switch to env mode and set LITEMEM_A2_CUSTOM_KEY -> probe uses api_key_env, save activates it
+      findNodeByTestId(tree, "lmm-cfg-key-mode-env").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      findNodeByTestId(tree, "lmm-cfg-embedding-api_key_env").props.onChange({
+        target: { value: "LITEMEM_A2_CUSTOM_KEY" },
+      });
+      tree = uiHarness.renderTree(Page);
+
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-test-embedding-btn").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      const envProbe = recordedPayloads.find((r) => r.path === MANAGER_CONFIG_TEST_EMBEDDING_PATH);
+      assert.equal(envProbe?.body.api_key_env, "LITEMEM_A2_CUSTOM_KEY");
+      assert.equal(envProbe?.body.api_key, undefined);
+
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      assert.equal(store.config.embedding.apiKey, "sk-custom-env-key-7777");
+
+      // 4. Switch from env (LITEMEM_A2_CUSTOM_KEY) -> direct mode and enter new direct key:
+      //    probe MUST NOT attach old api_key_env, and Save MUST unset old api_key_env so new direct key is NOT shadowed!
+      findNodeByTestId(tree, "lmm-cfg-key-mode-direct").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      findNodeByTestId(tree, "lmm-cfg-embedding-api-key").props.onChange({
+        target: { value: "sk-new-direct-wins-55556666" },
+      });
+      tree = uiHarness.renderTree(Page);
+
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-test-embedding-btn").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      const directProbe = recordedPayloads.find((r) => r.path === MANAGER_CONFIG_TEST_EMBEDDING_PATH);
+      assert.equal(directProbe?.body.api_key, "sk-new-direct-wins-55556666");
+      assert.equal(directProbe?.body.api_key_env, undefined);
+
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      const directPatch = recordedPayloads.find((r) => r.path === MANAGER_CONFIG_PATH && r.method === "PATCH");
+      assert.equal(directPatch?.body.patch.embedding.api_key, "sk-new-direct-wins-55556666");
+      assert.ok(directPatch?.body.unset.includes("embedding.api_key_env"));
+      assert.equal(
+        store.config.embedding.apiKey,
+        "sk-new-direct-wins-55556666",
+        "New direct key must not be shadowed by stale api_key_env",
+      );
+
+      // 5. Switch from direct -> env mode with LITEMEM_A2_CUSTOM_KEY: Save MUST unset old direct api_key too!
+      findNodeByTestId(tree, "lmm-cfg-key-mode-env").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      findNodeByTestId(tree, "lmm-cfg-embedding-api_key_env").props.onChange({
+        target: { value: "LITEMEM_A2_CUSTOM_KEY" },
+      });
+      tree = uiHarness.renderTree(Page);
+
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      const backToEnvPatch = recordedPayloads.find((r) => r.path === MANAGER_CONFIG_PATH && r.method === "PATCH");
+      assert.equal(backToEnvPatch?.body.patch.embedding.api_key_env, "LITEMEM_A2_CUSTOM_KEY");
+      assert.ok(backToEnvPatch?.body.unset.includes("embedding.api_key"));
+      assert.equal(store.config.embedding.apiKey, "sk-custom-env-key-7777");
+
+      // 6. Switch from env (LITEMEM_A2_CUSTOM_KEY) -> direct mode with blank input -> Save disables auth explicitly
+      findNodeByTestId(tree, "lmm-cfg-key-mode-direct").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      assert.ok(findNodeByTestId(tree, "lmm-settings-dirty"));
+
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-test-embedding-btn").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      const blankSwitchProbe = recordedPayloads.find((r) => r.path === MANAGER_CONFIG_TEST_EMBEDDING_PATH);
+      assert.equal(blankSwitchProbe?.body.api_key, "");
+      assert.equal(blankSwitchProbe?.body.api_key_env, undefined);
+
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      assert.equal(store.config.embedding.apiKey, "");
+    } finally {
+      uiHarness.unmount();
+      host.dispose();
+      await srv.close();
+      store.close();
+      if (prevCfgEnv === undefined) delete process.env["LITEMEM_CONFIG_PATH"];
+      else process.env["LITEMEM_CONFIG_PATH"] = prevCfgEnv;
+      if (prevOpenAiEnv === undefined) delete process.env["OPENAI_API_KEY"];
+      else process.env["OPENAI_API_KEY"] = prevOpenAiEnv;
+      if (prevCustomEnv === undefined) delete process.env["LITEMEM_A2_CUSTOM_KEY"];
+      else process.env["LITEMEM_A2_CUSTOM_KEY"] = prevCustomEnv;
+      if (prevEmbKeyEnv === undefined) delete process.env["LITEMEM_EMBEDDING_API_KEY"];
+      else process.env["LITEMEM_EMBEDDING_API_KEY"] = prevEmbKeyEnv;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("Auditor A2 round-2 regression: coexisting api_key + api_key_env stays clean on load, env->direct blank probes saved direct key via {use_saved_key:true, api_key_env:''}, and CLI key override takes precedence", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "litemem-mgr-a2-r2-"));
+    const cfgPath = path.join(tmpDir, "config.toml");
+    const prevCfgEnv = process.env["LITEMEM_CONFIG_PATH"];
+    const prevCustomEnv = process.env["LITEMEM_A2_R2_ENV_KEY"];
+    const prevEmbKeyEnv = process.env["LITEMEM_EMBEDDING_API_KEY"];
+    process.env["LITEMEM_CONFIG_PATH"] = cfgPath;
+    process.env["LITEMEM_A2_R2_ENV_KEY"] = "sk-env-r2-key-11112222";
+    delete process.env["LITEMEM_EMBEDDING_API_KEY"];
+
+    // Mock OpenAI-compatible embedding HTTP endpoint recording exact Authorization headers
+    const seenAuthHeaders: Array<string | undefined> = [];
+    const mockEmbServer = http.createServer((req, res) => {
+      seenAuthHeaders.push(req.headers.authorization);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [{ index: 0, embedding: [1, 0, 0] }],
+          model: "r2-embed-model",
+        }),
+      );
+    });
+    await new Promise<void>((resolve) => mockEmbServer.listen(0, "127.0.0.1", resolve));
+    const embAddr = mockEmbServer.address() as { port: number };
+    const mockEmbUrl = `http://127.0.0.1:${embAddr.port}/v1`;
+
+    // Write config.toml with BOTH api_key_env AND backup api_key coexisting
+    fs.writeFileSync(
+      cfgPath,
+      [
+        "schema_version = 1",
+        "[embedding]",
+        "enabled = true",
+        `base_url = ${JSON.stringify(mockEmbUrl)}`,
+        'model = "r2-embed-model"',
+        'api_key_env = "LITEMEM_A2_R2_ENV_KEY"',
+        'api_key = "sk-backup-direct-88889999"',
+      ].join("\n") + "\n",
+      { mode: 0o600 },
+    );
+
+    const store = new MemoryStore({
+      config: { dbPath: ":memory:" },
+    });
+    const srv = await startHttpServer(store, {
+      host: "127.0.0.1",
+      port: 0,
+      configPath: cfgPath,
+    });
+    const hostHarness = createMockManagerContext({
+      hostShape: "dsh-cordis-proxy",
+      useCordisInject: true,
+    });
+    const host = apply(hostHarness.ctx, {
+      baseUrl: srv.url,
+      consolidatorStatePath: null,
+      configPath: cfgPath,
+    });
+
+    const recordedPayloads: Array<{ path: string; method: string; body: any }> = [];
+    const spyFetch: typeof globalThis.fetch = async (input, init) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      const parsed = new URL(urlStr, "http://dsh.internal");
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (init?.body && typeof init.body === "string") {
+        recordedPayloads.push({ path: parsed.pathname, method, body: JSON.parse(init.body) });
+      }
+      const route = hostHarness.routes.get(parsed.pathname);
+      assert.ok(route, `Unexpected fetch to ${parsed.pathname}`);
+      const req = new Request(`http://dsh.internal${parsed.pathname}${parsed.search}`, {
+        method,
+        headers: init?.headers,
+        body: init?.body as any,
+      });
+      return route.fetch(req);
+    };
+
+    const uiHarness = createReactTestHarness();
+    try {
+      const { mod } = loadManagerClientModule(uiHarness.ReactStub, {
+        fetchImpl: spyFetch,
+        language: "en-US",
+      });
+      const Page = mod.MemoryManagerPage;
+      let tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+
+      findNodeByTestId(tree, "lmm-tab-settings").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+
+      // 1. Coexisting api_key + api_key_env: MUST NOT be marked dirty on load!
+      assert.equal(
+        findNodeByTestId(tree, "lmm-settings-dirty"),
+        null,
+        "Coexisting api_key and api_key_env must NOT mark Settings Tab dirty on initial load",
+      );
+      assert.equal(findNodeByTestId(tree, "lmm-settings-save").props.disabled, true);
+
+      // Saving an unrelated field (recall.limit) MUST NOT unset backup embedding.api_key!
+      findNodeByTestId(tree, "lmm-cfg-recall-limit").props.onChange({
+        target: { value: "9" },
+      });
+      tree = uiHarness.renderTree(Page);
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+
+      const unrelatedPatch = recordedPayloads.find(
+        (r) => r.path === MANAGER_CONFIG_PATH && r.method === "PATCH",
+      );
+      assert.ok(unrelatedPatch);
+      assert.equal(unrelatedPatch.body.patch.recall.limit, 9);
+      assert.equal(unrelatedPatch.body.patch.embedding, undefined);
+      assert.equal(unrelatedPatch.body.unset, undefined);
+      assert.ok(
+        fs.readFileSync(cfgPath, "utf8").includes("sk-backup-direct-88889999"),
+        "Backup direct api_key must remain intact in config.toml after saving unrelated field",
+      );
+
+      // 2. Switch from env -> direct with blank input:
+      //    Pre-save Test Connection MUST send { use_saved_key: true, api_key_env: "" }
+      //    and Core MUST send Authorization: Bearer sk-backup-direct-88889999 (skipping stale api_key_env)!
+      findNodeByTestId(tree, "lmm-cfg-key-mode-direct").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      assert.ok(findNodeByTestId(tree, "lmm-settings-dirty"));
+
+      recordedPayloads.length = 0;
+      seenAuthHeaders.length = 0;
+      findNodeByTestId(tree, "lmm-settings-test-embedding-btn").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks(20);
+      tree = uiHarness.renderTree(Page);
+
+      const switchProbe = recordedPayloads.find(
+        (r) => r.path === MANAGER_CONFIG_TEST_EMBEDDING_PATH,
+      );
+      assert.ok(switchProbe);
+      assert.equal(switchProbe.body.use_saved_key, true);
+      assert.equal(switchProbe.body.api_key_env, "");
+      assert.equal(switchProbe.body.api_key, undefined);
+      assert.equal(
+        seenAuthHeaders[0],
+        "Bearer sk-backup-direct-88889999",
+        "Pre-save probe must skip stale api_key_env and use saved direct api_key",
+      );
+
+      // Save -> unsets embedding.api_key_env and activates saved direct api_key
+      recordedPayloads.length = 0;
+      findNodeByTestId(tree, "lmm-settings-save").props.onClick();
+      tree = uiHarness.renderTree(Page);
+      await flushMicrotasks();
+      tree = uiHarness.renderTree(Page);
+      const switchPatch = recordedPayloads.find(
+        (r) => r.path === MANAGER_CONFIG_PATH && r.method === "PATCH",
+      );
+      assert.deepEqual(switchPatch?.body.unset, ["embedding.api_key_env"]);
+      assert.equal(store.config.embedding.apiKey, "sk-backup-direct-88889999");
+
+      // 3. CLI --embedding-key override (source === "cli"): highest precedence in probe AND UI badge in both modes
+      const cliStore = new MemoryStore({
+        config: {
+          dbPath: ":memory:",
+          embedding: { apiKey: "sk-cli-supreme-99998888" },
+        },
+      });
+      const cliSrv = await startHttpServer(cliStore, {
+        host: "127.0.0.1",
+        port: 0,
+        configPath: cfgPath,
+      });
+      const cliHostHarness = createMockManagerContext({
+        hostShape: "dsh-cordis-proxy",
+        useCordisInject: true,
+      });
+      const cliHost = apply(cliHostHarness.ctx, {
+        baseUrl: cliSrv.url,
+        consolidatorStatePath: null,
+        configPath: cfgPath,
+      });
+      const cliRecorded: Array<{ path: string; body: any }> = [];
+      const cliFetch: typeof globalThis.fetch = async (input, init) => {
+        const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        const parsed = new URL(urlStr, "http://dsh.internal");
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (init?.body && typeof init.body === "string") {
+          cliRecorded.push({ path: parsed.pathname, body: JSON.parse(init.body) });
+        }
+        const route = cliHostHarness.routes.get(parsed.pathname);
+        assert.ok(route, `Unexpected fetch to ${parsed.pathname}`);
+        return route.fetch(
+          new Request(`http://dsh.internal${parsed.pathname}${parsed.search}`, {
+            method,
+            headers: init?.headers,
+            body: init?.body as any,
+          }),
+        );
+      };
+      const cliUi = createReactTestHarness();
+      try {
+        const { mod: cliMod } = loadManagerClientModule(cliUi.ReactStub, {
+          fetchImpl: cliFetch,
+          language: "en-US",
+        });
+        let cliTree = cliUi.renderTree(cliMod.MemoryManagerPage);
+        await flushMicrotasks();
+        cliTree = cliUi.renderTree(cliMod.MemoryManagerPage);
+
+        findNodeByTestId(cliTree, "lmm-tab-settings").props.onClick();
+        cliTree = cliUi.renderTree(cliMod.MemoryManagerPage);
+        await flushMicrotasks();
+        cliTree = cliUi.renderTree(cliMod.MemoryManagerPage);
+
+        // Direct mode shows CLI override badge
+        const directCliBadge = findNodeByTestId(cliTree, "lmm-cfg-embedding-api-key-cli-badge");
+        assert.ok(directCliBadge && collectText(directCliBadge).includes("CLI flag takes precedence"));
+
+        // Even when typing a new direct key or clicking Clear, Test Connection respects CLI override (use_saved_key: true)
+        findNodeByTestId(cliTree, "lmm-cfg-embedding-api-key").props.onChange({
+          target: { value: "sk-ignored-under-cli-0000" },
+        });
+        cliTree = cliUi.renderTree(cliMod.MemoryManagerPage);
+
+        cliRecorded.length = 0;
+        seenAuthHeaders.length = 0;
+        findNodeByTestId(cliTree, "lmm-settings-test-embedding-btn").props.onClick();
+        cliTree = cliUi.renderTree(cliMod.MemoryManagerPage);
+        await flushMicrotasks(20);
+        cliTree = cliUi.renderTree(cliMod.MemoryManagerPage);
+
+        const cliProbe = cliRecorded.find((r) => r.path === MANAGER_CONFIG_TEST_EMBEDDING_PATH);
+        assert.equal(cliProbe?.body.use_saved_key, true);
+        assert.equal(cliProbe?.body.api_key, undefined);
+        assert.equal(seenAuthHeaders[0], "Bearer sk-cli-supreme-99998888");
+
+        // Switch to env mode -> CLI override badge STILL displayed!
+        findNodeByTestId(cliTree, "lmm-cfg-key-mode-env").props.onClick();
+        cliTree = cliUi.renderTree(cliMod.MemoryManagerPage);
+        assert.ok(findNodeByTestId(cliTree, "lmm-cfg-embedding-api-key-cli-badge"));
+      } finally {
+        cliUi.unmount();
+        cliHost.dispose();
+        await cliSrv.close();
+        cliStore.close();
+      }
+    } finally {
+      uiHarness.unmount();
+      host.dispose();
+      await srv.close();
+      store.close();
+      mockEmbServer.close();
+      if (prevCfgEnv === undefined) delete process.env["LITEMEM_CONFIG_PATH"];
+      else process.env["LITEMEM_CONFIG_PATH"] = prevCfgEnv;
+      if (prevCustomEnv === undefined) delete process.env["LITEMEM_A2_R2_ENV_KEY"];
+      else process.env["LITEMEM_A2_R2_ENV_KEY"] = prevCustomEnv;
+      if (prevEmbKeyEnv === undefined) delete process.env["LITEMEM_EMBEDDING_API_KEY"];
+      else process.env["LITEMEM_EMBEDDING_API_KEY"] = prevEmbKeyEnv;
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

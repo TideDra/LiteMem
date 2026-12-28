@@ -748,3 +748,467 @@ export interface PartialLiteMemConfig {
   consolidation?: Partial<ConsolidationConfig>;
   d2dCalibration?: Partial<D2dCalibrationConfig>;
 }
+
+// ---------------------------------------------------------------------------
+// Unified TOML Configuration System Types
+// ---------------------------------------------------------------------------
+
+export type ConfigSource = "cli" | "plugin" | "env" | "file:adapter" | "file" | "default";
+export type ConfigAdapterName = "dsh" | "codex";
+export type ConfigRestartTarget = "core" | "dsh" | "codex";
+export type ConfigRecallMode = "session_gate" | "heuristic" | "off";
+export type ConfigSidecarMode = "auto" | "fork" | "parallel_shadow";
+
+export const CONFIG_SOURCES: readonly ConfigSource[] = [
+  "cli",
+  "plugin",
+  "env",
+  "file:adapter",
+  "file",
+  "default",
+] as const;
+
+export const CONFIG_ADAPTER_NAMES: readonly ConfigAdapterName[] = ["dsh", "codex"] as const;
+export const CONFIG_RESTART_TARGETS: readonly ConfigRestartTarget[] = [
+  "core",
+  "dsh",
+  "codex",
+] as const;
+export const CONFIG_RECALL_MODES: readonly ConfigRecallMode[] = [
+  "session_gate",
+  "heuristic",
+  "off",
+] as const;
+export const CONFIG_SIDECAR_MODES: readonly ConfigSidecarMode[] = [
+  "auto",
+  "fork",
+  "parallel_shadow",
+] as const;
+
+export interface ConfigFieldSource {
+  source: ConfigSource;
+  envVar?: string;
+}
+
+export interface ConfigValidationIssue {
+  path: string;
+  message: string;
+}
+
+export interface ApiKeyResolution {
+  value: string;
+  source: ConfigSource;
+  envVar?: string;
+  configured: boolean;
+  masked: string;
+}
+
+export interface ServerConfigFileSection {
+  host?: string;
+  port?: number;
+  url?: string;
+  max_body_bytes?: number;
+}
+
+export interface AdapterServerConfigFileSection {
+  url?: string;
+}
+
+export interface StorageConfigFileSection {
+  db_path?: string;
+  skill_assets_dir?: string;
+}
+
+export interface EmbeddingConfigFileSection {
+  enabled?: boolean;
+  base_url?: string;
+  model?: string;
+  api_key?: string;
+  api_key_env?: string;
+  timeout_ms?: number;
+  batch_size?: number;
+  query_instruction?: string;
+}
+
+export interface MaskedEmbeddingConfigFileSection {
+  enabled?: boolean;
+  base_url?: string;
+  model?: string;
+  api_key_configured?: boolean;
+  api_key_masked?: string;
+  api_key_env?: string;
+  timeout_ms?: number;
+  batch_size?: number;
+  query_instruction?: string;
+}
+
+export interface WorkspaceConfigFileSection {
+  read_only_dirs?: string[];
+}
+
+export interface RecallHeuristicConfigFileSection {
+  consensus_min_vec?: number;
+  strong_vec_threshold?: number;
+  strong_bm25_threshold?: number;
+  title_keyword_min_coverage?: number;
+  cross_repo_consensus_min_vec?: number;
+  cross_repo_strong_vec_threshold?: number;
+  cross_repo_strong_bm25_threshold?: number;
+  cross_repo_title_keyword_min_coverage?: number;
+  embedding_timeout_ms?: number;
+}
+
+export interface RecallConfigFileSection {
+  mode?: ConfigRecallMode;
+  limit?: number;
+  gate_candidate_limit?: number;
+  gate_timeout_ms?: number;
+  gate_provider?: string;
+  gate_model?: string;
+  gate_reasoning_effort?: string;
+  heuristic?: RecallHeuristicConfigFileSection;
+}
+
+export interface AdapterRecallConfigFileSection {
+  mode?: ConfigRecallMode;
+  limit?: number;
+  gate_candidate_limit?: number;
+  gate_timeout_ms?: number;
+  gate_provider?: string;
+  gate_model?: string;
+  gate_reasoning_effort?: string;
+}
+
+export interface ReminderConfigFileSection {
+  enabled?: boolean;
+  timeout_ms?: number;
+  max_continuations?: number;
+}
+
+export interface SidecarConfigFileSection {
+  mode?: ConfigSidecarMode;
+  parallel_shadow_model_patterns?: string[];
+  shadow_provider?: string;
+  shadow_model?: string;
+  shadow_reasoning_effort?: string;
+  shadow_max_context_tokens?: number;
+  compaction_trigger_ratio?: number;
+  compaction_target_ratio?: number;
+}
+
+export interface ConsolidatorConfigFileSection {
+  enabled?: boolean;
+  state_path?: string;
+  write_threshold?: number;
+  min_interval_ms?: number;
+  weekly_interval_ms?: number;
+  max_clusters?: number;
+  max_writes?: number;
+  max_deletes?: number;
+  timeout_ms?: number;
+  review_cooldown_ms?: number;
+}
+
+export interface SessionSearchConfigFileSection {
+  enabled?: boolean;
+  sessions_dir?: string;
+  db_path?: string;
+  default_max_tokens?: number;
+  sync_budget_ms?: number;
+}
+
+export interface BootstrapConfigFileSection {
+  max_tokens?: number;
+  title_map_limit?: number;
+  title_map_reserved_tokens?: number;
+}
+
+export interface AdapterBootstrapConfigFileSection {
+  max_tokens?: number;
+  title_map_limit?: number;
+}
+
+export interface RetrievalConfigFileSection {
+  rrf_k?: number;
+  bm25_topk?: number;
+  vec_topk?: number;
+  scope_boost?: number;
+  other_repo_boost?: number;
+  default_search_limit?: number;
+  max_query_tokens?: number;
+}
+
+export interface ConflictGuardConfigFileSection {
+  cosine_threshold?: number;
+  lexical_overlap_threshold?: number;
+  title_overlap_threshold?: number;
+  max_similar?: number;
+}
+
+export interface D2dCalibrationConfigFileSection {
+  mode?: D2dCalibrationMode;
+}
+
+export interface DoctorConfigFileSection {
+  stale_fact_days?: number;
+  near_duplicate_cosine?: number;
+  skill_promote_cosine?: number;
+  skill_absorb_cosine?: number;
+  usage_flush_interval_ms?: number;
+}
+
+export interface WatcherConfigFileSection {
+  step_interval?: number;
+  max_rounds?: number;
+  max_selected?: number;
+  timeout_ms?: number;
+}
+
+export interface ExtractorConfigFileSection {
+  max_rounds?: number;
+  timeout_ms?: number;
+  writer_lease_ttl_ms?: number;
+  writer_lease_wait_ms?: number;
+  throttle_user_turns?: number;
+  idle_flush_ms?: number;
+}
+
+export interface ClientConfigFileSection {
+  http_timeout_ms?: number;
+  skip_subagent_sessions?: boolean;
+  activity_store_path?: string;
+}
+
+export interface AdapterOverrideConfigFileSection {
+  server?: AdapterServerConfigFileSection;
+  workspace?: WorkspaceConfigFileSection;
+  bootstrap?: AdapterBootstrapConfigFileSection;
+  recall?: AdapterRecallConfigFileSection;
+  reminder?: ReminderConfigFileSection;
+  sidecar?: SidecarConfigFileSection;
+  watcher?: WatcherConfigFileSection;
+  extractor?: ExtractorConfigFileSection;
+  consolidator?: ConsolidatorConfigFileSection;
+  session_search?: SessionSearchConfigFileSection;
+  client?: ClientConfigFileSection;
+}
+
+export interface CodexAdapterOverrideConfigFileSection extends AdapterOverrideConfigFileSection {
+  idle_exit_ms?: number;
+}
+
+export interface AdaptersConfigFileSection {
+  dsh?: AdapterOverrideConfigFileSection;
+  codex?: CodexAdapterOverrideConfigFileSection;
+}
+
+export interface LiteMemConfigFile {
+  schema_version?: number;
+  server?: ServerConfigFileSection;
+  storage?: StorageConfigFileSection;
+  embedding?: EmbeddingConfigFileSection;
+  workspace?: WorkspaceConfigFileSection;
+  recall?: RecallConfigFileSection;
+  reminder?: ReminderConfigFileSection;
+  sidecar?: SidecarConfigFileSection;
+  consolidator?: ConsolidatorConfigFileSection;
+  session_search?: SessionSearchConfigFileSection;
+  bootstrap?: BootstrapConfigFileSection;
+  retrieval?: RetrievalConfigFileSection;
+  conflict_guard?: ConflictGuardConfigFileSection;
+  d2d_calibration?: D2dCalibrationConfigFileSection;
+  doctor?: DoctorConfigFileSection;
+  watcher?: WatcherConfigFileSection;
+  extractor?: ExtractorConfigFileSection;
+  client?: ClientConfigFileSection;
+  adapters?: AdaptersConfigFileSection;
+}
+
+export interface MaskedLiteMemConfigFile extends Omit<LiteMemConfigFile, "embedding"> {
+  embedding?: MaskedEmbeddingConfigFileSection;
+}
+
+export interface ConfigFileLoadResult {
+  path: string;
+  exists: boolean;
+  skippedByTestIsolation: boolean;
+  etag: string;
+  config: LiteMemConfigFile;
+  raw: string | null;
+}
+
+export interface ConfigFileWriteResult {
+  path: string;
+  etag: string;
+  config: LiteMemConfigFile;
+  raw: string;
+}
+
+export interface ConfigChangeEffects {
+  appliedImmediately: string[];
+  restartRequired: ConfigRestartTarget[];
+  restartFields: Record<string, ConfigRestartTarget[]>;
+  mayTriggerReindex: boolean;
+}
+
+export interface ResolveConfigOptions {
+  configPath?: string;
+  fileConfig?: LiteMemConfigFile;
+  allowDefaultInTests?: boolean;
+  sourceKind?: "cli" | "plugin";
+  execArgv?: readonly string[];
+}
+
+export interface ResolvedCoreConfigWithSources {
+  config: LiteMemConfig;
+  sources: Record<string, ConfigFieldSource>;
+  configPath: string;
+  fileExists: boolean;
+  skippedByTestIsolation: boolean;
+  etag: string;
+  file: LiteMemConfigFile;
+  apiKey: ApiKeyResolution;
+}
+
+export interface ResolvedAdapterEffectiveConfig {
+  server: {
+    url: string;
+    max_body_bytes: number;
+  };
+  storage: {
+    skill_assets_dir: string;
+  };
+  workspace: {
+    read_only_dirs: string[];
+  };
+  bootstrap: {
+    max_tokens: number;
+    title_map_limit: number;
+  };
+  recall: {
+    mode: ConfigRecallMode;
+    limit: number;
+    gate_candidate_limit: number;
+    gate_timeout_ms: number;
+    gate_provider?: string;
+    gate_model?: string;
+    gate_reasoning_effort?: string;
+  };
+  reminder: {
+    enabled: boolean;
+    timeout_ms: number;
+    max_continuations: number;
+  };
+  sidecar: {
+    mode: ConfigSidecarMode;
+    parallel_shadow_model_patterns: string[];
+    shadow_provider?: string;
+    shadow_model?: string;
+    shadow_reasoning_effort?: string;
+    shadow_max_context_tokens?: number;
+    compaction_trigger_ratio: number;
+    compaction_target_ratio: number;
+  };
+  watcher: {
+    step_interval: number;
+    max_rounds: number;
+    max_selected: number;
+    timeout_ms: number;
+  };
+  extractor: {
+    max_rounds: number;
+    timeout_ms: number;
+    writer_lease_ttl_ms: number;
+    writer_lease_wait_ms: number;
+    throttle_user_turns: number;
+    idle_flush_ms: number;
+  };
+  consolidator: {
+    enabled: boolean;
+    state_path: string | null;
+    write_threshold: number;
+    min_interval_ms: number;
+    weekly_interval_ms: number;
+    max_clusters: number;
+    max_writes: number;
+    max_deletes: number;
+    timeout_ms: number;
+    review_cooldown_ms: number;
+  };
+  session_search: {
+    enabled: boolean;
+    sessions_dir: string;
+    db_path: string;
+    default_max_tokens: number;
+    sync_budget_ms: number;
+  };
+  client: {
+    http_timeout_ms: number;
+    skip_subagent_sessions: boolean;
+    activity_store_path: string | null;
+  };
+  idle_exit_ms?: number;
+}
+
+export interface AdapterConfigOverrides {
+  server?: { url?: string; max_body_bytes?: number };
+  storage?: { skill_assets_dir?: string };
+  workspace?: { read_only_dirs?: string[] };
+  bootstrap?: { max_tokens?: number; title_map_limit?: number };
+  recall?: Partial<AdapterRecallConfigFileSection>;
+  reminder?: Partial<ReminderConfigFileSection>;
+  sidecar?: Partial<SidecarConfigFileSection>;
+  watcher?: Partial<WatcherConfigFileSection>;
+  extractor?: Partial<ExtractorConfigFileSection>;
+  consolidator?: Omit<Partial<ConsolidatorConfigFileSection>, "state_path"> & {
+    state_path?: string | null;
+  };
+  session_search?: Partial<SessionSearchConfigFileSection>;
+  client?: Omit<Partial<ClientConfigFileSection>, "activity_store_path"> & {
+    activity_store_path?: string | null;
+  };
+  idle_exit_ms?: number;
+}
+
+export interface ResolvedAdapterConfigWithSources {
+  adapter: ConfigAdapterName;
+  config: ResolvedAdapterEffectiveConfig;
+  sources: Record<string, ConfigFieldSource>;
+  configPath: string;
+  fileExists: boolean;
+  skippedByTestIsolation: boolean;
+  etag: string;
+  file: LiteMemConfigFile;
+}
+
+export interface EmbeddingStatusSummary {
+  configured_model: string;
+  active_embedding_models: Record<string, number>;
+  active_memories: number;
+  reindex_recommended: boolean;
+}
+
+export interface ConfigTestEmbeddingRequest {
+  enabled?: boolean;
+  base_url?: string;
+  model?: string;
+  api_key?: string;
+  api_key_env?: string;
+  use_saved_key?: boolean;
+  timeout_ms?: number;
+  query_instruction?: string;
+}
+
+export interface ConfigTestEmbeddingResponse {
+  ok: boolean;
+  status: "ready" | "disabled" | "failed";
+  model: string;
+  dims: number;
+  latency_ms: number;
+  error?: string;
+}
+
+export interface HttpReindexResponse extends ReindexResponse {
+  ok: true;
+  embedding_status: EmbeddingStatusSummary;
+}
