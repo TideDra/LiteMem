@@ -757,8 +757,8 @@ function extractToolErrorSummary(eventData: Record<string, unknown> | undefined)
   return "tool execution failed";
 }
 
-function projectToolSchemas(ctx: DshContextLike): DshToolSchema[] {
-  const all = ctx.tools?.getAll?.() ?? [];
+function projectToolSchemas(ctx: DshContextLike, scope?: unknown): DshToolSchema[] {
+  const all = scope !== undefined ? (ctx.tools?.getAll?.(scope) ?? []) : (ctx.tools?.getAll?.() ?? []);
   return all.map((t) => ({
     name: t.name,
     description: t.description,
@@ -3109,7 +3109,7 @@ export class LiteMemDshAdapter {
         ...(header.config.reasoningEffort !== undefined
           ? { reasoningEffort: header.config.reasoningEffort }
           : {}),
-        tools: header.tools ? [...header.tools] : projectToolSchemas(this.ctx),
+        tools: header.tools ? [...header.tools] : projectToolSchemas(this.ctx, st.agent),
         ...(st.session.toolHistory ? { toolHistory: st.session.toolHistory() } : {}),
         ...(header.config.temperature !== undefined ? { temperature: header.config.temperature } : {}),
         ...(header.config.maxTokens !== undefined ? { maxTokens: header.config.maxTokens } : {}),
@@ -3127,7 +3127,7 @@ export class LiteMemDshAdapter {
       provider,
       model,
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
-      tools: projectToolSchemas(this.ctx),
+      tools: projectToolSchemas(this.ctx, st.agent),
       ...(st.agent?.options?.maxTokens !== undefined
         ? { maxTokens: st.agent.options.maxTokens }
         : {}),

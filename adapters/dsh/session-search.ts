@@ -1106,6 +1106,13 @@ async function parseSessionArchiveFile(
         return true;
       }
 
+      if (type === "agent-preset/selected") {
+        if (typeof data["agentPreset"] === "string" && data["agentPreset"].trim().length > 0) {
+          agentPreset = data["agentPreset"].trim();
+        }
+        return true;
+      }
+
       if (type === "turn/start") {
         if (typeof data["turn"] === "number" && Number.isFinite(data["turn"])) {
           currentTurn = Math.floor(data["turn"]);
