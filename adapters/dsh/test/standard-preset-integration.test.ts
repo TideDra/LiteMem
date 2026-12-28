@@ -217,9 +217,13 @@ describe("DSH standard preset compatibility", () => {
     const writerReq = forkRequests.find((r) => r.purpose === "litemem-fork-write-extractor");
     assert.ok(writerReq, "Write Extractor fork request should run on dispose flush");
     const toolNames = (writerReq.tools ?? []).map((tool) => tool.name);
-    assert.ok(
-      toolNames.includes("bash"),
-      `Fallback fork snapshot must include preset-scoped tools (got: ${toolNames.join(", ")})`,
+    const expectedOrdered = [...hostOnlyTools.map((tool) => tool.name), "bash"].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+    assert.deepEqual(
+      toolNames,
+      expectedOrdered,
+      `Fallback fork snapshot must match DSH code-unit tool order including preset-scoped tools (got: ${toolNames.join(", ")})`,
     );
   });
 
@@ -679,10 +683,11 @@ describe("DSH standard preset compatibility", () => {
     const t1MainReqs = requests.filter((r) => r.sessionId === "std-main" && !r.purpose);
     assert.equal(t1MainReqs.length, 4, `Expected 4 main steps in Turn 1, got ${t1MainReqs.length}`);
     const t1ToolNames = (t1MainReqs[0]!.tools ?? []).map((tool) => tool.name);
+    const expectedDshOrder = [...stdAgentToolNames].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     assert.deepEqual(
-      [...t1ToolNames].sort(),
-      [...stdAgentToolNames].sort(),
-      "LLM request must carry exact standard preset + LiteMem tool catalog",
+      t1ToolNames,
+      expectedDshOrder,
+      "LLM request must carry standard preset + LiteMem tools in exact DSH code-unit order",
     );
 
     const req1Text = t1MainReqs[0]!.messages.map((m) => liteMem.messageText(m)).join("\n");

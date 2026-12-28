@@ -757,14 +757,32 @@ function extractToolErrorSummary(eventData: Record<string, unknown> | undefined)
   return "tool execution failed";
 }
 
+function compareToolNameCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function projectToolSchemas(ctx: DshContextLike, scope?: unknown): DshToolSchema[] {
   const all = scope !== undefined ? (ctx.tools?.getAll?.(scope) ?? []) : (ctx.tools?.getAll?.() ?? []);
-  return all.map((t) => ({
+  const schemas = all.map((t) => ({
     name: t.name,
     description: t.description,
     parameters: t.parameters,
     ...(t.deferLoading ? { deferLoading: true as const } : {}),
   }));
+  const systemPrompt = ctx.get?.("systemPrompt") as
+    | { toolOrder?(): readonly string[] | undefined }
+    | undefined;
+  const toolOrder = systemPrompt?.toolOrder?.();
+  if (!Array.isArray(toolOrder) || toolOrder.length === 0) {
+    return schemas.sort((a, b) => compareToolNameCodeUnit(a.name, b.name));
+  }
+  const listed = new Set(toolOrder);
+  const rest = schemas
+    .filter((t) => !listed.has(t.name))
+    .sort((a, b) => compareToolNameCodeUnit(a.name, b.name));
+  return toolOrder.flatMap((name) =>
+    name === "<unlisted-tools>" ? rest : schemas.filter((t) => t.name === name),
+  );
 }
 
 /**
