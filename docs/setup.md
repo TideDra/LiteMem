@@ -4,7 +4,23 @@
 
 ## Unified Config (`config.toml`)
 
-LiteMem supports a single persistent TOML config file shared across Core, DSH, and Codex CLI. By default it lives at `~/.litemem/config.toml` (mode `0600`; override with `LITEMEM_CONFIG_PATH`). The file uses **sparse storage**: only fields you explicitly set are persisted, while omitted fields automatically inherit the latest built-in defaults.
+LiteMem uses a single persistent TOML config file shared across Core, DSH, and Codex CLI. By default it lives at `~/.litemem/config.toml` (mode `0600`; override with `LITEMEM_CONFIG_PATH`). The file uses **sparse storage**: only fields you explicitly set are persisted, while omitted fields automatically inherit the latest built-in defaults.
+
+### Essential settings (what most users actually need)
+
+LiteMem exposes 50+ settings for advanced tuning, but almost all of them ship with sensible defaults (and core similarity thresholds self-calibrate online). **For everyday use, you only need to care about the items below:**
+
+| Priority | Setting | When to change it | Default / Recommendation |
+| --- | --- | --- | --- |
+| **Required** | `embedding.*` (`base_url`, `model`, `api_key` / `api_key_env`, `query_instruction`) | **First-time setup** for hybrid vector search; or set `embedding.enabled = false` for BM25-only mode | Run `litemem config init` to configure interactively; use `api_key = ""` for local unauthenticated servers such as Ollama |
+| **Optional** | `reminder.enabled` | You prefer immediate streaming replies without the pre-reply review step | `true`; set to `false` to disable (DSH) |
+| **Optional** | `recall.mode` (and optional `recall.gate_model`) | You want lower per-turn recall latency or fewer LLM calls | `"session_gate"`; switch to `"heuristic"` (zero-LLM) or assign a faster model |
+| **Optional** | `workspace.read_only_dirs` | You want additional scratch/experiment folders to start read-only by default | `["~/.dsh/temp-workspaces"]` |
+| **Optional** | `adapters.codex.consolidator.enabled` | You run **both DSH and Codex against the same Core** and want to avoid duplicate consolidation | `true`; set to `false` on one adapter |
+| **Optional** | `server.port` / `storage.db_path` | Port `1940` is already in use or you want the SQLite DB at a custom location | `1940` / `~/.litemem/litemem.db` |
+
+> [!TIP]
+> **Leave the remaining 50+ advanced parameters alone unless you are deliberately tuning internals** (retrieval RRF/TopK, D2D calibration, Watcher/Extractor cadence and timeouts, Consolidator guardrails and cooldowns).
 
 Precedence from highest to lowest: **CLI flags / explicit plugin input > `LITEMEM_*` env vars > `[adapters.dsh]` / `[adapters.codex]` per-adapter overrides > common sections in `config.toml` > defaults**. All existing `LITEMEM_*` environment variables remain 100% backward compatible.
 

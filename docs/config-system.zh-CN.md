@@ -3,6 +3,21 @@
 > 状态：设计定稿（Phase 1）  
 > 目标范围：Core 服务端与 CLI、DSH 适配器（`@local/dsh-litemem-memory`）、DSH Web 管理器（`@local/dsh-litemem-manager`）、Codex CLI 适配器（`adapters/codex`）
 
+## 0. 快速导读：你真正需要关心的配置
+
+本文档包含完整 50+ 字段的 Schema 与工程契约，但**90% 的日常用户只需关心以下核心配置，其余项全部保留默认值即可**（核心余弦阈值已支持在线 D2D 自动校准）：
+
+| 级别 | 配置项 | 使用场景 | 默认值 / 建议 |
+| --- | --- | --- | --- |
+| **必配** | `embedding.*`（`base_url`、`model`、`api_key` / `api_key_env`、`query_instruction`） | 首次启用混合检索（不想用向量则设 `embedding.enabled = false`） | 运行 `litemem config init` 一键引导；本地免认证（如 Ollama）设 `api_key = ""` |
+| **按需** | `reminder.enabled` | 希望关闭回复前复核、恢复即时流式输出（DSH） | `true`（设为 `false` 关闭） |
+| **按需** | `recall.mode` / `recall.gate_model` | 希望降低轮初召回延迟或指定轻量模型 | `"session_gate"`（可改 `"heuristic"` 或配更快模型） |
+| **按需** | `workspace.read_only_dirs` | 增加或修改默认记忆只读目录 | `["~/.dsh/temp-workspaces"]` |
+| **按需** | `adapters.codex.consolidator.enabled` | DSH 与 Codex 共用同一 Core 时，关闭其中一端自动整理 | `true`（建议一端设为 `false`） |
+| **按需** | `server.port` / `storage.db_path` | 1940 端口冲突或需要自定义 SQLite 路径 | `1940` / `~/.litemem/litemem.db` |
+
+---
+
 ## 1. 背景与目标
 
 当前 LiteMem 有 50+ 个 `LITEMEM_*` 环境变量分散在 Core、DSH 适配器、Web 管理器和 Codex 适配器中，且另有十余个适配器高级参数尚未暴露环境变量。用户每次运行 `serve`、`reindex`、`doctor` 或启动 DSH / Codex 时都需要分别管理进程环境变量，容易配错进程、难以排查当前生效值，也缺少可视化与引导式配置入口。
@@ -53,7 +68,7 @@
 
 顶层可选字段 `schema_version = 1`。支持路径中的前导 `~/` 自动展开为 `os.homedir()`。未知字段（拼写错误）在校验阶段报错，防止静默失效。
 
-### 3.1 常用配置节（Standard）
+### 3.1 标准功能配置节（完整列表）
 
 | TOML 路径 | 类型 / 约束 | 默认值 | 对应环境变量 | 生效范围 / 变更行为 |
 | --- | --- | --- | --- | --- |

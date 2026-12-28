@@ -4,7 +4,23 @@
 
 ## 统一配置 (`config.toml`)
 
-LiteMem 推荐使用单一 TOML 配置文件持久化 Core 与各适配器的配置，默认路径为 `~/.litemem/config.toml`（文件权限 `0600`，可通过 `LITEMEM_CONFIG_PATH` 覆盖）。配置采用**稀疏存储**，仅记录你显式修改过的字段，未写字段自动继承最新默认值。
+LiteMem 使用单一 TOML 配置文件持久化 Core 与各适配器的配置，默认路径为 `~/.litemem/config.toml`（文件权限 `0600`，可通过 `LITEMEM_CONFIG_PATH` 覆盖）。配置采用**稀疏存储**，只记录你显式修改过的字段，未写字段自动继承最新默认值。
+
+### 你真正需要关心的配置（90% 用户只看这里）
+
+LiteMem 共有 50+ 项可调参数，但绝大多数都有合理默认值（且核心相似度阈值支持在线自动校准），**日常使用只需要关心下面这几项**：
+
+| 级别 | 配置项 | 什么时候需要改 | 默认值 / 建议 |
+| --- | --- | --- | --- |
+| **必配** | `embedding.*`（`base_url`、`model`、`api_key` / `api_key_env`、`query_instruction`） | **首次启动**配置向量检索；不想用 Embedding 时设 `embedding.enabled = false` 走纯 BM25 | 运行 `litemem config init` 交互式一键配好；本地免认证服务（如 Ollama）设 `api_key = ""` |
+| **按需** | `reminder.enabled` | 觉得回复前复核增加等待时间，想恢复即时流式输出时 | 默认 `true`；设为 `false` 关闭（DSH） |
+| **按需** | `recall.mode`（及可选 `recall.gate_model`） | 想降低每轮首步召回延迟或减少 LLM 调用时 | 默认 `"session_gate"`；可改 `"heuristic"`（零 LLM）或指定更快模型 |
+| **按需** | `workspace.read_only_dirs` | 想把某些实验/草稿目录设为默认记忆只读，避免污染长期记忆时 | 默认 `["~/.dsh/temp-workspaces"]` |
+| **按需** | `adapters.codex.consolidator.enabled` | **同时使用 DSH 和 Codex 共用同一个 Core**，避免两端重复跑自动整理时 | 默认 `true`；建议在其中一端设为 `false` |
+| **按需** | `server.port` / `storage.db_path` | 仅当 1940 端口冲突，或想把数据库存放到其他目录时 | 默认 `1940` / `~/.litemem/litemem.db` |
+
+> [!TIP]
+> **其余 50+ 项（检索 RRF/TopK、D2D 校准、Watcher/Extractor 步频与超时、Consolidator 护栏与冷却时间等）正常使用完全无需修改。** 需要深度调优时再查阅[完整配置参考](config-system.zh-CN.md)。
 
 优先级从高到低依次为：**CLI 参数 / 插件显式入参 > `LITEMEM_*` 环境变量 > `[adapters.dsh]` / `[adapters.codex]` 分端覆写 > 通用配置节 > 默认值**。所有既有 `LITEMEM_*` 环境变量保持 100% 向后兼容。
 
