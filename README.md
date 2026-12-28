@@ -134,7 +134,30 @@ Both DSH and Codex CLI can share the same local LiteMem service.
 
 ## Quickstart
 
-Requires **Node.js 26+**, `npm`, `git`, and an OpenAI-compatible embedding endpoint. The quickstart below uses local **Ollama** with `qwen3-embedding:0.6b` so hybrid retrieval (BM25 + dense vectors) works out of the box.
+Requires **Node.js 26+**, `npm`, `git`, and an OpenAI-compatible embedding endpoint.
+
+### Let your agent install it for you *(Recommended)*
+
+Copy and paste the prompt below to your AI agent (such as DSH or Codex CLI) to have it check your environment, configure `~/.litemem/config.toml`, start the service, and install the adapter:
+
+```text
+Please install and configure LiteMem from https://github.com/TideDra/LiteMem:
+1. Check my local environment first: Node.js 26+, npm, git, whether 127.0.0.1:1940 is free, and whether local Ollama or an OpenAI-compatible embedding endpoint is already available.
+2. Before making changes, briefly confirm two things with me:
+   - Which embedding setup to use (default recommendation: local Ollama with qwen3-embedding:0.6b, or my own OpenAI-compatible /v1 URL, model name, and API key env var so hybrid BM25 + vector retrieval is enabled);
+   - Which harness to connect (DSH with Web Manager, Codex CLI, or both).
+3. Configure `~/.litemem/config.toml` using `npx github:TideDra/LiteMem config init` / `config set`:
+   - For unauthenticated local servers such as Ollama, explicitly set `embedding.api_key` to `""`, and set `embedding.query_instruction` when using `qwen3-embedding`;
+   - For hosted APIs, prefer `embedding.api_key_env` referencing an environment variable and never print plaintext keys in chat or logs;
+   - Keep the service bound strictly to `127.0.0.1`.
+4. Start `npx github:TideDra/LiteMem serve` (ask my permission before installing any background daemon/service unit) and verify `/v1/health` and `/v1/embed` are healthy.
+5. Install the selected adapter and confirm `Embedding check passed` with the vector dimensions:
+   - DSH: `npx github:TideDra/LiteMem setup --with-manager`
+   - Codex CLI: `npx github:TideDra/LiteMem setup --harness codex` (if installing both DSH and Codex against the same Core, also run `npx github:TideDra/LiteMem config set adapters.codex.consolidator.enabled false` to avoid duplicate consolidation)
+6. Report back with the service status, embedding model and dimensions, backup file paths, and the final manual step I need to take (restart DSH, or review and trust the hooks myself in Codex `/hooks` — do not bypass or edit hook trust on my behalf).
+```
+
+> Prefer installing step by step? The manual quickstart below uses local **Ollama** with `qwen3-embedding:0.6b` so hybrid retrieval (BM25 + dense vectors) works out of the box.
 
 ### Start the memory service
 

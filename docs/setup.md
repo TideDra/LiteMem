@@ -1,6 +1,27 @@
 # Install a LiteMem adapter
 
-[简体中文](setup.zh-CN.md) · [Start the memory service](../README.md#start-the-memory-service) · [Unified Config](#unified-config-configtoml) · [Codex CLI](#codex-cli) · [DSH](#dsh)
+[简体中文](setup.zh-CN.md) · [Start the memory service](../README.md#start-the-memory-service) · [Agent-assisted install](#let-your-agent-install-litemem-for-you) · [Unified Config](#unified-config-configtoml) · [Codex CLI](#codex-cli) · [DSH](#dsh)
+
+## Let your agent install LiteMem for you
+
+If you already use an AI agent with shell access (such as DSH or Codex CLI), paste the prompt below and let it handle environment checks, `~/.litemem/config.toml` setup, service startup, and adapter installation:
+
+```text
+Please install and configure LiteMem from https://github.com/TideDra/LiteMem:
+1. Check my local environment first: Node.js 26+, npm, git, whether 127.0.0.1:1940 is free, and whether local Ollama or an OpenAI-compatible embedding endpoint is already available.
+2. Before making changes, briefly confirm two things with me:
+   - Which embedding setup to use (default recommendation: local Ollama with qwen3-embedding:0.6b, or my own OpenAI-compatible /v1 URL, model name, and API key env var so hybrid BM25 + vector retrieval is enabled);
+   - Which harness to connect (DSH with Web Manager, Codex CLI, or both).
+3. Configure `~/.litemem/config.toml` using `npx github:TideDra/LiteMem config init` / `config set`:
+   - For unauthenticated local servers such as Ollama, explicitly set `embedding.api_key` to `""`, and set `embedding.query_instruction` when using `qwen3-embedding`;
+   - For hosted APIs, prefer `embedding.api_key_env` referencing an environment variable and never print plaintext keys in chat or logs;
+   - Keep the service bound strictly to `127.0.0.1`.
+4. Start `npx github:TideDra/LiteMem serve` (ask my permission before installing any background daemon/service unit) and verify `/v1/health` and `/v1/embed` are healthy.
+5. Install the selected adapter and confirm `Embedding check passed` with the vector dimensions:
+   - DSH: `npx github:TideDra/LiteMem setup --with-manager`
+   - Codex CLI: `npx github:TideDra/LiteMem setup --harness codex` (if installing both DSH and Codex against the same Core, also run `npx github:TideDra/LiteMem config set adapters.codex.consolidator.enabled false` to avoid duplicate consolidation)
+6. Report back with the service status, embedding model and dimensions, backup file paths, and the final manual step I need to take (restart DSH, or review and trust the hooks myself in Codex `/hooks` — do not bypass or edit hook trust on my behalf).
+```
 
 ## Unified Config (`config.toml`)
 

@@ -1,6 +1,27 @@
 # 安装 LiteMem 适配器
 
-[English](setup.md) · [启动记忆服务](../README.zh-CN.md#启动记忆服务) · [统一配置](#统一配置-configtoml) · [Codex CLI](#codex-cli) · [DSH](#dsh)
+[English](setup.md) · [启动记忆服务](../README.zh-CN.md#启动记忆服务) · [让智能体代为安装](#让你的智能体帮你安装) · [统一配置](#统一配置-configtoml) · [Codex CLI](#codex-cli) · [DSH](#dsh)
+
+## 让你的智能体帮你安装
+
+如果你正在使用带终端工具的 AI Agent（例如 DSH 或 Codex CLI），可以直接把下面这段提示词发给它，让它完成检查、配置与安装：
+
+```text
+请帮我按 https://github.com/TideDra/LiteMem 的方式安装并配置 LiteMem：
+1. 先检查本机环境：Node.js 是否为 26+、npm 与 git 是否可用、127.0.0.1:1940 端口是否空闲，以及本机是否已安装 Ollama 或已有可用的 OpenAI 兼容 Embedding 服务。
+2. 开始安装前，先简短向我确认两件事：
+   - 我要使用的 Embedding 方案（默认推荐本机 Ollama + qwen3-embedding:0.6b，或提供我的 OpenAI 兼容 /v1 地址、模型名与密钥环境变量名，确保启用 BM25 + 向量混合检索）；
+   - 我要接入的 Harness（DSH + Web 管理器、Codex CLI，或两者都要）。
+3. 使用 `npx github:TideDra/LiteMem config init` / `config set` 写入 `~/.litemem/config.toml`：
+   - 若使用本机免认证服务（如 Ollama），请将 `embedding.api_key` 显式设为空字符串 `""`，使用 `qwen3-embedding` 时一并配置 `embedding.query_instruction`；
+   - 若使用云端 API，优先使用 `embedding.api_key_env` 引用环境变量，不要在对话或日志中打印明文密钥；
+   - 服务仅绑定 `127.0.0.1`。
+4. 启动 `npx github:TideDra/LiteMem serve`（如需配置开机常驻服务请先征得我同意），并验证 `/v1/health` 与 `/v1/embed` 正常就绪。
+5. 安装对应适配器并确认输出 `Embedding check passed` 与向量维度：
+   - DSH：`npx github:TideDra/LiteMem setup --with-manager`
+   - Codex CLI：`npx github:TideDra/LiteMem setup --harness codex`（若同时安装了 DSH 与 Codex，顺手执行 `npx github:TideDra/LiteMem config set adapters.codex.consolidator.enabled false` 避免两端重复整理）
+6. 完成后向我汇报：服务状态、Embedding 模型与维度、配置备份路径，以及我需要手动完成的最后一步（重启 DSH，或在 Codex `/hooks` 中亲自核对并信任钩子，切勿代我修改信任状态）。
+```
 
 ## 统一配置 (`config.toml`)
 
