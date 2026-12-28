@@ -2,15 +2,20 @@
   <img src="docs/litemem.svg" width="100%" alt="LiteMem — Simple, General, Precise">
 </p>
 
-<p align="center"><strong>Proactive memory for AI agents. The agent works. LiteMem watches, recalls, and learns.</strong></p>
+<h3 align="center">Your final Agent Memory System.</h3>
+
+<p align="center">
+  <strong>Install LiteMem, and assume your agent remembers everything</strong> — every past conversation, requirement, preference, hard-won lesson, and piece of knowledge.<br>
+  Powered by <strong>Proactive Dense Memory Recall</strong> over a dead-simple local hybrid search core.
+</p>
 
 <p align="center">
   <a href="README.zh-CN.md">简体中文</a> ·
-  <a href="#proactive-memory">Watcher</a> ·
-  <a href="#dsh-quickstart">DSH quickstart</a> ·
-  <a href="#codex-cli-quickstart">Codex CLI quickstart</a> ·
-  <a href="#how-recall-works">Retrieval</a> ·
-  <a href="docs/benchmark.md">Benchmark</a> ·
+  <a href="#why-sparse-memory-recall-is-not-enough">Why Dense Recall</a> ·
+  <a href="#simple-retrieval-smart-recall">Simple Core</a> ·
+  <a href="#main-agent-fork--parallel-shadow">Fork &amp; Shadow</a> ·
+  <a href="#the-full-agentic-memory-lifecycle">Full Lifecycle</a> ·
+  <a href="#quickstart">Quickstart</a> ·
   <a href="DESIGN.md">Architecture (中文)</a>
 </p>
 
@@ -18,55 +23,122 @@
   <a href="https://github.com/TideDra/LiteMem/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/TideDra/LiteMem/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-405777"></a>
   <img alt="Node.js 26+" src="https://img.shields.io/badge/Node.js-26%2B-267866">
+  <img alt="Local-First SQLite" src="https://img.shields.io/badge/storage-single--file%20SQLite-1d4e68">
 </p>
 
 > [!NOTE]
-> **LiteMem is experimental.** APIs, configuration, and memory management behavior may change between versions. Back up your memory database before upgrading.
+> **LiteMem is experimental.** APIs, configuration, and memory behavior may change between versions. Back up your memory database before upgrading.
 
-**Proactive memory needs access to the agent loop.** [DeepSeek Harness (DSH)](adapters/dsh/) integrates directly with that loop. The experimental [Codex CLI adapter](adapters/codex/) uses the official TUI, hooks and Prediction Forks on Unix. Both can share a LiteMem service.
+---
 
-## Proactive memory
+## Why Sparse Memory Recall Is Not Enough
 
-**The clue that unlocks a memory often arrives halfway through a task.** LiteMem runs a read-only Watcher alongside the agent. It follows tool results as the work unfolds and can bring a past lesson into the current turn, even when nobody asked it to search.
+Traditional agent memory is built on **Sparse Memory Recall**: run one RAG lookup when the user sends a prompt, stuff the top-k chunks into context, and hope for the best.
 
-You ask why CI is flaky. Halfway through the run, a test fails with `SQLITE_BUSY`. The Watcher brings back the fix from an earlier session.
+That worked for single-turn chatbots. **It breaks down on modern autonomous agents.**
+
+Today's agents routinely run **dozens to hundreds of autonomous tool calls** inside a single turn. The clue that actually unlocks a crucial memory — a flaky `SQLITE_BUSY` test error, a build flag pitfall, a forgotten release rule, a library quirk you solved last month — almost never appears in the user's opening sentence. It surfaces at **step 47**. By then, Sparse Memory Recall has already fired its one blind shot and gone silent. Its recall ceiling is fundamentally too low for long-horizon autonomy.
+
+**LiteMem replaces Sparse Recall with Proactive Dense Memory Recall.**
+
+A dedicated **sidecar memory agent** rides alongside your main agent through the entire execution loop. It continuously observes tool outputs, errors, and state transitions, proactively searches memory as new evidence arrives, and injects the exact recollection the main agent needs *before the next reasoning step* — without you ever saying *"remember this"* or *"check how we fixed this last time."*
+
+![Sparse Memory Recall vs. Proactive Dense Memory Recall](docs/images/sparse-vs-dense.svg)
+
+| | Traditional RAG (Sparse Recall) | LiteMem (Proactive Dense Recall) |
+| --- | --- | --- |
+| **When memory wakes up** | Once, at the user's prompt (Step 0) | Continuously across the entire turn: startup, prompt gate, mid-turn tool steps, and pre-reply check |
+| **What triggers recall** | Only words in the initial prompt | Live tool outputs, stack traces, errors, edited files, and unfolding sub-tasks |
+| **Where intelligence lives** | Heavy retrieval pipelines (graphs, multi-stage rerankers) guessing from 1 blind query | **Proactive Dense Memory Recall** by a context-aware sidecar agent over a simple hybrid index |
+| **Long-horizon ceiling** | Low — blind after Step 0 across 100+ tool calls | High — catches mid-flight clues and verifies constraints before replying |
+| **Token economics** | Re-stuffs noisy top-k chunks upfront | **Main Agent Fork** or **Parallel Shadow** keeps KV-cache reuse high and stays silent when nothing helps |
+| **Lifecycle coverage** | Store + one-shot query | Recall, pre-reply review, transcript search, incremental learning, self-consolidation, and Skill evolution |
+
+### See Dense Recall catch a clue at mid-turn
+
+You only ask *"Why is CI flaky?"* — nobody mentions SQLite. Halfway through the run, a test fails with `SQLITE_BUSY`. LiteMem's sidecar immediately spots the clue, pulls the fix from an earlier session, and injects it into the **same turn**:
 
 ![The Watcher recalls a fix after a tool reports SQLITE_BUSY](docs/images/watcher.gif)
 
 *Scripted demo using the DSH plugin components and synthetic data. [View a still frame](docs/images/turn.png).*
 
-The original request never mentioned SQLite. The tool failure gave the Watcher a reason to look again.
+---
 
-The [DSH adapter](adapters/dsh/runtime.ts) waits for the tool batch to finish, then lets the Watcher evaluate the new evidence in the background. Before a later model call in the same turn, the adapter can add the selected memory to context. It can also trigger incremental extraction before context compaction and when a session ends.
+## Simple Retrieval, Smart Recall
 
-| | How the sidecar helps |
+Most memory systems bet everything on complex retrieval plumbing — external vector databases, knowledge graphs, ontology extractors, and heavy rerankers — while still firing that machinery only once at Step 0.
+
+LiteMem bets the opposite way:
+
+- **Dead-simple retrieval core:** A single local SQLite file (`node:sqlite` + FTS5 BM25 + pre-L2-normalized in-memory `Float32Array` cosine scan fused via RRF `k=60`). Zero Docker containers, zero external services beyond an OpenAI-compatible embedding endpoint, and zero chat LLMs inside the core server.
+- **Precision & recall from Proactive Dense Memory Recall:** Instead of trying to make one blind query magical, LiteMem lets a context-aware sidecar memory agent watch what the main agent is actually doing, issue targeted queries when real evidence appears, fetch full multi-step Skills only when needed, and stay completely silent when no memory applies.
+
+| | What this architecture delivers |
 | --- | --- |
-| **Simple** | The agent keeps working while the Watcher searches in the background. You can skip the “remember this” and “look that up” prompts. |
-| **General** | The Watcher works from conversation and tool results across tasks. It can surface a personal preference, a project fact, a hard-won lesson, or a complete skill. |
-| **Precise** | The Watcher considers the immediate next step, skips material already shown, and can stay silent. Late results from a previous turn are discarded. |
+| **Simple** | One SQLite file, simple hybrid search, zero manual memory hygiene. The agent works; LiteMem watches, recalls, and learns in the background. |
+| **General** | No brittle domain-specific recall rules. The same loop surfaces personal preferences, project facts, verified fixes, past conversations, and multi-step Skills across any codebase. |
+| **Precise** | Every recall step sees the live trajectory, filters out noise before injection, skips already-shown memories, drops stale results from previous turns, and checks the final draft against recalled rules. |
 
-### How a fix becomes a skill
+---
+
+## Main Agent Fork & Parallel Shadow
+
+Running a memory agent frequently sounds expensive — unless you design it around **KV-cache economics** from day one. LiteMem supports two sidecar execution forms so dense recall stays fast and cost-controlled across models and providers without locking you into any single vendor:
+
+| Sidecar Form | How It Works | Why It Controls Token Overhead |
+| --- | --- | --- |
+| **Main Agent Fork** | Forks directly from the main agent's live request using a **byte-identical prefix** (`systemPrompt`, unified `tools[]`, conversation history, and reasoning effort). | Reuses the main agent's already-warm KV-cache instead of re-prefilling tens of thousands of tokens on every watch or extract call. |
+| **Parallel Shadow** | Maintains an independent, strictly **append-only Shadow Memory Agent** per session that receives compact deltas of main-agent progress and tool outcomes. | For models where branching a live thread degrades main-session cache reuse, Parallel Shadow protects the main agent's KV-cache while building its own warm cache independently. |
+
+In [DeepSeek Harness (DSH)](adapters/dsh/), `sidecarMode: "auto"` routes automatically based on cache behavior. In the experimental [Codex CLI adapter](adapters/codex/), background tasks run as temporary **Prediction Forks** over Codex's shared local App Server.
+
+---
+
+## The Full Agentic Memory Lifecycle
+
+LiteMem is built to cover **almost every responsibility an agentic memory system should own** — from instant recall to self-evolving procedural knowledge:
 
 ![How the DSH agent loop works with the Watcher and local memory](docs/images/architecture.svg)
 
-| Stage | What LiteMem does |
-| --- | --- |
-| **Start with context** | Bootstrap loads pinned preferences and a compact title index. Fast Recall checks each new user message for relevant memories. |
-| **Watch the work** | A tool error or a configurable step interval triggers the [Read Watcher](adapters/dsh/read-watcher.ts). A SQLite pre-check skips the model call when there are no unseen candidates. Selected memories can enter a later step of the same turn. |
-| **Review before sending (DSH)** | [Reminder](adapters/dsh/reminder.ts) checks the work and the pending reply against memories already in context. It releases the original reply or asks the agent to finish the work in the same turn. Each review adds a model call and a delay. You can [turn it off](docs/setup.md#review-before-sending). |
-| **Learn incrementally** | The [Write Extractor](adapters/dsh/write-extractor.ts) tracks new conversation since its last checkpoint. It looks for verified fixes and corrections, then creates or revises records under a writer lease. |
-| **Consolidate automatically** | The [Global Consolidator](adapters/dsh/consolidator.ts) checks elapsed time and write volume during session activity, then runs diagnostics when due. It can merge duplicates, retire stale facts, and protect pinned memories during cleanup. |
-| **Promote and refine skills** | Recurring experiences can become a structured skill with commands and verification steps. New findings can extend an existing skill. Search previews long skills, and the Watcher can fetch the full procedure when needed. |
+1. **Startup Bootstrap & Session Recall Gate**
+   Loads pinned preferences and a compact title map when a session begins. On every user prompt, hybrid candidates are screened (via DSH's synchronous LLM **Session Recall Gate** or fast heuristic recall) so surface keyword coincidences never pollute your context.
+2. **Mid-Turn Read Watcher (Proactive Dense Recall)**
+   Triggers on tool errors or configurable step intervals throughout long autonomous loops. A zero-LLM SQLite pre-check (`POST /v1/watch-candidates`) short-circuits immediately when there are no unseen candidates. Relevant memories enter a later step of the **same turn**.
+3. **Pre-Reply Reminder *(DSH)***
+   When memories are active in the conversation, [Reminder](adapters/dsh/reminder.ts) buffers the final reply before displaying it, forks the latest request, and verifies both the agent's actions and draft against recalled rules. Clean replies pass through unchanged; missed constraints send a short nudge so the agent finishes the work in the same turn. *(Configurable; can be [turned off](docs/setup.md#review-before-sending).)*
+4. **Full Past-Conversation Search (`session_search`)**
+   Not every detail from an earlier chat gets distilled into a memory card. Built-in hybrid BM25 + semantic transcript search lets the agent search and scroll past local sessions on demand — so nothing you discussed before is truly lost.
+5. **Incremental Learning (Write Extractor)**
+   Checkpointed background extraction tracks only new conversation since the last boundary, captures verified root causes, durable preferences, and user corrections, and writes safely under serialized **Writer Leases**, **optimistic-lock CAS**, and **Conflict Guard** similarity checks.
+6. **Automatic Consolidation & Skill Evolution (Global Consolidator)**
+   Periodically runs zero-LLM `doctor` diagnostics paired with **online-calibrated similarity thresholds** to merge near-duplicates, retire cold stale facts (while strictly protecting pinned memories), and **promote recurring experiences into structured Skills** with commands and verification checklists. Long skills appear as compact summaries in search and expand on demand via `memory_get`.
+7. **Transparent Control, Auditability & Recovery**
+   Soft deletion with full revision snapshots, one-command lossless `restore`, per-session **Read-only / Read-write** toggling in DSH Web (temporary workspaces default to read-only so throwaway runs never pollute long-term memory), and a built-in **Web Memory & Skill Manager**.
 
-In the CI example, the first memory might be a single warning about shared files. Later fixes could turn it into a reusable **parallel test setup** skill covering worker IDs, database creation, teardown, and a check for isolation.
+### Harness Support
 
-## Start the memory service
+**Proactive Dense Memory Recall requires hooking into the agent's execution loop.** Registering MCP tools alone only gives the model passive tools — it cannot watch mid-turn tool results or inject memories between reasoning steps.
 
-Both quickstarts use Node.js 26+, npm, Git, and a local Ollama instance with `qwen3-embedding:0.6b`. Start the service once and leave it running.
+| Capability | [DeepSeek Harness (DSH)](adapters/dsh/) *(Native)* | [Codex CLI](adapters/codex/) *(Experimental, Unix)* | Core HTTP / MCP |
+| --- | :---: | :---: | :---: |
+| Bootstrap + prompt recall | Session Recall Gate + Bootstrap | Fast Recall + Bootstrap | API / tools |
+| Mid-turn Proactive Read Watcher | Fork + Parallel Shadow (`auto`) | Prediction Forks | — |
+| Pre-reply Reminder | Built-in (`enableReminder`) | — | — |
+| Incremental Write Extractor & Auto-Consolidator | Built-in | Prediction Forks | API / tools |
+| Past-conversation `session_search` | Hybrid BM25 + semantic | Local thread cache | — |
+| Web Memory & Skill Manager + Read-only toggle | Built-in (`--with-manager`) | — | CLI (`doctor`, `list`, `restore`) |
 
-BM25 matches identifiers like `SQLITE_BUSY`. Embeddings can connect “workers competing for the same data” with “give each test worker its own database.” LiteMem combines both rankings.
+Both DSH and Codex CLI can share the same local LiteMem service.
 
-The empty key keeps LiteMem from forwarding an inherited `OPENAI_API_KEY` to the local service.
+---
+
+## Quickstart
+
+Requires **Node.js 26+**, `npm`, `git`, and an OpenAI-compatible embedding endpoint. The quickstart below uses local **Ollama** with `qwen3-embedding:0.6b` so hybrid retrieval (BM25 + dense vectors) works out of the box.
+
+### Start the memory service
+
+Start the service once and leave it running. BM25 matches exact identifiers like `SQLITE_BUSY`; embeddings connect *"workers competing for the same data"* with *"give each test worker its own database."* LiteMem fuses both with Reciprocal Rank Fusion (RRF).
 
 ```sh
 ollama pull qwen3-embedding:0.6b
@@ -77,61 +149,61 @@ export LITEMEM_EMBEDDING_QUERY_INSTRUCTION='Given a web search query, retrieve r
 npx github:TideDra/LiteMem serve
 ```
 
+*Setting `LITEMEM_EMBEDDING_API_KEY=''` prevents LiteMem from forwarding an inherited `OPENAI_API_KEY` to your local Ollama server.*
+
 > [!IMPORTANT]
-> Keep the service on loopback. The HTTP API has no built-in authentication. Anyone with access can read and change memories. Scopes guide retrieval and provide no access control. The embedding service can receive memories, queries and redacted history excerpts.
+> Keep the service bound to loopback (`127.0.0.1`). The HTTP API has no built-in authentication — anyone who can reach the port can read and modify memories. Scopes guide retrieval and do not enforce access control. The embedding endpoint receives memory text, search queries, and redacted history excerpts.
 
-## Codex CLI quickstart
+### Connect your agent harness
 
-Use the official Codex CLI **0.180.0** on Unix with a working model configuration. [Start the memory service](#start-the-memory-service), then install the adapter in a second terminal.
+#### Option A — DeepSeek Harness (DSH) *(First-Class Native Integration)*
 
-```sh
-npx github:TideDra/LiteMem setup --harness codex
-```
-
-Open `codex`, review the LiteMem commands in `/hooks` and trust them if they match your installation. Start a new session in your project. **The everyday command stays the same.**
-
-```sh
-codex
-```
-
-On a normal interactive session, the `SessionStart` hook starts or reuses a local LiteMem worker. The worker connects to Codex’s shared App Server and uses temporary Prediction Forks for the Watcher, extraction and automatic consolidation. Your model configuration stays unchanged. Forks inherit the parent’s permissions and consume additional tokens.
-
-If the shared App Server cannot confirm the active thread, LiteMem falls back to startup context, prompt recall and explicit reads. A short turn may end before the Watcher can deliver a memory. See [supported sessions, tool restrictions and uninstall instructions](docs/setup.md#codex-cli).
-
-## DSH quickstart
-
-Configure a chat model in DSH and start DSH Web once to create its profile. [Start the memory service](#start-the-memory-service) and install the adapter and web manager in another terminal.
+Configure a chat model in DSH and start DSH Web once to initialize its profile. With the memory service running, install the proactive memory adapter and Web Manager in a second terminal:
 
 ```sh
 npx github:TideDra/LiteMem setup --with-manager
 ```
 
-Setup backs up the profile before editing it and sends a test query to the running service. Look for `Embedding check passed` and the vector dimension, then restart DSH. If you use another embedding service, adjust the model, URL, key, and query instruction. See [custom profiles, checks, and rollback](docs/setup.md).
+Setup backs up your DSH profile before editing it and runs a live embedding check against the running service. Confirm `Embedding check passed` and the vector dimension, then restart DSH. See [custom profiles, Reminder settings, and rollback](docs/setup.md#dsh).
 
-**Inspect memory activity in DSH Web**
-
-Tell the agent a lasting preference, such as “When fixing a bug, add a regression test,” and ask it to remember. Once you see the write in the turn’s memory activity, open a new session in the same project and work on a related issue. Expand memory activity to see what was recalled.
+**Try it in DSH Web:** Tell your agent a lasting rule (for example, *"When fixing a bug, always add a regression test"*) and ask it to remember. Once you see the write in the turn's memory activity, open a fresh session in the same repository and work on a related bug — expand memory activity to watch LiteMem recall and enforce it automatically.
 
 <details>
-<summary>View turn activity and skill revision history (synthetic data)</summary>
+<summary><strong>View DSH turn memory activity &amp; Web Skill Manager (synthetic data)</strong></summary>
 
 ![Memory reads and writes in a DSH turn](docs/images/turn.png)
 ![Memory and Skill Manager in DSH](docs/images/manager.png)
 
 </details>
 
-The sidecar uses model calls through DSH and may send conversation and tool context to its configured provider.
+#### Option B — Codex CLI *(Experimental, Unix)*
 
-## How recall works
+Targets the official **Codex CLI 0.180.0** interactive TUI on Unix with your existing login and model configuration. With the memory service running, install the adapter in a second terminal:
 
-**Ranking.** SQLite FTS5 ranks keyword matches with BM25. With embeddings enabled, LiteMem also scans cached vectors for cosine similarity. Reciprocal rank fusion combines the two rankings. If the embedding endpoint is unavailable, keyword search still works. The core needs no chat model.
+```sh
+npx github:TideDra/LiteMem setup --harness codex
+```
 
-**Project boundaries.** Use `global` for shared defaults and `repo:<canonical-absolute-path>` for project knowledge. By default, repo searches exclude other projects' preferences. Facts, experiences, and skills can travel across projects, with stricter checks for automatic recall. Set `include_other_scopes: false` on a repo **search** to restrict it to that project and global memory.
+Open `codex`, review the LiteMem commands in `/hooks`, and trust them if they match your installation. Then start a fresh session in your project — **your daily command stays unchanged:**
+
+```sh
+codex
+```
+
+On interactive sessions backed by Codex's shared local App Server, `SessionStart` launches or reuses a local LiteMem worker that runs the Watcher, incremental extractor, and consolidator via temporary **Prediction Forks**. If the shared App Server cannot verify the active thread, LiteMem gracefully falls back to Bootstrap, prompt recall, and explicit reads. See [supported sessions, hook permissions, and uninstall](docs/setup.md#codex-cli).
+
+---
+
+## Retrieval, Scopes & Recovery
+
+**Simple hybrid ranking.** SQLite FTS5 ranks tokenized identifiers (preserving exact symbols while splitting `camelCase`, `snake_case`, `kebab-case`, and CJK 2-grams) with BM25. With embeddings enabled, LiteMem scans pre-normalized in-memory `Float32Array` vectors for exact cosine similarity and fuses both rankings via RRF (`k=60`). If the embedding endpoint goes offline, keyword search continues working seamlessly.
+
+**Project boundaries.** Shared defaults live in `global`; repository knowledge lives in `repo:<canonical-absolute-path>` (git worktrees share their main repository's scope automatically). Repo queries strictly isolate other repositories' `preference` records while allowing `experience`, `fact`, and `skill` memories to transfer across projects under stricter relevance checks (pass `include_other_scopes: false` on a repo search to stay strictly within `global` + current repo).
 
 <details>
-<summary><strong>Index existing memories</strong></summary>
+<summary><strong>Reindex vectors after changing embedding models</strong></summary>
 
-If existing memories lack vectors or you changed embedding models, stop the server and run the commands below with the same environment and database path. The default database is `~/.litemem/litemem.db`. Override it with `LITEMEM_DB_PATH`. See [configuration](src/config.ts).
+Stop the server and run `reindex` with the same environment variables and database path (default `~/.litemem/litemem.db`, override via `LITEMEM_DB_PATH`; see [configuration](src/config.ts)):
 
 ```sh
 npx github:TideDra/LiteMem reindex
@@ -140,9 +212,7 @@ npx github:TideDra/LiteMem serve
 
 </details>
 
-## Inspect and recover
-
-Use the same database path as your server. Replace `MEMORY_ID` with an ID from the listing.
+**Inspect, diagnose, and recover.** Deletion is always soft, superseded memories keep full snapshots, and every edit is auditable (`GET /v1/revisions?memory_id=MEMORY_ID` while the server is running):
 
 ```sh
 npx github:TideDra/LiteMem doctor
@@ -150,15 +220,11 @@ npx github:TideDra/LiteMem list --status deleted
 npx github:TideDra/LiteMem restore MEMORY_ID --reason "Removed by mistake"
 ```
 
-Deletion is soft. You can also restore superseded records. With the server running, inspect one record's history at `GET /v1/revisions?memory_id=MEMORY_ID`.
-
-## Evaluation
-
-In one 36-task MemoryBench comparison, DSH passed **35 tasks with LiteMem** and **32 without memory**. All three extra passes came from one billing suite. Summed agent time rose by 10.1%, and sidecar token accounting was incomplete. [See the historical results, per-task data, and limitations](docs/benchmark.md).
+---
 
 ## Development
 
-For a new harness adapter, see the [DSH runtime hooks](adapters/dsh/runtime.ts), [Codex event handling](adapters/codex/runtime.ts) and [core API guide](docs/core.md). Registering MCP tools alone cannot observe the agent loop or inject memories between reasoning steps.
+Building an adapter for another agent harness? Start with the [DSH runtime hooks](adapters/dsh/runtime.ts), [Codex event handling](adapters/codex/runtime.ts), and the [Core HTTP & MCP API guide](docs/core.md).
 
 ```sh
 npm ci
@@ -166,6 +232,6 @@ npm run typecheck
 npm test
 ```
 
-Explore the [retrieval logic](src/store.ts), [HTTP routes](src/server.ts), and [core tests](test/), or read the [design notes in Chinese](DESIGN.md).
+Explore [hybrid retrieval](src/store.ts), [HTTP routes](src/server.ts), [core tests](test/), or the full [architecture design notes (中文)](DESIGN.md).
 
-[Contributing](CONTRIBUTING.md) · [Security and privacy](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
+[Contributing](CONTRIBUTING.md) · [Security & Privacy](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)
