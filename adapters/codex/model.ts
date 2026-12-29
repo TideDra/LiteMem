@@ -5,7 +5,7 @@ import { evaluateToolAccess } from "../dsh/tools.ts";
 import { CodexRpc } from "./rpc.ts";
 
 export interface ModelTask {
-  role: "watch" | "extract" | "consolidate";
+  role: "watch" | "extract" | "consolidate" | "recall_gate";
   sessionId: string;
   cwd: string;
   model?: string;
@@ -219,6 +219,10 @@ export class CodexModel {
         execute: async (name, args, callId) => {
           signal.throwIfAborted();
           if (finished || !callId || calls.has(callId)) throw new Error("Invalid or repeated fork tool call");
+          if (task.role === "recall_gate") {
+            exhausted();
+            throw new Error("LiteMem Recall Gate is strictly read-only and single-shot; no tools are permitted.");
+          }
           const role = task.role === "watch" ? "fork_read_watcher" : "fork_write_extractor";
           const access = evaluateToolAccess(role, name);
           if (!access.allowed) throw new Error(access.reason);

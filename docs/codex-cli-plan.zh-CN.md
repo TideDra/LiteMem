@@ -2,12 +2,12 @@
 
 2026-12-23 · 实验实现，使用官方原版 [Codex CLI 0.180.0](https://github.com/openai/codex/releases/tag/rust-v0.180.0)。参见[安装、权限与卸载](setup.zh-CN.md#codex-cli)。
 
-**安装一次，以后直接运行 `codex`。** 启动 LiteMem 记忆服务后，执行 `npx github:TideDra/LiteMem setup --harness codex`，在官方 `/hooks` 中核对并信任安装的命令，再新开交互会话。无需修改模型配置。Codex 只用临时 Prediction Fork 执行 Watcher、增量提取和自动整理。Fork 继承父线程的工具和权限，详见[分支权限实验](#分支权限实验)。
+**安装一次，以后直接运行 `codex`。** 启动 LiteMem 记忆服务后，执行 `npx github:TideDra/LiteMem setup --harness codex`，在官方 `/hooks` 中核对并信任安装的命令，再新开交互会话。无需修改模型配置。Codex 只用临时 Prediction Fork 执行轮初 Session Recall Gate、轮内 Watcher、增量提取和自动整理。Fork 继承父线程的工具和权限，详见[分支权限实验](#分支权限实验)。
 
 | 运行条件 | 可用能力 |
 | --- | --- |
-| 默认交互式 `codex`，本机共享 App Server 中的父线程已核实 | 启动上下文、快速召回、主动读取、轮内 Watcher、允许写入时的显式与自动提取、自动整理。 |
-| 无法连接共享服务，或其中没有当前父线程 | 回退到只读能力。已加载的钩子可提供启动上下文和快速召回，MCP 允许主动读取。不会创建 Fork 或写入长期记忆。 |
+| 默认交互式 `codex`，本机共享 App Server 中的父线程已核实 | 启动上下文、轮初 Session Recall Gate（默认，可切 `heuristic` 或 `off`）、主动读取、轮内 Watcher、允许写入时的显式与自动提取、自动整理（含向 Core 回传 D2D 在线校准反馈）。 |
+| 无法连接共享服务，或其中没有当前父线程 | 回退到只读能力。已加载的钩子可提供启动上下文和启发式快速召回（`/v1/recall`），MCP 允许主动读取。不会创建 Fork 或写入长期记忆。 |
 
 `codex exec` 是非交互入口。`--no-daemon` 使用内嵌服务，`codex --profile NAME` 和部分启动参数也可能使 TUI 使用内嵌服务。即便另一终端有守护进程，仍需核对当前父线程。LiteMem 安装选项 `--profile PATH` 指定的是安装目录，后续应使用对应的 `CODEX_HOME`。
 
@@ -65,7 +65,7 @@ flowchart LR
 | 时机 | Codex 侧处理 |
 | --- | --- |
 | 启动、恢复、清空、分支、压缩成功 | `SessionStart` 按 `source` 处理。检查当前窗口已有内容，补充 `/v1/bootstrap` 的置顶偏好和标题索引。恢复要重建已展示集合，分支从继承边界开始，历史不重复提取。 |
-| 真实用户输入 | `UserPromptSubmit` 调用 `/v1/recall`。复用 BM25、向量、RRF 和跨项目门槛。排除已展示的全文和 Skill 摘要。注入、工具消息、子代理消息不计用户轮。 |
+| 真实用户输入 | `UserPromptSubmit` 按 `recall.mode` 处理：默认 `session_gate` 在接入共享 App Server 时先查 `/v1/search` 候选（空候选零 LLM 调用直接短路），再发起单次只读 `role="recall_gate"` Prediction Fork（`maxRounds=1`、禁止任何工具、静态角色说明、严格 JSON + 候选白名单 + `recall.limit` 上限、即发即忘上报 `/v1/usage-hits`、超时/出错/异常输出 fail-closed 且支持动态 Hook 超时与端到端 `AbortSignal` 取消）；`heuristic` 或无共享套接字时走 Core 零 LLM `/v1/recall`；`off` 跳过轮初召回。排除已展示全文和 Skill 摘要。注入、工具消息、子代理消息不计用户轮。 |
 | 读取长 Skill | 快速召回先发摘要，`memory_get` 拉取原文。Watcher 仅排除已有全文的 ID，可将摘要升级为全文。保留事实和经验的时效提醒。 |
 | 工具和模型请求 | `PreToolUse` 登记调用，`PostToolUse` 返回可见结果。有未配对的调用或待核实的 Shell 退出状态时，`PreModelRequest` 只通知工作进程在后台按需回查。该钩子不能注入正文，重复查询不得重复计步。 |
 | 结束和中断 | 其他 Hook 可能要求继续，因此 `Stop` 只是停止尝试。收到停止信号或线程转为空闲时，用 `thread/turns/list` 核对轮次 ID，确认完成、失败或中断后才按该状态收尾。中断取消 Watcher，保留已提交写入。会话卸载另走 `SessionEnd`。 |
@@ -79,6 +79,7 @@ flowchart LR
 | 普通主线程 | `memory_search`、`memory_get`、可选 `session_search`、`trigger_memory_update`。显式触发返回真实执行结果和 ID，不附正文。 |
 | 子代理 | 仅主动读取。无自动生命周期、提取、整理或显式触发。 |
 | 只读临时工作区 | 保留自动读和主动读，不启动任何写入或整理任务。 |
+| Recall Gate | 严格只读且单次输出（`maxRounds=1`），禁止调用任何工具（含记忆工具与宿主工具），仅通过静态 `UserPromptSubmit` 角色说明返回严格 JSON。 |
 | Watcher | 只允许 `memory_search` 和 `memory_get`。 |
 | Extractor、Consolidator | 只允许 `memory_search`、`memory_get` 及记忆增改删，另执行各自的租约、版本和保护规则。没有宿主工具、历史检索或递归触发。 |
 
@@ -189,8 +190,8 @@ sequenceDiagram
 
 - 沿用 [增量提取器](../adapters/dsh/write-extractor.ts) 的提示词、同一会话串行合并、长消息分片、独占 Writer Lease、心跳与提交前检查。修订和删除带 `expected_updated_at`，冲突按最新内容合并。失租立即停写。仅在确认成功后推进实际覆盖范围，保留已提交修改 ID。崩溃恢复依赖重新查重，未提供跨进程恰好一次提交保证。待办只保存必要的脱敏增量，成功后及时清理。
 - 对用户明确、无条件的强约束才置顶。保留经验证的重大单次修复、架构决定和独立操作经验，支持 `replaces` 合并及 Skill 升格。修改已有 Skill 前先读取全文，遵守仓库脚本和全局持久资产路径规则。
-- [全局整理](../adapters/dsh/consolidator.ts#L533-L615) 沿用活动触发检查。默认距上次整理满 24 小时且累计至少 20 次成功写入，或距上次体检满 7 天。先 Doctor，无工作则不调模型。自动整理保留置顶保护、删除白名单、先读 Skill、限额和冷却机制。
-- [Codex 工作进程](../adapters/codex/worker.ts)在同一配置目录内复用一个整理器，按 Core 地址保存计数。DSH 有独立的调度状态。两者共用 Core 时可在其中一端设置 `LITEMEM_AUTO_CONSOLIDATION=false`，避免重复检查。
+- [全局整理](../adapters/dsh/consolidator.ts#L533-L615) 沿用活动触发检查。默认距上次整理满 24 小时且累计至少 20 次成功写入，或距上次体检满 7 天。先 Doctor，无工作则不调模型。自动整理保留置顶保护、删除白名单、先读 Skill、限额和冷却机制，并在每次整理完成后自动将合并/跳过结果回传 Core 的 `POST /v1/calibration/d2d-feedback` 参与在线 D2D 阈值校准。
+- [Codex 工作进程](../adapters/codex/worker.ts)在同一配置目录内复用一个整理器，默认按 Core 地址保存在隔离路径 `$CODEX_HOME/litemem/state/<hash>/consolidator.json`（不继承通用 `[consolidator].state_path`，仅响应 `[adapters.codex.consolidator].state_path` 或 `LITEMEM_CONSOLIDATOR_STATE_PATH` 显式覆写）。DSH 有独立的调度状态；两者共用 Core 时可在 `~/.litemem/config.toml` 中设置 `[adapters.codex.consolidator]` `enabled = false`（或 `LITEMEM_AUTO_CONSOLIDATION=false`），避免重复检查。
 
 ### 5. 会话检索
 
@@ -200,8 +201,10 @@ sequenceDiagram
 
 ## 与 DSH 的差异
 
+- **不包含回复前复核（Reminder）**：Reminder（`reminder.*`）仅在 DSH 中提供，Codex 不暂扣或复核主模型草稿回复。
+- **旁路模型与 Recall Gate 路由固定复用当前 Codex 会话模型**：Codex 没有启用 Parallel Shadow 或 `thread/sample` 备用路径，`sidecar.mode = "parallel_shadow"`、`sidecar.shadow_*` 以及 `recall.gate_provider` / `recall.gate_model` / `recall.gate_reasoning_effort` 均仅在 DSH 生效。Codex 的 Recall Gate、Watcher、Extractor 与 Consolidator 统一以临时 Prediction Fork 运行在当前父线程模型上（无共享 App Server 时 Recall Gate 自动回退到 Core 零 LLM 启发式 `/v1/recall`）。
 - 原版 Hook 没有覆盖所有工具，也没有提供包含完整并行调用列表的批次结束事件。只能等待收到的在途调用配齐。工作进程通过后续同步工具 Hook 投递，错过最后一次机会后不会追加推理。
-- Codex 没有启用 Shadow 或 `thread/sample` 备用路径。分支需要仍在运行的父线程，且会产生额外的模型请求。超时、进程强制退出或上游协议变化都可能中断提取。
+- 分支需要仍在运行的父线程，且会产生额外的模型请求。超时、进程强制退出或上游协议变化都可能中断后台任务。
 
 ## 本地验证
 

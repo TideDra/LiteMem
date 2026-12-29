@@ -566,7 +566,7 @@ const FIELD_LIST: readonly ConfigFieldDescriptor[] = [
     kind: "string",
     envVar: "LITEMEM_RECALL_GATE_PROVIDER",
     hotReloadCore: false,
-    restartTargets: ["dsh", "codex"],
+    restartTargets: ["dsh"],
     adapterOverridable: true,
   },
   {
@@ -574,7 +574,7 @@ const FIELD_LIST: readonly ConfigFieldDescriptor[] = [
     kind: "string",
     envVar: "LITEMEM_RECALL_GATE_MODEL",
     hotReloadCore: false,
-    restartTargets: ["dsh", "codex"],
+    restartTargets: ["dsh"],
     adapterOverridable: true,
   },
   {
@@ -582,7 +582,7 @@ const FIELD_LIST: readonly ConfigFieldDescriptor[] = [
     kind: "string",
     envVar: "LITEMEM_RECALL_GATE_REASONING_EFFORT",
     hotReloadCore: false,
-    restartTargets: ["dsh", "codex"],
+    restartTargets: ["dsh"],
     adapterOverridable: true,
   },
 
@@ -1175,7 +1175,7 @@ const FIELD_LIST: readonly ConfigFieldDescriptor[] = [
     path: "client.skip_subagent_sessions",
     kind: "boolean",
     hotReloadCore: false,
-    restartTargets: ["dsh", "codex"],
+    restartTargets: ["dsh"],
     adapterOverridable: true,
   },
   {
@@ -1241,7 +1241,7 @@ function buildRootSchemaTree(): Map<string, SchemaTreeNode> {
         ...desc,
         path: `adapters.${adapter}.${desc.path}`,
         hotReloadCore: false,
-        restartTargets: [adapter],
+        restartTargets: desc.restartTargets.includes(adapter) ? [adapter] : [],
       });
     }
   }
@@ -1267,7 +1267,7 @@ export function getConfigFieldDescriptor(dotPath: string): ConfigFieldDescriptor
     ...base,
     path: dotPath,
     hotReloadCore: false,
-    restartTargets: [adapter],
+    restartTargets: base.restartTargets.includes(adapter) ? [adapter] : [],
   };
 }
 

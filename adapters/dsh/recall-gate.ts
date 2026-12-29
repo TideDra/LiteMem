@@ -38,7 +38,8 @@ const MAX_SHADOW_TRANSIENT_DELTA_TOOL_CHARS = 4096;
 const MAX_STATELESS_TAIL_MESSAGES = 6;
 const MAX_STATELESS_TAIL_TOTAL_CHARS = 2400;
 const MAX_STATELESS_SINGLE_MSG_CHARS = 500;
-const MAX_STATELESS_PROMPT_CHARS = 2000;
+export const MAX_RECALL_GATE_PROMPT_CHARS = 2000;
+const MAX_STATELESS_PROMPT_CHARS = MAX_RECALL_GATE_PROMPT_CHARS;
 
 export type RecallGateExecutionPath = "shadow_branch" | "fork_branch" | "stateless";
 
@@ -108,7 +109,7 @@ export interface RecallGateResult {
   readonly error?: string;
 }
 
-const RECALL_GATE_SYSTEM_INSTRUCTION = [
+export const RECALL_GATE_SYSTEM_INSTRUCTION = [
   "You are LiteMem Session Recall Gate, a fast read-only relevance filter running immediately before the assistant answers the user's latest message.",
   "Your ONLY job is to decide which of the provided candidate personal memories (if any) are genuinely relevant and practically useful for handling the user's current request right now.",
   "Strict rules:",
@@ -118,7 +119,7 @@ const RECALL_GATE_SYSTEM_INSTRUCTION = [
   "- Output ONLY one strict JSON object: {\"selected_ids\": [\"id1\", ...]} (or {\"selected_ids\": []}), with NO markdown commentary or extra prose.",
 ].join("\n");
 
-function boundExcerpt(text: string, maxChars: number): string {
+export function boundRecallGateExcerpt(text: string, maxChars: number): string {
   const normalized = text.replace(/\r\n/gu, "\n").trim();
   if (normalized.length <= maxChars) return normalized;
   if (maxChars <= 3) return normalized.slice(0, Math.max(0, maxChars));
@@ -128,6 +129,10 @@ function boundExcerpt(text: string, maxChars: number): string {
   const cut = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf(" "));
   const end = cut >= minCut ? cut : budget;
   return `${normalized.slice(0, end).trimEnd()}...`;
+}
+
+function boundExcerpt(text: string, maxChars: number): string {
+  return boundRecallGateExcerpt(text, maxChars);
 }
 
 function boundCandidateSections(sections: readonly string[]): string[] {

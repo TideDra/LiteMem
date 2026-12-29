@@ -63,7 +63,7 @@ export async function listen(runtime: CodexRuntime, observer: CodexObserver, tou
       const body = row(JSON.parse(Buffer.concat(chunks).toString("utf8")));
       const result =
         req.url === "/hook"
-          ? await observer.hook(body)
+          ? await observer.hook(body, controller.signal)
           : await runtime.tool(
               row(body.params),
               controller.signal,

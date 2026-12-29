@@ -34,8 +34,8 @@ LiteMem 共有 50+ 项可调参数，但绝大多数都有合理默认值（且�
 | 级别 | 配置项 | 什么时候需要改 | 默认值 / 建议 |
 | --- | --- | --- | --- |
 | **必配** | `embedding.*`（`base_url`、`model`、`api_key` / `api_key_env`、`query_instruction`） | **首次启动**配置向量检索；不想用 Embedding 时设 `embedding.enabled = false` 走纯 BM25 | 运行 `litemem config init` 交互式一键配好；本地免认证服务（如 Ollama）设 `api_key = ""` |
-| **按需** | `reminder.enabled` | 希望在回复发送前对照已召回记忆做一次防遗漏复核时（会增加一次模型调用与短暂等待） | 默认 `false`；设为 `true` 开启（DSH） |
-| **按需** | `recall.mode`（及可选 `recall.gate_model`） | 想降低每轮首步召回延迟或减少 LLM 调用时 | 默认 `"session_gate"`；可改 `"heuristic"`（零 LLM）或指定更快模型 |
+| **按需** | `reminder.enabled` | 希望在回复发送前对照已召回记忆做一次防遗漏复核时（仅 DSH；会增加一次模型调用与短暂等待） | 默认 `false`；设为 `true` 开启（仅 DSH） |
+| **按需** | `recall.mode`（及可选 `recall.gate_model`） | 想降低每轮首步召回延迟或减少 LLM 调用时（`gate_provider`/`gate_model`/`gate_reasoning_effort` 仅 DSH 生效） | 默认 `"session_gate"`；可改 `"heuristic"`（零 LLM）或在 DSH 指定更快模型 |
 | **按需** | `workspace.read_only_dirs` | 想把某些实验/草稿目录设为默认记忆只读，避免污染长期记忆时 | 默认 `["~/.dsh/temp-workspaces"]` |
 | **按需** | `adapters.codex.consolidator.enabled` | **同时使用 DSH 和 Codex 共用同一个 Core**，避免两端重复跑自动整理时 | 默认 `true`；建议在其中一端设为 `false` |
 | **按需** | `server.port` / `storage.db_path` | 仅当 1940 端口冲突，或想把数据库存放到其他目录时 | 默认 `1940` / `~/.litemem/litemem.db` |
@@ -107,7 +107,7 @@ enabled = false
 
 受信任的 `SessionStart` 钩子按需启动 LiteMem 本机工作进程。同一 Codex 配置目录的会话默认共享该进程。异常退出后，后续会话钩子可重新拉起它。没有仍在跟踪的线程和待处理任务时，工作进程默认空闲一小时后自动退出。可以通过 `LITEMEM_CODEX_IDLE_MS` 调整空闲退出时间，单位为毫秒。官方 App Server 断开或卸载适配器时，工作进程也会退出。请保持记忆服务独立运行。工作进程负责 Codex 会话和模型任务，`serve` 负责存储和检索。
 
-默认交互命令 `codex` 可以使用官方本机 App Server 守护进程。工作进程会核对当前父线程是否已经在该服务中加载。无法确认父线程时，LiteMem 保留启动上下文、快速召回和主动读取。Watcher、`trigger_memory_update`、自动提取和整理都需要已确认的父线程。
+默认交互命令 `codex` 可以使用官方本机 App Server 守护进程。工作进程会核对当前父线程是否已经在该服务中加载。接入已核实的父线程后，轮初 `UserPromptSubmit` 默认通过单次只读 **Session Recall Gate** Prediction Fork（0 工具、严格 JSON + 候选白名单、fail-closed）筛选相关记忆（也可在 `config.toml` 中设为 `recall.mode = "heuristic"` 或 `"off"`）；无法确认父线程时，LiteMem 自动保留启动上下文、零 LLM 启发式召回（`/v1/recall`）和主动读取。Session Recall Gate、Watcher、`trigger_memory_update`、自动提取和整理都需要已确认的父线程。回复前复核（Reminder）仅在 DSH 中提供，不在 Codex 中运行。
 
 - `codex exec` 是非交互模式。`codex --no-daemon` 使用内嵌服务。指定 Codex 命名配置（`codex --profile NAME`）或某些临时启动参数也可能使用内嵌服务。即使另一终端已有守护进程，这些模式也不能保证可用 Fork。
 - LiteMem 的 `setup --harness codex --profile PATH` 用于指定安装目录。日常使用时请将 `CODEX_HOME` 设为该目录。Codex 自身的 `--profile NAME` 用于选择命名配置。
@@ -117,10 +117,10 @@ enabled = false
 ### Codex 的配置和数据
 
 - 安装器向 `hooks.json` 添加命令钩子，向 `config.toml` 添加专用的 stdio MCP 服务 `litemem`。运行文件按版本保存到 `$CODEX_HOME/litemem/runtime/`，安装记录存入 `litemem/install.json`，修改前的文件备份到 `litemem/backup-*`。请像保护原配置一样保护这个目录。若同名 `mcp_servers.litemem` 配置发生冲突，请先处理冲突再重试。
-- 每个后台任务从仍在运行的父线程创建临时 Prediction Fork。它沿用现有 Codex 登录和模型配置，无需另配旁路 API 密钥。模型供应商可能收到对话和工具上下文。Fork 会额外消耗 token，无法保证命中提示词缓存。
+- 每个后台任务从仍在运行的父线程创建临时 Prediction Fork（包括 `session_gate` 轮初筛选、Watcher、增量提取与自动整理）。它沿用现有 Codex 登录和模型配置，无需另配旁路 API 密钥。模型供应商可能收到对话和工具上下文。Fork 会额外消耗 token，无法保证命中提示词缓存。Codex 不使用 Parallel Shadow，也忽略仅 DSH 生效的 `recall.gate_provider` / `recall.gate_model` / `recall.gate_reasoning_effort` 与 `reminder.*`。
 - 缺少工具结果或需要核实 Shell 退出状态时，`PreModelRequest` 只通知工作进程按需回查，无法注入记忆。首次回查未拿到结果时，可在本轮下一次采样时再查一次。后续同步工具钩子可以带回已经选好的记忆。短任务可能先于召回结束，迟到结果会被丢弃，适配器不会追加用户轮次。
-- 待提取内容和整理状态存放在 `$CODEX_HOME/litemem/state/`。卸载后也请保护这个目录。Codex 与 DSH 各自记录整理计数。共用同一个 Core 时，可在 `~/.litemem/config.toml` 中设置 `[adapters.codex.consolidator]` `enabled = false`（或在启动时设置 `LITEMEM_AUTO_CONSOLIDATION=false`），减少重复检查。自定义空闲退出时间可在 `[adapters.codex]` 中设置 `idle_exit_ms` 或通过 `LITEMEM_CODEX_IDLE_MS` 覆盖。Codex 适配器固定使用 `fork` 旁路模式。
-- 安装器写入的 `env_vars` 白名单会自动透传 `LITEMEM_CONFIG_PATH`，自定义配置文件路径无需额外修改 Codex 配置。
+- 待提取内容和整理状态默认存放在隔离目录 `$CODEX_HOME/litemem/state/`（不继承通用 `[consolidator].state_path`，仅响应 `[adapters.codex.consolidator].state_path` 或 `LITEMEM_CONSOLIDATOR_STATE_PATH` 显式覆写；设 `""` 可禁用持久化）。卸载后也请保护这个目录。Codex 与 DSH 各自记录整理计数，且 Codex 的 `GlobalConsolidator` 同样会将合并/跳过结果上报 Core `/v1/calibration/d2d-feedback` 参与在线 D2D 阈值校准。共用同一个 Core 时，可在 `~/.litemem/config.toml` 中设置 `[adapters.codex.consolidator]` `enabled = false`（或在启动时设置 `LITEMEM_AUTO_CONSOLIDATION=false`），减少重复检查。自定义空闲退出时间可在 `[adapters.codex]` 中设置 `idle_exit_ms` 或通过 `LITEMEM_CODEX_IDLE_MS` 覆盖。Codex 适配器固定使用 `fork` 旁路模式。
+- 安装器写入的 `env_vars` 白名单会自动透传 `CODEX_HOME`、`DSH_HOME`、`LITEMEM_CONFIG_PATH`、`LITEMEM_URL`、`LITEMEM_HOST`、`LITEMEM_PORT`、`LITEMEM_READ_ONLY_DIRS`、`LITEMEM_SESSION_SEARCH_ENABLED`、`LITEMEM_SKILL_ASSETS_DIR`、`XDG_CACHE_HOME` 与 `XDG_DATA_HOME`，自定义配置、服务地址与缓存目录无需额外修改 Codex 配置。
 - 恢复会话时，LiteMem 会检查最近一次压缩后已经送达的记忆。读取上限沿用 `LITEMEM_MAX_BODY_BYTES`。存档不可读、内容不明确或超过上限时，可能重复召回。
 - `session_search` 读取本地历史，建立独立的 SQLite 缓存，位于 `$XDG_CACHE_HOME/litemem/codex/`，默认是 `~/.cache/litemem/codex/`。连接本机守护进程后，通过 App Server 列举线程，并在使用 ChatGPT 时要求仅返回当前账号的历史。没有套接字时，本地文件发现仅按 `CODEX_HOME` 隔离，多账号请分开设置目录。历史 ID 形如 `codex:<threadId>`。向量服务可能收到脱敏后的会话片段，脱敏规则无法识别所有敏感信息。
 

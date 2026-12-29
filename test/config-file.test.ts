@@ -484,6 +484,61 @@ describe("config-file sparse serialization, atomic write, permissions & etag loc
     });
     assert.equal(effects.mayTriggerReindex, true);
   });
+
+  it("filters adapter override restartTargets against base descriptor targets (DSH-only fields under adapters.codex do not require Codex restart)", () => {
+    // DSH-only fields under adapters.codex.* must not report restartRequired: ["codex"]
+    const codexNoOpEffects = computeChangeEffects([
+      "adapters.codex.recall.gate_provider",
+      "adapters.codex.recall.gate_model",
+      "adapters.codex.recall.gate_reasoning_effort",
+      "adapters.codex.client.skip_subagent_sessions",
+      "adapters.codex.reminder.enabled",
+      "adapters.codex.sidecar.mode",
+    ]);
+    assert.deepEqual(codexNoOpEffects.restartRequired, []);
+    assert.deepEqual(codexNoOpEffects.restartFields, {});
+
+    // Top-level DSH-only fields report only ["dsh"], never ["codex"]
+    const topLevelDshOnly = computeChangeEffects([
+      "recall.gate_provider",
+      "recall.gate_model",
+      "recall.gate_reasoning_effort",
+      "client.skip_subagent_sessions",
+    ]);
+    assert.deepEqual(topLevelDshOnly.restartRequired, ["dsh"]);
+    assert.deepEqual(topLevelDshOnly.restartFields, {
+      "recall.gate_provider": ["dsh"],
+      "recall.gate_model": ["dsh"],
+      "recall.gate_reasoning_effort": ["dsh"],
+      "client.skip_subagent_sessions": ["dsh"],
+    });
+
+    // DSH adapter overrides of those same fields still report ["dsh"]
+    const dshAdapterEffects = computeChangeEffects([
+      "adapters.dsh.recall.gate_provider",
+      "adapters.dsh.client.skip_subagent_sessions",
+    ]);
+    assert.deepEqual(dshAdapterEffects.restartRequired, ["dsh"]);
+    assert.deepEqual(dshAdapterEffects.restartFields, {
+      "adapters.dsh.recall.gate_provider": ["dsh"],
+      "adapters.dsh.client.skip_subagent_sessions": ["dsh"],
+    });
+
+    // Codex-effective adapter overrides still report ["codex"]
+    const codexActiveEffects = computeChangeEffects([
+      "adapters.codex.recall.mode",
+      "adapters.codex.recall.gate_timeout_ms",
+      "adapters.codex.recall.gate_candidate_limit",
+      "adapters.codex.consolidator.state_path",
+    ]);
+    assert.deepEqual(codexActiveEffects.restartRequired, ["codex"]);
+    assert.deepEqual(codexActiveEffects.restartFields, {
+      "adapters.codex.recall.mode": ["codex"],
+      "adapters.codex.recall.gate_timeout_ms": ["codex"],
+      "adapters.codex.recall.gate_candidate_limit": ["codex"],
+      "adapters.codex.consolidator.state_path": ["codex"],
+    });
+  });
 });
 
 describe("five-layer priority resolution, source provenance & D2D overrides", () => {

@@ -44,17 +44,33 @@ async function dispatch(method: "hook" | "tool", params: Row, signal: AbortSigna
     const { CodexRuntime } = await import("./runtime.ts");
     local = new CodexRuntime();
   }
-  return method === "hook" ? local.hook(params) : local.tool(params, signal);
+  return method === "hook" ? local.hook(params, signal) : local.tool(params, signal);
 }
 function message(e: unknown) {
   return e instanceof Error ? e.message : String(e);
+}
+const MAX_HOOK_TIMEOUT_MS = 2_147_483_647;
+async function hookTimeoutMs(data: Row): Promise<number> {
+  if (data.hook_event_name !== "UserPromptSubmit") return HOOK_TIMEOUT_MS;
+  try {
+    const { settings } = await import("./runtime.ts");
+    const cfg = settings();
+    const raw =
+      cfg.recallMode === "session_gate"
+        ? Math.max(HOOK_TIMEOUT_MS, cfg.recallGateTimeoutMs + cfg.httpTimeoutMs)
+        : Math.max(HOOK_TIMEOUT_MS, cfg.httpTimeoutMs);
+    return Number.isFinite(raw) ? Math.min(MAX_HOOK_TIMEOUT_MS, Math.floor(raw)) : HOOK_TIMEOUT_MS;
+  } catch {
+    return HOOK_TIMEOUT_MS;
+  }
 }
 async function hook() {
   const chunks: Buffer[] = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
   const data = row(JSON.parse(Buffer.concat(chunks).toString("utf8")));
   try {
-    const response = await dispatch("hook", data, AbortSignal.timeout(HOOK_TIMEOUT_MS));
+    const timeoutMs = await hookTimeoutMs(data);
+    const response = await dispatch("hook", data, AbortSignal.timeout(timeoutMs));
     console.log(JSON.stringify(response));
   } catch (e) {
     // A broken IPC link must not block a user's unrelated tools. An active

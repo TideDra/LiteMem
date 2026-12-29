@@ -10,8 +10,8 @@
 | 级别 | 配置项 | 使用场景 | 默认值 / 建议 |
 | --- | --- | --- | --- |
 | **必配** | `embedding.*`（`base_url`、`model`、`api_key` / `api_key_env`、`query_instruction`） | 首次启用混合检索（不想用向量则设 `embedding.enabled = false`） | 运行 `litemem config init` 一键引导；本地免认证（如 Ollama）设 `api_key = ""` |
-| **按需** | `reminder.enabled` | 希望开启回复前复核、对照记忆防遗漏（DSH） | `false`（设为 `true` 开启） |
-| **按需** | `recall.mode` / `recall.gate_model` | 希望降低轮初召回延迟或指定轻量模型 | `"session_gate"`（可改 `"heuristic"` 或配更快模型） |
+| **按需** | `reminder.enabled` | 希望开启回复前复核、对照记忆防遗漏（仅 DSH） | `false`（设为 `true` 开启） |
+| **按需** | `recall.mode` / `recall.gate_model` | 希望降低轮初召回延迟或指定轻量模型（`gate_model` 仅 DSH） | `"session_gate"`（可改 `"heuristic"` 或在 DSH 配更快模型） |
 | **按需** | `workspace.read_only_dirs` | 增加或修改默认记忆只读目录 | `["~/.dsh/temp-workspaces"]` |
 | **按需** | `adapters.codex.consolidator.enabled` | DSH 与 Codex 共用同一 Core 时，关闭其中一端自动整理 | `true`（建议一端设为 `false`） |
 | **按需** | `server.port` / `storage.db_path` | 1940 端口冲突或需要自定义 SQLite 路径 | `1940` / `~/.litemem/litemem.db` |
@@ -87,16 +87,16 @@
 | `embedding.batch_size` | int `>= 1` | `32` | `LITEMEM_EMBEDDING_BATCH_SIZE` | Core 热生效 |
 | `embedding.query_instruction` | string | `""` | `LITEMEM_EMBEDDING_QUERY_INSTRUCTION` | Core 热生效 |
 | `workspace.read_only_dirs` | `string[]` | `["~/.dsh/temp-workspaces"]`（遵循 `DSH_HOME`） | `LITEMEM_READ_ONLY_DIRS` | 需重启 DSH / Codex |
-| `recall.mode` | `"session_gate" \| "heuristic" \| "off"` | `"session_gate"` | `LITEMEM_RECALL_MODE` | 需重启 DSH / Codex |
+| `recall.mode` | `"session_gate" \| "heuristic" \| "off"` | `"session_gate"` | `LITEMEM_RECALL_MODE` | 需重启 DSH / Codex（Codex 无共享 App Server 时自动回退 `heuristic`） |
 | `recall.limit` | int `>= 1` | `5` | — | 需重启 DSH / Codex |
 | `recall.gate_candidate_limit` | int `>= 1` | `10` | `LITEMEM_RECALL_GATE_CANDIDATE_LIMIT` | 需重启 DSH / Codex |
 | `recall.gate_timeout_ms` | int `>= 100` | `15000` | `LITEMEM_RECALL_GATE_TIMEOUT_MS` | 需重启 DSH / Codex |
-| `recall.gate_provider` | string（可选） | — | `LITEMEM_RECALL_GATE_PROVIDER` | 需重启 DSH / Codex |
-| `recall.gate_model` | string（可选） | — | `LITEMEM_RECALL_GATE_MODEL` | 需重启 DSH / Codex |
-| `recall.gate_reasoning_effort` | string（可选） | — | `LITEMEM_RECALL_GATE_REASONING_EFFORT` | 需重启 DSH / Codex |
-| `reminder.enabled` | boolean | `false` | `LITEMEM_REMINDER_ENABLED` | 需重启 DSH |
-| `reminder.timeout_ms` | int `>= 100` | `25000` | `LITEMEM_REMINDER_TIMEOUT_MS` | 需重启 DSH |
-| `reminder.max_continuations` | int `>= 0` | `2` | `LITEMEM_REMINDER_MAX_CONTINUATIONS` | 需重启 DSH |
+| `recall.gate_provider` | string（可选） | — | `LITEMEM_RECALL_GATE_PROVIDER` | 需重启 DSH（仅 DSH；Codex 固定复用父会话模型） |
+| `recall.gate_model` | string（可选） | — | `LITEMEM_RECALL_GATE_MODEL` | 需重启 DSH（仅 DSH；Codex 固定复用父会话模型） |
+| `recall.gate_reasoning_effort` | string（可选） | — | `LITEMEM_RECALL_GATE_REASONING_EFFORT` | 需重启 DSH（仅 DSH；Codex 固定复用父会话模型） |
+| `reminder.enabled` | boolean | `false` | `LITEMEM_REMINDER_ENABLED` | 需重启 DSH（仅 DSH） |
+| `reminder.timeout_ms` | int `>= 100` | `25000` | `LITEMEM_REMINDER_TIMEOUT_MS` | 需重启 DSH（仅 DSH） |
+| `reminder.max_continuations` | int `>= 0` | `2` | `LITEMEM_REMINDER_MAX_CONTINUATIONS` | 需重启 DSH（仅 DSH） |
 | `sidecar.mode` | `"auto" \| "fork" \| "parallel_shadow"` | `"auto"` | `LITEMEM_SIDECAR_MODE` | 需重启 DSH（Codex 固定为 `fork`） |
 | `sidecar.parallel_shadow_model_patterns` | `string[]` | `["gemini"]` | — | 需重启 DSH |
 | `sidecar.shadow_provider` | string（可选） | — | `LITEMEM_SHADOW_PROVIDER` | 需重启 DSH |
@@ -106,7 +106,7 @@
 | `sidecar.compaction_trigger_ratio` | number `(0, 1)` | `0.75` | `LITEMEM_SHADOW_COMPACTION_TRIGGER_RATIO` | 需重启 DSH |
 | `sidecar.compaction_target_ratio` | number `(0, 1)` | `0.5` | `LITEMEM_SHADOW_COMPACTION_TARGET_RATIO` | 需重启 DSH |
 | `consolidator.enabled` | boolean | `true` | `LITEMEM_AUTO_CONSOLIDATION` | 需重启 DSH / Codex |
-| `consolidator.state_path` | string（可选） | `~/.local/share/litemem/consolidator-state.json` | `LITEMEM_CONSOLIDATOR_STATE_PATH` | 需重启 DSH / Codex |
+| `consolidator.state_path` | string（可选） | DSH：`~/.local/share/litemem/consolidator-state.json`；Codex：`$CODEX_HOME/litemem/state/<hash>/consolidator.json` | `LITEMEM_CONSOLIDATOR_STATE_PATH` | 需重启 DSH / Codex（Codex 忽略通用 `consolidator.state_path`，仅响应 `[adapters.codex.consolidator].state_path` 或环境变量覆写；设 `""` 禁用持久化） |
 | `consolidator.write_threshold` | int `>= 1` | `20` | `LITEMEM_CONSOLIDATE_WRITE_THRESHOLD` | 需重启 DSH / Codex |
 | `consolidator.min_interval_ms` | int `>= 0` | `86400000` | `LITEMEM_CONSOLIDATE_MIN_INTERVAL_MS` | 需重启 DSH / Codex |
 | `consolidator.weekly_interval_ms` | int `>= 0` | `604800000` | `LITEMEM_CONSOLIDATE_WEEKLY_INTERVAL_MS` | 需重启 DSH / Codex |
@@ -131,11 +131,11 @@
 - `[doctor]`：`stale_fact_days`（`90`）、`near_duplicate_cosine`（`0.76`）、`skill_promote_cosine`（`0.68`）、`skill_absorb_cosine`（`0.7`）、`usage_flush_interval_ms`（`5000`）
 - `[watcher]`：`step_interval`（`4`）、`max_rounds`（`3`）、`max_selected`（`3`）、`timeout_ms`（`25000`）
 - `[extractor]`：`max_rounds`（`5`）、`timeout_ms`（`45000`）、`writer_lease_ttl_ms`（`60000`）、`writer_lease_wait_ms`（`30000`）、`throttle_user_turns`（`5`）、`idle_flush_ms`（`3600000`）
-- `[client]`：`http_timeout_ms`（`5000`）、`skip_subagent_sessions`（`true`）、`activity_store_path`（可选）
+- `[client]`：`http_timeout_ms`（`5000`）、`skip_subagent_sessions`（`true`，仅 DSH，Codex 固定跳过子代理）、`activity_store_path`（可选，仅 DSH）
 
 ### 3.3 分端覆写节（`[adapters.dsh]` / `[adapters.codex]`）
 - `[adapters.dsh]` 可覆写上述任意客户端/适配器节（`server.url`、`workspace`、`bootstrap`、`recall`、`reminder`、`sidecar`、`watcher`、`extractor`、`consolidator`、`session_search`、`client`）。
-- `[adapters.codex]` 除可覆写上述适配器节外，额外支持 `idle_exit_ms`（对应 `LITEMEM_CODEX_IDLE_MS`，默认沿用 `extractor.idle_flush_ms` 即 `3600000`）。
+- `[adapters.codex]` 除可覆写上述适配器节（不含仅 DSH 生效的 `reminder`、`sidecar` 路由、`recall.gate_provider`/`gate_model`/`gate_reasoning_effort` 与 `client.skip_subagent_sessions`/`activity_store_path`）外，额外支持 `idle_exit_ms`（对应 `LITEMEM_CODEX_IDLE_MS`，默认沿用 `extractor.idle_flush_ms` 即 `3600000`），且 `[adapters.codex.consolidator].state_path` 可显式覆写 Codex 默认隔离状态文件路径。
 
 ---
 
@@ -231,7 +231,7 @@
 
 `setup` 联动：
 - `litemem setup`（DSH 与 Codex）读取 `config.toml` 的 `server.url`（或 `server.host` + `server.port`）作为默认服务检查地址。
-- Codex `setup.ts` 的 `env_vars` 白名单增加 `LITEMEM_CONFIG_PATH`，保证自定义配置文件路径能透传到 Codex stdio MCP 进程。
+- Codex `setup.ts` 的 `env_vars` 白名单透传 `CODEX_HOME`、`DSH_HOME`、`LITEMEM_CONFIG_PATH`、`LITEMEM_URL`、`LITEMEM_HOST`、`LITEMEM_PORT`、`LITEMEM_READ_ONLY_DIRS`、`LITEMEM_SESSION_SEARCH_ENABLED`、`LITEMEM_SKILL_ASSETS_DIR`、`XDG_CACHE_HOME` 与 `XDG_DATA_HOME`，保证自定义配置、端口与缓存路径自动透传到 Codex stdio MCP 进程。
 - **关键打包修复**：`/home/gongrui/projects/LiteMem/src/setup.ts` 的 `runtimeFiles()` 需将 `smol-toml` 的物化（materialize 到 `.litemem/<id>/node_modules/smol-toml`）扩展至 **DSH 和 Codex 共同生效**，确保 DSH 隔离安装的 `.litemem/<id>/` 也能直接解析 `config.toml` 而无需宿主额外安装 `smol-toml`。
 
 ---

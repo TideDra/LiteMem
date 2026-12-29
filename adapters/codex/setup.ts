@@ -74,11 +74,15 @@ function mcpBlock(node: string, entry: string) {
   // Codex passes only a limited set of variables to stdio MCP servers.
   const vars = [
     "CODEX_HOME",
+    "DSH_HOME",
     "LITEMEM_CONFIG_PATH",
     "LITEMEM_URL",
+    "LITEMEM_HOST",
+    "LITEMEM_PORT",
     "LITEMEM_READ_ONLY_DIRS",
     "LITEMEM_SESSION_SEARCH_ENABLED",
     "LITEMEM_SKILL_ASSETS_DIR",
+    "XDG_CACHE_HOME",
     "XDG_DATA_HOME",
   ];
   return [

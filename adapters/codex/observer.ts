@@ -50,8 +50,13 @@ export class CodexObserver {
     return !!(this.#parents.size || this.#jobs);
   }
 
-  #deadline() {
-    return AbortSignal.any([this.#stop.signal, AbortSignal.timeout(this.#runtime.config.httpTimeoutMs)]);
+  #deadline(caller?: AbortSignal) {
+    const signals: AbortSignal[] = [
+      this.#stop.signal,
+      AbortSignal.timeout(this.#runtime.config.httpTimeoutMs),
+    ];
+    if (caller) signals.push(caller);
+    return AbortSignal.any(signals);
   }
 
   async connect(): Promise<void> {
@@ -128,9 +133,9 @@ export class CodexObserver {
     return row(data[0]);
   }
 
-  async #identify(d: Row, id: string): Promise<Parent | undefined> {
+  async #identify(d: Row, id: string, caller?: AbortSignal): Promise<Parent | undefined> {
     if (!d.transcript_path || !d.cwd || (d.thread_id && d.thread_id !== id)) return;
-    const signal = this.#deadline();
+    const signal = this.#deadline(caller);
     await this.connect();
     const rpc = this.#rpc!;
     let cursor: string | null = null;
@@ -263,21 +268,23 @@ export class CodexObserver {
     this.#runtime.notify("turn/completed", { threadId: parent.id, turn: latest });
   }
 
-  async #readOnly(d: Row) {
-    if (!["SessionStart", "UserPromptSubmit", "PreToolUse"].includes(text(d.hook_event_name))) return {};
+  async #readOnly(d: Row, signal?: AbortSignal) {
+    if (signal?.aborted || !["SessionStart", "UserPromptSubmit", "PreToolUse"].includes(text(d.hook_event_name))) {
+      return {};
+    }
     const isolated = new CodexRuntime(undefined, this.#runtime.config);
     try {
-      return await isolated.hook(d);
+      return await isolated.hook(d, signal);
     } finally {
       await isolated.close();
     }
   }
 
-  async hook(d: Row): Promise<unknown> {
+  async hook(d: Row, signal?: AbortSignal): Promise<unknown> {
     const id = text(d.session_id);
     const event = text(d.hook_event_name);
-    if (!id) return {};
-    if (this.#runtime.isBranch(id) || d.agent_id) return this.#runtime.hook(d);
+    if (!id || signal?.aborted) return {};
+    if (this.#runtime.isBranch(id) || d.agent_id) return this.#runtime.hook(d, signal);
     let parent = this.#parents.get(id);
     const recovering =
       (event === "PreToolUse" || event === "PostToolUse") &&
@@ -285,11 +292,11 @@ export class CodexObserver {
       !!d.turn_id &&
       !!d.transcript_path;
     if (event === "SessionStart" || event === "UserPromptSubmit" || recovering) {
-      const confirmed = await this.#identify(d, id).catch(() => undefined);
-      if (!confirmed || this.#stop.signal.aborted) return this.#readOnly(d);
+      const confirmed = await this.#identify(d, id, signal).catch(() => undefined);
+      if (!confirmed || this.#stop.signal.aborted) return this.#readOnly(d, signal);
       // Several calls can arrive together on a restarted worker.
       parent = this.#parents.get(id);
-      if (recovering && parent?.turn && parent.turn.id !== d.turn_id) return this.#readOnly(d);
+      if (recovering && parent?.turn && parent.turn.id !== d.turn_id) return this.#readOnly(d, signal);
       if (!parent || parent.path !== confirmed.path || !this.#runtime.hasSession(id)) {
         parent = confirmed;
         this.#parents.set(id, parent);
@@ -297,21 +304,24 @@ export class CodexObserver {
       if (event !== "SessionStart" && parent.turn?.id !== d.turn_id) {
         parent.turn = { id: text(d.turn_id), pending: new Map(), seen: new Set() };
       }
-      if (!recovering) return this.#runtime.hook(d);
+      if (!recovering) return this.#runtime.hook(d, signal);
       // Restore the session's journal and cursor without replaying any user text.
       if (!this.#runtime.hasSession(id)) {
-        await this.#runtime.hook({ ...d, hook_event_name: "UserPromptSubmit", source: "resume", prompt: "" });
+        await this.#runtime.hook(
+          { ...d, hook_event_name: "UserPromptSubmit", source: "resume", prompt: "" },
+          signal,
+        );
       } else {
         this.#runtime.notify("turn/started", { threadId: id, turn: { id: d.turn_id } });
       }
     }
-    if (!parent || (d.transcript_path && parent.path !== d.transcript_path)) return this.#readOnly(d);
+    if (!parent || (d.transcript_path && parent.path !== d.transcript_path)) return this.#readOnly(d, signal);
     if (event === "SessionEnd") {
       this.#end(parent);
       return {};
     }
     const turn = parent.turn;
-    if (!turn || turn.id !== d.turn_id || (d.thread_id && d.thread_id !== id)) return this.#readOnly(d);
+    if (!turn || turn.id !== d.turn_id || (d.thread_id && d.thread_id !== id)) return this.#readOnly(d, signal);
     const call = text(d.tool_use_id);
     const name = text(d.tool_name);
     if (event === "PreToolUse" && call && !name.startsWith("mcp__litemem__")) {
@@ -330,7 +340,7 @@ export class CodexObserver {
     } else if (event === "PreCompact") {
       parent.turn = { id: turn.id, seen: turn.seen, pending: new Map() };
     }
-    const result = await this.#runtime.hook(d);
+    const result = await this.#runtime.hook(d, signal);
     if (event === "PostToolUse") this.#settleBatch(parent, turn);
     return result;
   }

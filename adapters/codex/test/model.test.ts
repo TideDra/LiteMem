@@ -313,3 +313,58 @@ test("one sample can run parallel and serial calls before its cumulative usage c
   await assert.rejects(running, /round budget/);
   assert.deepEqual(executed, ["a", "b", "c", "d", "e", "f"]);
 });
+
+test("recall_gate completes a single-shot JSON reply and immediately aborts on any tool attempt", async (t) => {
+  const { registry, model } = setup(t);
+  const singleShot = await server(t, (client, method, id) => {
+    if (method === "thread/fork") {
+      client.send(JSON.stringify({ id, result: { thread } }));
+    } else if (method === "turn/start") {
+      client.send(JSON.stringify({ id, result: { turn: { id: "gate-turn" } } }));
+      client.send(
+        JSON.stringify({
+          method: "thread/tokenUsage/updated",
+          params: { threadId: "fork", turnId: "gate-turn", tokenUsage: { total: { totalTokens: 120 } } },
+        }),
+      );
+      client.send(
+        JSON.stringify({
+          method: "turn/completed",
+          params: {
+            threadId: "fork",
+            turn: {
+              id: "gate-turn",
+              status: "completed",
+              items: [{ type: "agentMessage", phase: "final_answer", text: '{"selected_ids":["m1"]}' }],
+            },
+          },
+        }),
+      );
+    }
+  });
+  assert.equal(
+    await model.run({ ...task(singleShot), role: "recall_gate", maxRounds: 1 }),
+    '{"selected_ids":["m1"]}',
+  );
+  assert.equal(registry.size, 0);
+
+  const started = Promise.withResolvers<ModelTask>();
+  let interrupted = false;
+  const blocked = await server(t, (client, method, id) => {
+    if (method === "thread/fork") {
+      client.send(JSON.stringify({ id, result: { thread } }));
+    } else if (method === "turn/start") {
+      client.send(JSON.stringify({ id, result: { turn: { id: "gate-turn-2" } } }));
+      started.resolve(registry.get("fork")!);
+    } else if (method === "turn/interrupt") {
+      interrupted = true;
+      client.send(JSON.stringify({ id, result: {} }));
+    }
+  });
+  const running = model.run({ ...task(blocked), role: "recall_gate", maxRounds: 1 });
+  const branch = await started.promise;
+  await assert.rejects(branch.execute("memory_search", {}, "s1"), /no tools are permitted/);
+  await assert.rejects(running, /round budget/);
+  assert.equal(interrupted, true);
+  assert.equal(registry.size, 0);
+});

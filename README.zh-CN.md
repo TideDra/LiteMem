@@ -101,7 +101,7 @@ LiteMem 致力于成为 **your final Agent Memory System**，在一套连贯闭�
 ![DSH 执行循环、旁路观察与本地记忆的协作](docs/images/architecture.svg)
 
 1. **启动加载与轮初 Recall Gate**
-   会话启动时加载置顶偏好与精简标题索引；每次用户发来新消息，先对混合检索候选做相关性门控（DSH 默认启用同步单次 LLM **Session Recall Gate**，亦支持快速启发式召回），避免表面关键词巧合污染上下文。
+   会话启动时加载置顶偏好与精简标题索引；每次用户发来新消息，先对混合检索候选做相关性门控（DSH 与接入共享 App Server 的 Codex 均默认启用同步单次 LLM **Session Recall Gate**，并支持快速启发式召回与关闭模式；Codex 在无共享 App Server 时自动回退启发式召回），避免表面关键词巧合污染上下文。
 2. **轮内主动观察（Read Watcher）**
    在工具报错或达到步数间隔时自动唤醒，先用零 LLM 的 SQLite 预检（`POST /v1/watch-candidates`）在无未展示候选时零成本短路；选中记忆直接注入**本轮后续推理步骤**。
 3. **回复前复核（Reminder · DSH，按需开启）**
@@ -121,10 +121,10 @@ LiteMem 致力于成为 **your final Agent Memory System**，在一套连贯闭�
 
 | 核心能力 | [DeepSeek Harness（DSH）](adapters/dsh/) *（一等原生支持）* | [Codex CLI](adapters/codex/) *（实验性，Unix）* | Core HTTP / MCP |
 | --- | :---: | :---: | :---: |
-| 启动上下文 + 轮初召回 | Session Recall Gate + Bootstrap | Fast Recall + Bootstrap | API / 工具 |
+| 启动上下文 + 轮初召回 | Session Recall Gate（含独立路由覆盖）+ Bootstrap | Session Recall Gate（单次 Prediction Fork，无 App Server 时回退启发式）+ Bootstrap | API / 工具 |
 | 轮内主动 Read Watcher | Fork + Parallel Shadow（`auto`） | Prediction Fork | — |
-| 回复前复核（Reminder） | 原生内置（`enableReminder`） | — | — |
-| 增量学习 & 自动整理 | 原生内置 | Prediction Fork | API / 工具 |
+| 回复前复核（Reminder） | 原生内置（`enableReminder`，仅 DSH） | —（仅 DSH） | — |
+| 增量学习 & 自动整理（含 D2D 反馈） | 原生内置 | Prediction Fork | API / 工具 |
 | 历史对话 `session_search` | BM25 + 语义混合检索 | 本地线程缓存 | — |
 | Web 管理器 & 会话只读切换 | 原生内置（`--with-manager`） | — | CLI（`doctor` / `list` / `restore`） |
 
@@ -215,7 +215,7 @@ npx github:TideDra/LiteMem setup --harness codex
 codex
 ```
 
-在接入 Codex 本地共享 App Server 的常规交互会话中，`SessionStart` 钩子会自动拉起或复用本机 LiteMem 工作进程，通过临时 **Prediction Fork** 运行 Watcher、增量提取和自动整理。若无法确认共享父线程，LiteMem 会平滑回退到 Bootstrap、轮初快速召回与主动读取。详见[适用会话、钩子权限与卸载说明](docs/setup.zh-CN.md#codex-cli)。
+在接入 Codex 本地共享 App Server 的常规交互会话中，`SessionStart` 钩子会自动拉起或复用本机 LiteMem 工作进程，通过临时 **Prediction Fork** 运行轮初 Session Recall Gate、轮内 Watcher、增量提取和自动整理（含向 Core 上报 D2D 在线校准反馈）。若无法确认共享父线程，LiteMem 会平滑回退到 Bootstrap、零 LLM 启发式召回与主动读取。回复前复核（Reminder）与 Parallel Shadow 仅在 DSH 中提供。详见[适用会话、钩子权限与卸载说明](docs/setup.zh-CN.md#codex-cli)。
 
 ---
 

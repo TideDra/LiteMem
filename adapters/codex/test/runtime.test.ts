@@ -124,18 +124,29 @@ test("bootstrap, real prompts and explicit full reads keep separate skill hints 
     title: "AlphaWorkflow",
     content: "# AlphaWorkflow\n" + "Tool verification procedure. ".repeat(250),
   });
+  f.use(async (task) => {
+    assert.equal(task.role, "recall_gate");
+    assert.equal(task.maxRounds, 1);
+    return JSON.stringify({ selected_ids: [result.memory!.id] });
+  });
   const bootstrap = await f.hook("SessionStart", { source: "startup" });
   assert.match(JSON.stringify(bootstrap), /Always test/);
   assert.deepEqual(await f.hook("SessionStart"), {});
   const recall = await f.hook("UserPromptSubmit", { prompt: "AlphaWorkflow" });
   assert.match(JSON.stringify(recall), /litemem-skill-summary/);
+  assert.equal(f.tasks.length, 1);
   assert.deepEqual(await f.hook("UserPromptSubmit", { prompt: "AlphaWorkflow" }), {});
+  assert.equal(f.tasks.length, 1, "already-hinted skill is excluded without a second gate call");
   const full = await f.mcp(tool("memory_get", "read", first, session, { id: result.memory!.id }));
   assert.equal(row(row(full).memory).content, result.memory!.content);
   f.item("completed", "f1", { exitCode: 1 });
   f.runtime.toolsSettled(session, first);
   await delay(25);
-  assert.equal(f.tasks.length, 0, "all reachable memories are fully surfaced");
+  assert.equal(
+    f.tasks.filter((task) => task.role === "watch").length,
+    0,
+    "all reachable memories are fully surfaced",
+  );
 });
 
 test("PostToolUse followed by failed exit status triggers one watcher after a parallel batch", async (t) => {
@@ -207,6 +218,10 @@ test("a late watcher cannot publish into a different turn or grant a retired for
 test("read-only sessions and subagents can read, cannot trigger, and never schedule writes", async (t) => {
   const f = await fixture(t, { readOnlyDirectories: [tmpdir()], writeThrottleUserTurns: 1 });
   const entry = await f.store.create({ kind: "fact", title: "ReadOnlyExample", content: "Read allowed" });
+  f.use(async (task) => {
+    assert.equal(task.role, "recall_gate");
+    return JSON.stringify({ selected_ids: [entry.memory!.id] });
+  });
   await f.hook("SessionStart");
   assert.match(
     JSON.stringify(await f.hook("UserPromptSubmit", { prompt: "ReadOnlyExample" })),
@@ -228,7 +243,10 @@ test("read-only sessions and subagents can read, cannot trigger, and never sched
   await f.hook("PreCompact");
   f.finish();
   await f.runtime.drain();
-  assert.deepEqual(f.tasks, []);
+  assert.deepEqual(
+    f.tasks.filter((task) => task.role !== "recall_gate"),
+    [],
+  );
   assert.ok(!existsSync(f.runtime.stateDir));
 });
 
@@ -614,4 +632,313 @@ test("CodexRuntime skips UserPromptSubmit recall when recallMode is off", async 
   });
   const out = await f.hook("UserPromptSubmit", { prompt: "SkipRecallProbe" });
   assert.deepEqual(out, {});
+  assert.equal(f.tasks.length, 0);
+});
+
+test("Codex Session Recall Gate filters candidates, denies all tools, injects static role notice, caps limit, and reports usage hits", async (t) => {
+  const f = await fixture(t, { recallMode: "session_gate", recallLimit: 1, recallGateCandidateLimit: 5 });
+  const a = await f.store.create({
+    kind: "fact",
+    title: "GateTargetAlpha",
+    content: "KEEP_GATE_ALPHA",
+  });
+  const b = await f.store.create({
+    kind: "fact",
+    title: "GateTargetBeta",
+    content: "SKIP_OVER_LIMIT_BETA",
+  });
+  const branch = { session_id: "fork-1", turn_id: "gate-turn", transcript_path: null };
+  const branchChecks: unknown[] = [];
+  f.use(async (task) => {
+    assert.equal(task.role, "recall_gate");
+    assert.equal(task.maxRounds, 1);
+    assert.match(task.prompt, /\[Latest User Message\]/);
+    assert.match(task.prompt, /GateTargetAlpha/);
+    assert.match(task.prompt, /GateTargetBeta/);
+    branchChecks.push(
+      await f.hook("UserPromptSubmit", { ...branch, prompt: "PROMPT_MUST_NOT_BE_PROMOTED" }),
+    );
+    branchChecks.push(await f.hook("UserPromptSubmit", { ...branch, agent_id: "child", prompt: "ignored" }));
+    for (const tool_name of [
+      "mcp__litemem__memory_search",
+      "mcp__litemem__memory_get",
+      cannotWrite,
+      trigger,
+      "Bash",
+    ]) {
+      branchChecks.push(await f.hook("PreToolUse", { ...branch, tool_use_id: "call-" + tool_name, tool_name }));
+    }
+    return JSON.stringify({
+      selected_ids: ["hallucinated-id", a.memory!.id, b.memory!.id],
+    });
+  });
+
+  const out = await f.hook("UserPromptSubmit", { prompt: "GateTargetAlpha GateTargetBeta" });
+  const serialized = JSON.stringify(out);
+  assert.match(serialized, /KEEP_GATE_ALPHA/);
+  assert.doesNotMatch(serialized, /SKIP_OVER_LIMIT_BETA/);
+  assert.doesNotMatch(serialized, /hallucinated-id/);
+  assert.match(JSON.stringify(branchChecks[0]), /Session Recall Gate/);
+  assert.doesNotMatch(JSON.stringify(branchChecks[0]), /PROMPT_MUST_NOT_BE_PROMOTED/);
+  assert.deepEqual(branchChecks[1], {});
+  for (const decision of branchChecks.slice(2)) {
+    assert.match(JSON.stringify(decision), /deny/);
+  }
+  await t.waitFor(async () => {
+    f.store.flushUsageHits();
+    const fresh = f.store.getById(a.memory!.id);
+    assert.equal(fresh?.recall_count, 1);
+  });
+});
+
+test("Codex Session Recall Gate short-circuits with 0 LLM calls on empty candidates and fails closed on errors/malformed JSON/abort", async (t) => {
+  const f = await fixture(t, { recallMode: "session_gate", recallGateTimeoutMs: 500 });
+  const warnings = t.mock.method(console, "warn", () => {});
+  await f.store.create({
+    kind: "fact",
+    title: "GateFailureTarget",
+    content: "ONLY_ON_VALID_SELECTION",
+  });
+
+  // 1. Unmatched prompt -> 0 candidates -> 0 LLM calls
+  assert.deepEqual(await f.hook("UserPromptSubmit", { prompt: "CompletelyUnrelatedZebraPrompt" }), {});
+  assert.equal(f.tasks.length, 0);
+
+  // 2. Malformed JSON -> fail closed (never falls back to heuristic /v1/recall)
+  f.use(async () => "not valid json");
+  assert.deepEqual(await f.hook("UserPromptSubmit", { turn_id: "t2", prompt: "GateFailureTarget" }), {});
+  assert.equal(f.tasks.length, 1);
+
+  // 3. Thrown model error -> fail closed
+  f.use(async () => {
+    throw new Error("synthetic recall gate error");
+  });
+  assert.deepEqual(await f.hook("UserPromptSubmit", { turn_id: "t3", prompt: "GateFailureTarget" }), {});
+  assert.equal(f.tasks.length, 2);
+  assert.ok(warnings.mock.calls.length >= 1);
+
+  // 4. Caller AbortSignal aborts the in-flight Recall Gate fork immediately
+  const started = Promise.withResolvers<void>();
+  let observedAbort = false;
+  f.use(async (task) => {
+    started.resolve();
+    await new Promise<void>((resolve) => {
+      task.signal.addEventListener(
+        "abort",
+        () => {
+          observedAbort = true;
+          resolve();
+        },
+        { once: true },
+      );
+    });
+    return JSON.stringify({ selected_ids: [] });
+  });
+  const caller = new AbortController();
+  const pending = f.runtime.hook(
+    {
+      session_id: session,
+      turn_id: "t4",
+      transcript_path: join(f.home, "fixture.jsonl"),
+      cwd: f.home,
+      hook_event_name: "UserPromptSubmit",
+      model: "fixture",
+      prompt: "GateFailureTarget",
+    },
+    caller.signal,
+  );
+  await started.promise;
+  caller.abort();
+  assert.deepEqual(await pending, {});
+  assert.equal(observedAbort, true);
+});
+
+test("Codex heuristic mode uses /v1/recall with 0 forks, and session_gate without App Server falls back to /v1/recall", async (t) => {
+  const heuristic = await fixture(t, { recallMode: "heuristic" });
+  await heuristic.store.create({
+    kind: "fact",
+    title: "HeuristicRecallFact",
+    content: "HEURISTIC_RECALLED_BODY",
+  });
+  const heuristicOut = await heuristic.hook("UserPromptSubmit", { prompt: "HeuristicRecallFact" });
+  assert.match(JSON.stringify(heuristicOut), /HEURISTIC_RECALLED_BODY/);
+  assert.equal(heuristic.tasks.length, 0);
+
+  const noDaemon = await fixture(t, { recallMode: "session_gate" }, "");
+  await noDaemon.store.create({
+    kind: "fact",
+    title: "ReadOnlyFallbackFact",
+    content: "NO_DAEMON_FALLBACK_BODY",
+  });
+  const fallbackOut = await noDaemon.hook("UserPromptSubmit", { prompt: "ReadOnlyFallbackFact" });
+  assert.match(JSON.stringify(fallbackOut), /NO_DAEMON_FALLBACK_BODY/);
+  assert.equal(noDaemon.tasks.length, 0);
+});
+
+test("Codex consolidator statePath stays isolated from global [consolidator].state_path unless explicitly overridden for Codex", (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "lm-codex-statepath-"));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const codexDir = join(tmp, ".codex");
+  mkdirSync(join(codexDir, "litemem"), { recursive: true, mode: 0o700 });
+  const cfgPath = join(tmp, "config.toml");
+
+  // Common [consolidator].state_path must NOT override Codex's isolated state file
+  writeFileSync(cfgPath, '[consolidator]\nstate_path = "/tmp/dsh-shared-consolidator.json"\n');
+  const commonOnly = settings({ CODEX_HOME: codexDir, LITEMEM_CONFIG_PATH: cfgPath });
+  assert.equal(commonOnly.explicitConsolidatorStatePath, undefined);
+
+  // Explicit [adapters.codex.consolidator].state_path IS honored by Codex
+  const codexStatePath = join(tmp, "codex-custom-consolidator.json");
+  writeFileSync(
+    cfgPath,
+    `[consolidator]\nstate_path = "/tmp/dsh-shared-consolidator.json"\n[adapters.codex.consolidator]\nstate_path = ${JSON.stringify(codexStatePath)}\n`,
+  );
+  const adapterOverride = settings({ CODEX_HOME: codexDir, LITEMEM_CONFIG_PATH: cfgPath });
+  assert.equal(adapterOverride.explicitConsolidatorStatePath, codexStatePath);
+
+  // LITEMEM_CONSOLIDATOR_STATE_PATH env var IS honored by Codex
+  const envStatePath = join(tmp, "env-consolidator.json");
+  const envOverride = settings({
+    CODEX_HOME: codexDir,
+    LITEMEM_CONFIG_PATH: cfgPath,
+    LITEMEM_CONSOLIDATOR_STATE_PATH: envStatePath,
+  });
+  assert.equal(envOverride.explicitConsolidatorStatePath, envStatePath);
+
+  // Explicit empty string disables persistence (null)
+  writeFileSync(cfgPath, '[adapters.codex.consolidator]\nstate_path = ""\n');
+  const disabledOverride = settings({ CODEX_HOME: codexDir, LITEMEM_CONFIG_PATH: cfgPath });
+  assert.equal(disabledOverride.explicitConsolidatorStatePath, null);
+});
+
+test("Codex GlobalConsolidator reports D2D calibration feedback to Core (/v1/calibration/d2d-feedback) for merged and skipped clusters", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "lm-codex-d2d-"));
+  const before = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  const embeddingProvider = {
+    enabled: true,
+    model: "codex-d2d-test-model",
+    async embed(texts: string[]) {
+      return texts.map((text) => {
+        if (text.includes("D2D_MERGE_A1")) return new Float32Array([1, 0, 0, 0]);
+        if (text.includes("D2D_MERGE_A2"))
+          return new Float32Array([0.95, Math.sqrt(1 - 0.95 * 0.95), 0, 0]);
+        if (text.includes("D2D_SKIP_B1")) return new Float32Array([0, 0, 1, 0]);
+        if (text.includes("D2D_SKIP_B2"))
+          return new Float32Array([0, 0, 0.89, Math.sqrt(1 - 0.89 * 0.89)]);
+        return new Float32Array([0, 1, 0, 0]);
+      });
+    },
+  };
+  const store = new MemoryStore({
+    config: { dbPath: ":memory:" },
+    embeddingProvider,
+  });
+  const server = await startHttpServer(store, { port: 0, host: "127.0.0.1" });
+  const config = resolveAdapterConfig(
+    {
+      baseUrl: server.url,
+      recallMode: "off",
+      enableAutoConsolidation: false,
+      consolidateReviewCooldownMs: 60_000,
+    },
+    {},
+  );
+  const dupA1 = await store.create({
+    kind: "experience",
+    scope: "global",
+    title: "D2D_MERGE_A1 Redis keepalive",
+    content: "Enable TCP keepalive on Redis connections [D2D_MERGE_A1].",
+    force: true,
+  });
+  const dupA2 = await store.create({
+    kind: "experience",
+    scope: "global",
+    title: "D2D_MERGE_A2 Redis keepalive",
+    content: "Always set TCP keepalive for Redis pool [D2D_MERGE_A2].",
+    force: true,
+  });
+  await store.create({
+    kind: "experience",
+    scope: "global",
+    title: "D2D_SKIP_B1 Postgres timeout",
+    content: "Set statement_timeout on Postgres staging [D2D_SKIP_B1].",
+    force: true,
+  });
+  await store.create({
+    kind: "experience",
+    scope: "global",
+    title: "D2D_SKIP_B2 Postgres pool",
+    content: "Cap Postgres connection pool size in CI [D2D_SKIP_B2].",
+    force: true,
+  });
+
+  const tasks: ModelTask[] = [];
+  const runtime = new CodexRuntime("app.sock", config, (reg) => ({
+    async run(task) {
+      tasks.push(task);
+      const child = "fork-" + tasks.length;
+      reg.register(child, task);
+      try {
+        assert.equal(task.role, "consolidate");
+        await task.execute(
+          "memory_update",
+          {
+            id: dupA1.memory!.id,
+            content: "Enable TCP keepalive on all Redis pool connections.",
+            replaces: [dupA2.memory!.id],
+            expected_updated_at: dupA1.memory!.updated_at,
+            reason: "Merge duplicate Redis keepalive experiences",
+          },
+          "upd-a",
+        );
+        return "Merged Redis cluster and skipped distinct Postgres cluster.";
+      } finally {
+        reg.unregister(child);
+      }
+    },
+    async close() {},
+  }));
+  t.after(async () => {
+    await runtime.close();
+    await server.close();
+    store.close();
+    if (before === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = before;
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  await runtime.hook({
+    session_id: session,
+    turn_id: first,
+    transcript_path: join(home, "fixture.jsonl"),
+    cwd: home,
+    hook_event_name: "UserPromptSubmit",
+    model: "fixture",
+    prompt: "Consolidate duplicate memories",
+  });
+  const summary = await runtime.consolidate();
+  assert.equal(summary.status, "completed");
+  assert.deepEqual(summary.updatedIds, [dupA1.memory!.id]);
+  assert.deepEqual(summary.supersededIds, [dupA2.memory!.id]);
+  assert.equal(summary.cooledCount, 1);
+
+  await t.waitFor(() => {
+    const state = store.getD2dCalibrationState();
+    assert.equal(state.model, "codex-d2d-test-model");
+    assert.equal(state.dim, 4);
+    assert.ok(state.total_events >= 2, `expected >= 2 D2D events, got ${state.total_events}`);
+    assert.ok(
+      state.tasks.near_duplicate.event_count >= 2,
+      `expected >= 2 near_duplicate events, got ${JSON.stringify(state.tasks.near_duplicate)}`,
+    );
+    assert.ok(
+      state.tasks.near_duplicate.effective_pos >= 1,
+      `expected positive near_duplicate event, got ${JSON.stringify(state.tasks.near_duplicate)}`,
+    );
+    assert.ok(
+      state.tasks.near_duplicate.effective_neg >= 1,
+      `expected negative near_duplicate event, got ${JSON.stringify(state.tasks.near_duplicate)}`,
+    );
+  });
 });

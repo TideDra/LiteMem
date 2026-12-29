@@ -35,7 +35,16 @@ test("Codex setup preserves user settings, requires trust, backs up, upgrades an
   const root = join(profile, "litemem/runtime/test");
   assert.deepEqual(servers.litemem.args, [join(root, entry), "mcp"]);
   assert.equal(servers.litemem.tools.memory_create.approval_mode, "approve");
-  for (const name of ["CODEX_HOME", "LITEMEM_CONFIG_PATH", "LITEMEM_SESSION_SEARCH_ENABLED"]) {
+  for (const name of [
+    "CODEX_HOME",
+    "DSH_HOME",
+    "LITEMEM_CONFIG_PATH",
+    "LITEMEM_HOST",
+    "LITEMEM_PORT",
+    "LITEMEM_SESSION_SEARCH_ENABLED",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+  ]) {
     assert.ok(servers.litemem.env_vars.includes(name));
   }
   assert.ok(

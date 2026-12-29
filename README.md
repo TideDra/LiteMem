@@ -101,7 +101,7 @@ LiteMem is built to cover **almost every responsibility an agentic memory system
 ![How the DSH agent loop works with the Watcher and local memory](docs/images/architecture.svg)
 
 1. **Startup Bootstrap & Session Recall Gate**
-   Loads pinned preferences and a compact title map when a session begins. On every user prompt, hybrid candidates are screened (via DSH's synchronous LLM **Session Recall Gate** or fast heuristic recall) so surface keyword coincidences never pollute your context.
+   Loads pinned preferences and a compact title map when a session begins. On every user prompt, hybrid candidates are screened (via the synchronous single-shot LLM **Session Recall Gate** in both DSH and live App Server Codex sessions, or fast heuristic recall when configured or when Codex runs without a shared App Server) so surface keyword coincidences never pollute your context.
 2. **Mid-Turn Read Watcher (Proactive Dense Recall)**
    Triggers on tool errors or configurable step intervals throughout long autonomous loops. A zero-LLM SQLite pre-check (`POST /v1/watch-candidates`) short-circuits immediately when there are no unseen candidates. Relevant memories enter a later step of the **same turn**.
 3. **Pre-Reply Reminder *(DSH, opt-in)***
@@ -121,10 +121,10 @@ LiteMem is built to cover **almost every responsibility an agentic memory system
 
 | Capability | [DeepSeek Harness (DSH)](adapters/dsh/) *(Native)* | [Codex CLI](adapters/codex/) *(Experimental, Unix)* | Core HTTP / MCP |
 | --- | :---: | :---: | :---: |
-| Bootstrap + prompt recall | Session Recall Gate + Bootstrap | Fast Recall + Bootstrap | API / tools |
+| Bootstrap + prompt recall | Session Recall Gate (with custom route overrides) + Bootstrap | Session Recall Gate (single-shot Prediction Fork; heuristic fallback without App Server) + Bootstrap | API / tools |
 | Mid-turn Proactive Read Watcher | Fork + Parallel Shadow (`auto`) | Prediction Forks | — |
-| Pre-reply Reminder | Built-in (`enableReminder`) | — | — |
-| Incremental Write Extractor & Auto-Consolidator | Built-in | Prediction Forks | API / tools |
+| Pre-reply Reminder | Built-in (`enableReminder`, DSH-only) | — *(DSH-only)* | — |
+| Incremental Write Extractor & Auto-Consolidator (with D2D feedback) | Built-in | Prediction Forks | API / tools |
 | Past-conversation `session_search` | Hybrid BM25 + semantic | Local thread cache | — |
 | Web Memory & Skill Manager + Read-only toggle | Built-in (`--with-manager`) | — | CLI (`doctor`, `list`, `restore`) |
 
@@ -215,7 +215,7 @@ Open `codex`, review the LiteMem commands in `/hooks`, and trust them if they ma
 codex
 ```
 
-On interactive sessions backed by Codex's shared local App Server, `SessionStart` launches or reuses a local LiteMem worker that runs the Watcher, incremental extractor, and consolidator via temporary **Prediction Forks**. If the shared App Server cannot verify the active thread, LiteMem gracefully falls back to Bootstrap, prompt recall, and explicit reads. See [supported sessions, hook permissions, and uninstall](docs/setup.md#codex-cli).
+On interactive sessions backed by Codex's shared local App Server, `SessionStart` launches or reuses a local LiteMem worker that runs the Session Recall Gate, Watcher, incremental extractor, and consolidator (including online D2D calibration feedback to Core) via temporary **Prediction Forks**. If the shared App Server cannot verify the active thread, LiteMem gracefully falls back to Bootstrap, zero-LLM heuristic recall, and explicit reads. Pre-reply **Reminder** and Parallel Shadow remain DSH-only. See [supported sessions, hook permissions, and uninstall](docs/setup.md#codex-cli).
 
 ---
 

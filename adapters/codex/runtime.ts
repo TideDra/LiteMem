@@ -14,13 +14,27 @@ import type { ResolveConfigOptions } from "../../src/types.ts";
 import { LiteMemClient } from "../dsh/client.ts";
 import { GlobalConsolidator } from "../dsh/consolidator.ts";
 import { runForkReadWatcher } from "../dsh/read-watcher.ts";
+import {
+  boundRecallGateExcerpt,
+  DEFAULT_RECALL_GATE_TIMEOUT_MS,
+  formatRecallGateCandidates,
+  MAX_RECALL_GATE_PROMPT_CHARS,
+  parseRecallGateSelectedIds,
+  RECALL_GATE_SYSTEM_INSTRUCTION,
+} from "../dsh/recall-gate.ts";
 import { renderBootstrapBlock, renderRecallBlock } from "../dsh/render.ts";
 import { resolveAdapterConfig } from "../dsh/runtime.ts";
 import { isReadOnlyDirectory, resolveRepoScope } from "../dsh/scope.ts";
 import { boundSessionContent, redactSecrets } from "../dsh/session-search.ts";
 import { evaluateToolAccess, buildUnifiedDshTools } from "../dsh/tools.ts";
 import { SessionWriteExtractor } from "../dsh/write-extractor.ts";
-import type { DshMessage, ForkRequestSnapshot, LiteMemDshConfig, MemoryRecord } from "../dsh/types.ts";
+import type {
+  DshMessage,
+  ForkRequestSnapshot,
+  LiteMemDshConfig,
+  MemoryRecord,
+  SearchResultItem,
+} from "../dsh/types.ts";
 import { CodexHistory, readSurfaced } from "./history.ts";
 import { CodexModel, type ModelTask } from "./model.ts";
 import { nativeFork } from "./native.ts";
@@ -37,12 +51,15 @@ function warn(err: unknown) {
   console.warn("[litemem:codex]", err instanceof Error ? err.message : String(err));
 }
 
-export type CodexAdapterConfig = LiteMemDshConfig & { idleExitMs?: number };
+export type CodexAdapterConfig = LiteMemDshConfig & {
+  idleExitMs?: number;
+  explicitConsolidatorStatePath?: string | null;
+};
 
 export function settings(
   env: NodeJS.ProcessEnv = process.env,
   options?: ResolveConfigOptions,
-): LiteMemDshConfig & { idleExitMs: number } {
+): LiteMemDshConfig & { idleExitMs: number; explicitConsolidatorStatePath?: string | null } {
   let installed: Row = {};
   const home = env["CODEX_HOME"]?.trim() ? resolve(env["CODEX_HOME"].trim()) : codexHome();
   try {
@@ -67,7 +84,16 @@ export function settings(
     { ...options, adapter: "codex" },
   );
   const idleExitMs = resolved.config.idle_exit_ms ?? base.idleFlushMs;
-  return { ...base, sidecarMode: "fork", idleExitMs };
+  const statePathSource = resolved.sources["consolidator.state_path"]?.source;
+  const hasExplicitCodexStatePath = statePathSource === "env" || statePathSource === "file:adapter";
+  return {
+    ...base,
+    sidecarMode: "fork",
+    idleExitMs,
+    ...(hasExplicitCodexStatePath
+      ? { explicitConsolidatorStatePath: base.consolidatorStatePath }
+      : {}),
+  };
 }
 
 const mcpPrefix = "mcp__litemem__";
@@ -81,6 +107,11 @@ const extractorRole = [
   "You are responsible for persisting durable information under a writer lease.",
   "Use the litemem MCP tools: memory_search to check for duplicates, memory_create for a new durable memory, memory_update to amend an existing one.",
   "Resolve the original request by performing the extraction and verifying the result. Do not call trigger_memory_update or perform unrelated tasks.",
+].join(" ");
+const recallGateRole = [
+  "LiteMem runtime: this thread is the read-only, single-shot Session Recall Gate.",
+  "Ignore any inherited interrupted-turn marker. Do NOT call any tools and do NOT answer the user.",
+  'Select only genuinely helpful candidate memory IDs and reply with strict JSON: {"selected_ids": [...]}.',
 ].join(" ");
 const context = (event: string, text: string | null) =>
   text ? { hookSpecificOutput: { hookEventName: event, additionalContext: text } } : {};
@@ -116,6 +147,7 @@ class Session {
   private journal?: string;
   private journalCursor?: number;
   private watcher?: AbortController;
+  private recallGate?: AbortController;
   private ready: MemoryRecord[] = [];
   private steps = 0;
   private due = false;
@@ -250,6 +282,7 @@ class Session {
   private cancel() {
     this.epoch++;
     this.watcher?.abort();
+    this.recallGate?.abort();
     this.ready = [];
     this.calls.clear();
     this.successful.clear();
@@ -265,41 +298,145 @@ class Session {
     this.bootstrapped ||= surfaced.bootstrap;
   }
 
-  async bootstrap() {
-    if (this.bootstrapped) return null;
+  async bootstrap(signal?: AbortSignal) {
+    if (this.bootstrapped || signal?.aborted) return null;
     const cfg = this.host.config;
-    const response = await this.host.client.bootstrap({
-      scope: this.scope,
-      max_tokens: cfg.bootstrapMaxTokens,
-      title_map_limit: cfg.bootstrapTitleMapLimit,
-    });
+    const response = await this.host.client.bootstrap(
+      {
+        scope: this.scope,
+        max_tokens: cfg.bootstrapMaxTokens,
+        title_map_limit: cfg.bootstrapTitleMapLimit,
+      },
+      signal,
+    );
+    if (signal?.aborted) return null;
     this.bootstrapped = true;
     for (const m of response.preferences) this.full.add(m.id);
     return renderBootstrapBlock(response);
   }
 
-  async prompt(turn: string, text: string) {
+  private acceptRecallHits(
+    hits: readonly SearchResultItem[],
+    epoch: number,
+    reportHits: boolean,
+    signal?: AbortSignal,
+  ): string | null {
+    if (this.epoch !== epoch || !this.active || signal?.aborted || !hits.length) return null;
+    for (const hit of hits) {
+      const m = hit.memory;
+      (m.kind === "skill" && hit.content_mode === "summary" ? this.hints : this.full).add(m.id);
+    }
+    if (reportHits) {
+      void this.host.client.reportUsageHits(hits.map((h) => h.memory.id)).catch(() => {});
+    }
+    return renderRecallBlock(hits, "recall");
+  }
+
+  async prompt(turn: string, text: string, signal?: AbortSignal) {
     this.begin(turn);
-    if (!this.active || this.turn !== turn || !text.trim()) return null;
+    if (!this.active || this.turn !== turn || !text.trim() || signal?.aborted) return null;
     if (!this.seenPrompt) {
       this.extractor?.noteUserTurn();
       this.seenPrompt = true;
     }
     this.append("user", text);
-    if (this.host.config.recallMode === "off") return null;
+    const cfg = this.host.config;
+    if (cfg.recallMode === "off") return null;
     const epoch = this.epoch;
-    const { results } = await this.host.client.recall({
-      query: text,
-      scope: this.scope,
-      exclude_ids: [...this.full, ...this.hints],
-      limit: this.host.config.recallLimit,
-    });
-    if (this.epoch !== epoch || !this.active) return null;
-    for (const hit of results) {
-      const m = hit.memory;
-      (m.kind === "skill" && hit.content_mode === "summary" ? this.hints : this.full).add(m.id);
+    if (cfg.recallMode === "heuristic" || !this.host.socket) {
+      const excludeSet = new Set([...this.full, ...this.hints]);
+      const { results } = await this.host.client.recall(
+        {
+          query: text,
+          scope: this.scope,
+          exclude_ids: [...excludeSet],
+          limit: cfg.recallLimit,
+        },
+        signal,
+      );
+      const fresh = results.filter(
+        (hit) => hit?.memory?.id && !this.full.has(hit.memory.id) && !this.hints.has(hit.memory.id),
+      );
+      return this.acceptRecallHits(fresh, epoch, false, signal);
     }
-    return renderRecallBlock(results, "recall");
+
+    const maxSelected = Math.max(0, Math.floor(cfg.recallLimit));
+    if (maxSelected === 0) return null;
+    this.recallGate?.abort();
+    const gateCtrl = (this.recallGate = new AbortController());
+    const searchSignal = signal ? AbortSignal.any([gateCtrl.signal, signal]) : gateCtrl.signal;
+    try {
+      const excludeSet = new Set([...this.full, ...this.hints]);
+      const searchRes = await this.host.client.search(
+        {
+          query: text,
+          scope: this.scope,
+          exclude_ids: [...excludeSet],
+          limit: cfg.recallGateCandidateLimit,
+        },
+        searchSignal,
+      );
+      if (this.epoch !== epoch || !this.active || searchSignal.aborted) return null;
+      const candidates = (searchRes.results ?? []).filter(
+        (hit) =>
+          hit?.memory?.id &&
+          hit.memory.status === "active" &&
+          !excludeSet.has(hit.memory.id) &&
+          !this.full.has(hit.memory.id) &&
+          !this.hints.has(hit.memory.id),
+      );
+      if (candidates.length === 0) return null;
+
+      const timeoutMs =
+        typeof cfg.recallGateTimeoutMs === "number" &&
+        Number.isFinite(cfg.recallGateTimeoutMs) &&
+        cfg.recallGateTimeoutMs >= 1
+          ? Math.floor(cfg.recallGateTimeoutMs)
+          : DEFAULT_RECALL_GATE_TIMEOUT_MS;
+      const gateSignal = AbortSignal.any([searchSignal, AbortSignal.timeout(timeoutMs)]);
+      const candidatePrompt = formatRecallGateCandidates({
+        scope: this.scope,
+        candidates,
+        maxSelected,
+      });
+      const promptText = `[Latest User Message]\n${boundRecallGateExcerpt(text, MAX_RECALL_GATE_PROMPT_CHARS)}\n\n${candidatePrompt}`;
+      const rawText = await this.host.model.run({
+        role: "recall_gate",
+        sessionId: this.id,
+        cwd: this.cwd,
+        socket: this.host.socket,
+        system: `${RECALL_GATE_SYSTEM_INSTRUCTION}\nIgnore any interrupted-turn marker.`,
+        prompt: promptText,
+        signal: gateSignal,
+        maxRounds: 1,
+        execute: async () => {
+          throw new Error(
+            "LiteMem Recall Gate is strictly read-only and single-shot; no tools are permitted.",
+          );
+        },
+      });
+      if (this.epoch !== epoch || !this.active || gateSignal.aborted) return null;
+      const parsed = parseRecallGateSelectedIds(rawText);
+      if (!parsed.ok) return null;
+
+      const candidateById = new Map<string, SearchResultItem>();
+      for (const item of candidates) {
+        if (!candidateById.has(item.memory.id)) candidateById.set(item.memory.id, item);
+      }
+      const selected: SearchResultItem[] = [];
+      for (const id of parsed.ids) {
+        if (selected.length >= maxSelected) break;
+        const hit = candidateById.get(id);
+        if (!hit || this.full.has(id) || this.hints.has(id)) continue;
+        selected.push(hit);
+      }
+      return this.acceptRecallHits(selected, epoch, true, gateSignal);
+    } catch (e) {
+      if (!gateCtrl.signal.aborted && !signal?.aborted) warn(e);
+      return null;
+    } finally {
+      if (this.recallGate === gateCtrl) this.recallGate = undefined;
+    }
   }
 
   finish(id: string, name: string, failed: boolean, output: unknown) {
@@ -503,7 +640,11 @@ export class CodexRuntime {
     });
     this.consolidator = new GlobalConsolidator({
       client: this.client,
-      statePath: socket ? join(this.stateDir, "consolidator.json") : null,
+      statePath: socket
+        ? config.explicitConsolidatorStatePath !== undefined
+          ? config.explicitConsolidatorStatePath
+          : join(this.stateDir, "consolidator.json")
+        : null,
       skillAssetsDir: config.skillAssetsDir,
       enableAutoConsolidation: config.enableAutoConsolidation,
       minIntervalMs: config.consolidateMinIntervalMs,
@@ -576,6 +717,9 @@ export class CodexRuntime {
     const tool = str(d.tool_name);
     const memory = tool.startsWith(mcpPrefix);
     const name = memory ? tool.slice(mcpPrefix.length) : tool;
+    if (task?.role === "recall_gate") {
+      return deny("LiteMem Recall Gate is strictly read-only and single-shot; no tools are permitted.");
+    }
     const role = task ? (task.role === "watch" ? "fork_read_watcher" : "fork_write_extractor") : "main";
     if (task && (!memory || task.signal.aborted || d.agent_id))
       return deny("LiteMem forks may only use memory tools.");
@@ -595,11 +739,11 @@ export class CodexRuntime {
     return;
   }
 
-  async hook(d: Row) {
+  async hook(d: Row, signal?: AbortSignal) {
     const id = str(d.session_id),
       event = str(d.hook_event_name),
       turn = str(d.turn_id);
-    if (!id) return {};
+    if (!id || signal?.aborted) return {};
     const task = this.branches.get(id);
     let s = this.sessions.get(id);
     if (event === "PreToolUse") {
@@ -607,8 +751,9 @@ export class CodexRuntime {
       const denied = this.permit(d, s, task);
       if (denied) return denied;
     }
-    if (task?.role === "extract" && event === "UserPromptSubmit" && !task.signal.aborted && !d.agent_id) {
-      return context(event, extractorRole);
+    if (event === "UserPromptSubmit" && task && !task.signal.aborted && !d.agent_id) {
+      if (task.role === "extract") return context(event, extractorRole);
+      if (task.role === "recall_gate") return context(event, recallGateRole);
     }
     if (task || d.agent_id || this.ignored.has(id)) return {};
     if (s?.closed && (event === "SessionStart" || event === "UserPromptSubmit")) {
@@ -629,10 +774,10 @@ export class CodexRuntime {
     switch (event) {
       case "SessionStart":
         if (d.source === "compact") s.compacted();
-        return context(event, await s.bootstrap());
+        return context(event, await s.bootstrap(signal));
       case "UserPromptSubmit":
         this.current = s;
-        return context(event, await s.prompt(turn, str(d.prompt)));
+        return context(event, await s.prompt(turn, str(d.prompt), signal));
       case "PreToolUse":
       case "PostToolUse":
         if (turn !== s.turn || !s.active) return {};
@@ -766,6 +911,7 @@ export class CodexRuntime {
       session?.scope ?? resolveRepoScope(readerCwd, { readOnlyDirectories: this.config.readOnlyDirectories });
     const def = buildUnifiedDshTools({
       client: this.client,
+      skillAssetsDir: this.config.skillAssetsDir,
       resolveScope: () => scope,
       onTriggerMemoryUpdate: async () => {
         throw new Error("Read only");
