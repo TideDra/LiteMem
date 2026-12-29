@@ -85,7 +85,15 @@ export {
   type StoredD2dEvent,
   type TaskFitResult,
 } from "./d2d-calibration.ts";
-export { openDatabase, SCHEMA_VERSION, withTransaction } from "./db.ts";
+export {
+  DEFAULT_MAX_MIGRATION_BACKUPS,
+  listMigrationBackups,
+  openDatabase,
+  SCHEMA_VERSION,
+  UnsupportedSchemaVersionError,
+  withTransaction,
+  type OpenDatabaseOptions,
+} from "./db.ts";
 export {
   blobToFloat32,
   EmbeddingError,
