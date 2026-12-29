@@ -296,13 +296,23 @@ it("checks real memory sources, including manual reads and skill summaries, with
   }
 });
 
-it("supports DSH environment settings with plugin configuration taking precedence", () => {
-  const env = { LITEMEM_REMINDER_ENABLED: "off", LITEMEM_REMINDER_TIMEOUT_MS: "4000", LITEMEM_REMINDER_MAX_CONTINUATIONS: "3" };
-  const config = resolveAdapterConfig({}, env);
+it("defaults Reminder to off and supports DSH environment settings with plugin configuration taking precedence", () => {
+  const defaults = resolveAdapterConfig({}, {});
+  assert.equal(defaults.enableReminder, false);
+
+  const envOn = { LITEMEM_REMINDER_ENABLED: "on", LITEMEM_REMINDER_TIMEOUT_MS: "4000", LITEMEM_REMINDER_MAX_CONTINUATIONS: "3" };
+  const fromEnvOn = resolveAdapterConfig({}, envOn);
+  assert.equal(fromEnvOn.enableReminder, true);
+  assert.equal(fromEnvOn.reminderTimeoutMs, 4000);
+  assert.equal(fromEnvOn.reminderMaxContinuations, 3);
+  assert.equal(resolveAdapterConfig({ enableReminder: false }, envOn).enableReminder, false);
+
+  const envOff = { LITEMEM_REMINDER_ENABLED: "off", LITEMEM_REMINDER_TIMEOUT_MS: "4000", LITEMEM_REMINDER_MAX_CONTINUATIONS: "3" };
+  const config = resolveAdapterConfig({}, envOff);
   assert.equal(config.enableReminder, false);
   assert.equal(config.reminderTimeoutMs, 4000);
   assert.equal(config.reminderMaxContinuations, 3);
-  const override = resolveAdapterConfig({ enableReminder: true, reminderMaxContinuations: 0 }, env);
+  const override = resolveAdapterConfig({ enableReminder: true, reminderMaxContinuations: 0 }, envOff);
   assert.equal(override.enableReminder, true);
   assert.equal(override.reminderMaxContinuations, 0);
 });

@@ -87,6 +87,10 @@ describe("config-file path resolution & test isolation", () => {
       execArgv: [],
     });
     assert.equal(defaultNormal.skippedByTestIsolation, false);
+
+    // Passing a synthetic empty env without overriding execArgv still respects the host test runner.
+    const syntheticEmptyEnvInTestRunner = resolveConfigPath({ env: {} });
+    assert.equal(syntheticEmptyEnvInTestRunner.skippedByTestIsolation, true);
   });
 
   it("skips host default config.toml under NODE_TEST_CONTEXT / --test unless explicitly configured", (t) => {
@@ -578,6 +582,8 @@ describe("five-layer priority resolution, source provenance & D2D overrides", ()
     });
     assert.equal(dsh.config.server.url, "http://127.0.0.1:2940"); // derived from server.host + port
     assert.deepEqual(dsh.sources["server.url"], { source: "default" });
+    assert.equal(dsh.config.reminder.enabled, false);
+    assert.deepEqual(dsh.sources["reminder.enabled"], { source: "default" });
     assert.equal(dsh.config.consolidator.enabled, true);
     assert.deepEqual(dsh.sources["consolidator.enabled"], { source: "file" });
     assert.equal(dsh.config.consolidator.write_threshold, 40);

@@ -181,7 +181,7 @@ export function resolveConfigWithSources(
   options?: ResolveConfigOptions,
 ): ResolvedCoreConfigWithSources {
   const overrideSourceKind = options?.sourceKind ?? "cli";
-  const execArgv = options?.execArgv ?? process.execArgv;
+  const execArgv = options?.execArgv;
 
   const loaded: ConfigFileLoadResult = options?.fileConfig
     ? {

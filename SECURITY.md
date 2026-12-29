@@ -4,7 +4,7 @@ LiteMem is experimental. Keep the HTTP service on loopback and restrict access t
 
 The local database contains memory content and revision history. Soft deletion leaves recoverable data. DSH session search can also create a separate local index. Protect the database, index, backups, and profile as private files.
 
-Embedding providers receive memory and query text. DSH can send conversation and tool context to its model provider for recall and extraction. The default Reminder review also sends that context and the unsent draft to the main model provider. LiteMem does not dispatch local tools for the reviewer. When hosted search is enabled, the provider can execute searches during review and send queries to external services. Review suggestions can appear in the session's plugin context. Check the configured endpoints and keys before using sensitive projects.
+Embedding providers receive memory and query text. DSH can send conversation and tool context to its model provider for recall and extraction. When enabled, Reminder review also sends that context and the unsent draft to the main model provider. LiteMem does not dispatch local tools for the reviewer. When hosted search is enabled, the provider can execute searches during review and send queries to external services. Review suggestions can appear in the session's plugin context. Check the configured endpoints and keys before using sensitive projects.
 
 ## Codex CLI
 

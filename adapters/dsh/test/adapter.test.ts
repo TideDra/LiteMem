@@ -350,9 +350,9 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
         "memory_search",
         "memory_update",
         "session_search",
-        "submit_reply_review",
         "trigger_memory_update",
       ]);
+      assert.equal(adapter.config.enableReminder, false);
       assert.equal(adapter.config.forkReasoningPolicy, "inherit_main_effort");
     } finally {
       await adapter.dispose();
@@ -763,8 +763,8 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
       }));
       assert.equal(
         allUnifiedTools.length,
-        10,
-        "2 host tools + 6 LiteMem tools + session_search + submit_reply_review",
+        9,
+        "2 host tools + 6 LiteMem tools + session_search",
       );
 
       const systemMsg: DshMessage = {
@@ -1020,6 +1020,8 @@ describe("LiteMem DSH Adapter (adapters/dsh/)", () => {
     });
 
     assert.equal(DEFAULT_LITEMEM_DSH_CONFIG.bootstrapMaxTokens, 5000);
+    assert.equal(DEFAULT_LITEMEM_DSH_CONFIG.enableReminder, false);
+    assert.equal(resolveAdapterConfig({}, {}).enableReminder, false);
     assert.equal(resolveAdapterConfig({}, {}).bootstrapMaxTokens, 5000);
     assert.equal(
       resolveAdapterConfig({}, { LITEMEM_BOOTSTRAP_MAX_TOKENS: "3600" }).bootstrapMaxTokens,

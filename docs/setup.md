@@ -34,7 +34,7 @@ LiteMem exposes 50+ settings for advanced tuning, but almost all of them ship wi
 | Priority | Setting | When to change it | Default / Recommendation |
 | --- | --- | --- | --- |
 | **Required** | `embedding.*` (`base_url`, `model`, `api_key` / `api_key_env`, `query_instruction`) | **First-time setup** for hybrid vector search; or set `embedding.enabled = false` for BM25-only mode | Run `litemem config init` to configure interactively; use `api_key = ""` for local unauthenticated servers such as Ollama |
-| **Optional** | `reminder.enabled` | You prefer immediate streaming replies without the pre-reply review step | `true`; set to `false` to disable (DSH) |
+| **Optional** | `reminder.enabled` | You want an extra pre-reply check against recalled memories (adds one model call and brief buffering) | `false`; set to `true` to enable (DSH) |
 | **Optional** | `recall.mode` (and optional `recall.gate_model`) | You want lower per-turn recall latency or fewer LLM calls | `"session_gate"`; switch to `"heuristic"` (zero-LLM) or assign a faster model |
 | **Optional** | `workspace.read_only_dirs` | You want additional scratch/experiment folders to start read-only by default | `["~/.dsh/temp-workspaces"]` |
 | **Optional** | `adapters.codex.consolidator.enabled` | You run **both DSH and Codex against the same Core** and want to avoid duplicate consolidation | `true`; set to `false` on one adapter |
@@ -56,7 +56,7 @@ npx github:TideDra/LiteMem config show
 
 # Get, set, unset (restore default), validate, print path, or edit in $EDITOR
 npx github:TideDra/LiteMem config get embedding.model
-npx github:TideDra/LiteMem config set reminder.enabled false
+npx github:TideDra/LiteMem config set reminder.enabled true
 npx github:TideDra/LiteMem config set adapters.codex.consolidator.enabled false
 npx github:TideDra/LiteMem config unset recall.gate_model
 npx github:TideDra/LiteMem config validate
@@ -76,6 +76,7 @@ model = "qwen3-embedding:0.6b"
 api_key = ""
 query_instruction = "Given a web search query, retrieve relevant passages that answer the query"
 
+# Optional: enable pre-reply review in DSH (default: false)
 [reminder]
 enabled = true
 max_continuations = 2
@@ -161,7 +162,7 @@ Click **Enable writes for this session** to start extraction at the current mess
 
 ### Review before sending
 
-DSH enables **Reminder** by default. When the main conversation contains a memory, skill summary or successful memory read, LiteMem buffers the model's output. Streaming resumes as soon as a tool call begins. For a final reply, LiteMem forks the current request and asks the same model to check the work and the draft against those memories. Reminder uses the main conversation even when the Watcher uses Shadow. Each review adds one model call and delays display.
+DSH leaves **Reminder** off by default. Enable it with `reminder.enabled = true` in `~/.litemem/config.toml` (or `LITEMEM_REMINDER_ENABLED=true`) if you want an extra pre-reply check. When enabled and the main conversation contains a memory, skill summary or successful memory read, LiteMem buffers the model's output. Streaming resumes as soon as a tool call begins. For a final reply, LiteMem forks the current request and asks the same model to check the work and the draft against those memories. Reminder uses the main conversation even when the Watcher uses Shadow. Each review adds one model call and delays display.
 
 An approved reply appears unchanged. If the reviewer identifies a gap, LiteMem discards the draft and adds a short suggestion to the main conversation as plugin context. The agent can run more tools in the same turn and submit a revised reply for review. A timeout, error or invalid decision releases the original reply. Cancelling the turn discards the pending reply.
 
@@ -175,7 +176,7 @@ Set these variables when starting DSH. Plugin settings take precedence. Once the
 
 | DSH environment variable | Plugin setting | Default | Effect |
 | --- | --- | --- | --- |
-| `LITEMEM_REMINDER_ENABLED` | `enableReminder` | `true` | Set to `false` to disable review and restore immediate streaming |
+| `LITEMEM_REMINDER_ENABLED` | `enableReminder` | `false` | Set to `true` to enable pre-reply review (buffers final reply before streaming) |
 | `LITEMEM_REMINDER_TIMEOUT_MS` | `reminderTimeoutMs` | `25000` | Maximum wait in milliseconds per review |
 | `LITEMEM_REMINDER_MAX_CONTINUATIONS` | `reminderMaxContinuations` | `2` | Maximum corrections per user turn. Set to `0` to skip review |
 

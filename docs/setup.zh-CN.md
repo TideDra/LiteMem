@@ -34,7 +34,7 @@ LiteMem 共有 50+ 项可调参数，但绝大多数都有合理默认值（且�
 | 级别 | 配置项 | 什么时候需要改 | 默认值 / 建议 |
 | --- | --- | --- | --- |
 | **必配** | `embedding.*`（`base_url`、`model`、`api_key` / `api_key_env`、`query_instruction`） | **首次启动**配置向量检索；不想用 Embedding 时设 `embedding.enabled = false` 走纯 BM25 | 运行 `litemem config init` 交互式一键配好；本地免认证服务（如 Ollama）设 `api_key = ""` |
-| **按需** | `reminder.enabled` | 觉得回复前复核增加等待时间，想恢复即时流式输出时 | 默认 `true`；设为 `false` 关闭（DSH） |
+| **按需** | `reminder.enabled` | 希望在回复发送前对照已召回记忆做一次防遗漏复核时（会增加一次模型调用与短暂等待） | 默认 `false`；设为 `true` 开启（DSH） |
 | **按需** | `recall.mode`（及可选 `recall.gate_model`） | 想降低每轮首步召回延迟或减少 LLM 调用时 | 默认 `"session_gate"`；可改 `"heuristic"`（零 LLM）或指定更快模型 |
 | **按需** | `workspace.read_only_dirs` | 想把某些实验/草稿目录设为默认记忆只读，避免污染长期记忆时 | 默认 `["~/.dsh/temp-workspaces"]` |
 | **按需** | `adapters.codex.consolidator.enabled` | **同时使用 DSH 和 Codex 共用同一个 Core**，避免两端重复跑自动整理时 | 默认 `true`；建议在其中一端设为 `false` |
@@ -56,7 +56,7 @@ npx github:TideDra/LiteMem config show
 
 # 读写单项配置 / 恢复默认 / 校验 / 打开编辑器
 npx github:TideDra/LiteMem config get embedding.model
-npx github:TideDra/LiteMem config set reminder.enabled false
+npx github:TideDra/LiteMem config set reminder.enabled true
 npx github:TideDra/LiteMem config set adapters.codex.consolidator.enabled false
 npx github:TideDra/LiteMem config unset recall.gate_model
 npx github:TideDra/LiteMem config validate
@@ -76,6 +76,7 @@ model = "qwen3-embedding:0.6b"
 api_key = ""
 query_instruction = "Given a web search query, retrieve relevant passages that answer the query"
 
+# 可选：开启 DSH 回复前复核（默认关闭）
 [reminder]
 enabled = true
 max_continuations = 2
@@ -161,7 +162,7 @@ DSH Web 在左上角的会话标题旁常驻显示 **记忆只读** 或 **记忆
 
 ### 回复前复核
 
-DSH 默认开启 **Reminder**。主会话上下文里已有记忆正文、技能摘要或有效的记忆读取结果时，LiteMem 暂存模型输出。遇到工具调用就立即恢复输出。若模型准备直接回复用户，LiteMem 从当前请求分叉，让同一个模型检查已做的工作和待发回复。即使 Watcher 使用 Shadow，Reminder 也从主会话分叉。每份送审草稿都会增加一次模型调用和等待时间。
+DSH 默认关闭 **Reminder**；可在 `~/.litemem/config.toml` 中设置 `reminder.enabled = true`（或环境变量 `LITEMEM_REMINDER_ENABLED=true`）按需开启。开启后，当主会话上下文里已有记忆正文、技能摘要或有效的记忆读取结果时，LiteMem 暂存模型输出。遇到工具调用就立即恢复输出。若模型准备直接回复用户，LiteMem 从当前请求分叉，让同一个模型检查已做的工作和待发回复。即使 Watcher 使用 Shadow，Reminder 也从主会话分叉。每份送审草稿都会增加一次模型调用和等待时间。
 
 通过时原样显示回复。若有遗漏，LiteMem 丢弃草稿，只把简短建议作为插件上下文交回主会话。主智能体可以在同一轮继续调用工具，修改后再次送审。审阅超时、出错或返回无效决定时，默认放行原回复。用户取消时丢弃待审回复。
 
@@ -175,7 +176,7 @@ Reminder 沿用宿主的工具设置。若提供商启用了托管搜索，模�
 
 | DSH 环境变量 | 插件配置项 | 默认值 | 用途 |
 | --- | --- | --- | --- |
-| `LITEMEM_REMINDER_ENABLED` | `enableReminder` | `true` | 设为 `false` 关闭复核，恢复即时流式输出 |
+| `LITEMEM_REMINDER_ENABLED` | `enableReminder` | `false` | 设为 `true` 开启回复前复核（发送最终回复前暂扣草稿检查） |
 | `LITEMEM_REMINDER_TIMEOUT_MS` | `reminderTimeoutMs` | `25000` | 每次复核最多等待的毫秒数 |
 | `LITEMEM_REMINDER_MAX_CONTINUATIONS` | `reminderMaxContinuations` | `2` | 每个用户轮次最多退回几次，设为 `0` 跳过复核 |
 

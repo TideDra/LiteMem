@@ -104,8 +104,8 @@ LiteMem is built to cover **almost every responsibility an agentic memory system
    Loads pinned preferences and a compact title map when a session begins. On every user prompt, hybrid candidates are screened (via DSH's synchronous LLM **Session Recall Gate** or fast heuristic recall) so surface keyword coincidences never pollute your context.
 2. **Mid-Turn Read Watcher (Proactive Dense Recall)**
    Triggers on tool errors or configurable step intervals throughout long autonomous loops. A zero-LLM SQLite pre-check (`POST /v1/watch-candidates`) short-circuits immediately when there are no unseen candidates. Relevant memories enter a later step of the **same turn**.
-3. **Pre-Reply Reminder *(DSH)***
-   When memories are active in the conversation, [Reminder](adapters/dsh/reminder.ts) buffers the final reply before displaying it, forks the latest request, and verifies both the agent's actions and draft against recalled rules. Clean replies pass through unchanged; missed constraints send a short nudge so the agent finishes the work in the same turn. *(Configurable; can be [turned off](docs/setup.md#review-before-sending).)*
+3. **Pre-Reply Reminder *(DSH, opt-in)***
+   When enabled and memories are active in the conversation, [Reminder](adapters/dsh/reminder.ts) buffers the final reply before displaying it, forks the latest request, and verifies both the agent's actions and draft against recalled rules. Clean replies pass through unchanged; missed constraints send a short nudge so the agent finishes the work in the same turn. *(Off by default; can be [enabled in DSH settings](docs/setup.md#review-before-sending).)*
 4. **Full Past-Conversation Search (`session_search`)**
    Not every detail from an earlier chat gets distilled into a memory card. Built-in hybrid BM25 + semantic transcript search lets the agent search and scroll past local sessions on demand — so nothing you discussed before is truly lost.
 5. **Incremental Learning (Write Extractor)**

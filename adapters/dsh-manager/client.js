@@ -1927,7 +1927,7 @@
         "recall.gate_provider": "",
         "recall.gate_model": "",
         "recall.gate_reasoning_effort": "",
-        "reminder.enabled": true,
+        "reminder.enabled": false,
         "reminder.timeout_ms": 25000,
         "reminder.max_continuations": 2,
         "sidecar.mode": "auto",

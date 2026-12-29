@@ -143,9 +143,16 @@ export function expandHomePath(rawPath: string, homeDir: string = os.homedir()):
 
 export function isTestEnvironment(
   env: NodeJS.ProcessEnv = process.env,
-  execArgv: readonly string[] = process.execArgv,
+  execArgv?: readonly string[],
 ): boolean {
-  return Boolean(env["NODE_TEST_CONTEXT"]) || execArgv.includes("--test");
+  if (execArgv !== undefined) {
+    return Boolean(env["NODE_TEST_CONTEXT"]) || execArgv.includes("--test");
+  }
+  return (
+    Boolean(env["NODE_TEST_CONTEXT"]) ||
+    Boolean(process.env["NODE_TEST_CONTEXT"]) ||
+    process.execArgv.includes("--test")
+  );
 }
 
 export function getDefaultConfigPath(homeDir: string = os.homedir()): string {
@@ -165,7 +172,7 @@ export function resolveConfigPath(options?: {
   execArgv?: readonly string[];
 }): ResolvedConfigPathInfo {
   const env = options?.env ?? process.env;
-  const execArgv = options?.execArgv ?? process.execArgv;
+  const execArgv = options?.execArgv;
 
   const explicitArg = options?.configPath?.trim();
   if (explicitArg && explicitArg.length > 0) {
@@ -2316,7 +2323,7 @@ function defaultSessionSearchDbPath(env: NodeJS.ProcessEnv): string {
 
 function defaultConsolidatorStatePath(
   env: NodeJS.ProcessEnv,
-  execArgv: readonly string[],
+  execArgv?: readonly string[],
 ): string | null {
   if (isTestEnvironment(env, execArgv)) return null;
   const xdg = env["XDG_DATA_HOME"]?.trim();
@@ -2326,7 +2333,7 @@ function defaultConsolidatorStatePath(
 
 function defaultActivityStorePath(
   env: NodeJS.ProcessEnv,
-  execArgv: readonly string[],
+  execArgv?: readonly string[],
   fileDbPath?: string,
 ): string | null {
   const dbCandidate = env["LITEMEM_DB_PATH"]?.trim() || fileDbPath?.trim();
@@ -2352,7 +2359,7 @@ export function resolveEffectiveAdapterConfig(
   },
 ): ResolvedAdapterConfigWithSources {
   const env = options?.env ?? process.env;
-  const execArgv = options?.execArgv ?? process.execArgv;
+  const execArgv = options?.execArgv;
   const overrideSourceKind = options?.sourceKind ?? "plugin";
   const ov = options?.overrides ?? {};
 
@@ -2579,7 +2586,7 @@ export function resolveEffectiveAdapterConfig(
       envVar: "LITEMEM_REMINDER_ENABLED",
       adapterFileValue: adapterFile?.reminder?.enabled,
       fileValue: file.reminder?.enabled,
-      defaultValue: true,
+      defaultValue: false,
     }),
   );
 

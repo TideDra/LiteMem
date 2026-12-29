@@ -10,7 +10,7 @@
 | 级别 | 配置项 | 使用场景 | 默认值 / 建议 |
 | --- | --- | --- | --- |
 | **必配** | `embedding.*`（`base_url`、`model`、`api_key` / `api_key_env`、`query_instruction`） | 首次启用混合检索（不想用向量则设 `embedding.enabled = false`） | 运行 `litemem config init` 一键引导；本地免认证（如 Ollama）设 `api_key = ""` |
-| **按需** | `reminder.enabled` | 希望关闭回复前复核、恢复即时流式输出（DSH） | `true`（设为 `false` 关闭） |
+| **按需** | `reminder.enabled` | 希望开启回复前复核、对照记忆防遗漏（DSH） | `false`（设为 `true` 开启） |
 | **按需** | `recall.mode` / `recall.gate_model` | 希望降低轮初召回延迟或指定轻量模型 | `"session_gate"`（可改 `"heuristic"` 或配更快模型） |
 | **按需** | `workspace.read_only_dirs` | 增加或修改默认记忆只读目录 | `["~/.dsh/temp-workspaces"]` |
 | **按需** | `adapters.codex.consolidator.enabled` | DSH 与 Codex 共用同一 Core 时，关闭其中一端自动整理 | `true`（建议一端设为 `false`） |
@@ -94,7 +94,7 @@
 | `recall.gate_provider` | string（可选） | — | `LITEMEM_RECALL_GATE_PROVIDER` | 需重启 DSH / Codex |
 | `recall.gate_model` | string（可选） | — | `LITEMEM_RECALL_GATE_MODEL` | 需重启 DSH / Codex |
 | `recall.gate_reasoning_effort` | string（可选） | — | `LITEMEM_RECALL_GATE_REASONING_EFFORT` | 需重启 DSH / Codex |
-| `reminder.enabled` | boolean | `true` | `LITEMEM_REMINDER_ENABLED` | 需重启 DSH |
+| `reminder.enabled` | boolean | `false` | `LITEMEM_REMINDER_ENABLED` | 需重启 DSH |
 | `reminder.timeout_ms` | int `>= 100` | `25000` | `LITEMEM_REMINDER_TIMEOUT_MS` | 需重启 DSH |
 | `reminder.max_continuations` | int `>= 0` | `2` | `LITEMEM_REMINDER_MAX_CONTINUATIONS` | 需重启 DSH |
 | `sidecar.mode` | `"auto" \| "fork" \| "parallel_shadow"` | `"auto"` | `LITEMEM_SIDECAR_MODE` | 需重启 DSH（Codex 固定为 `fork`） |

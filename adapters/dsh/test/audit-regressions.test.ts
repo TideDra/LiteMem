@@ -753,7 +753,7 @@ describe("DSH Adapter Audit Blocking Regressions (D1-D4 & C2)", () => {
       const forkCall2 = host2.llmCalls.find((c) => c.purpose === "litemem-fork-write-extractor")!;
       assert.equal(forkCall2.model, "gemini-4-neon");
       assert.equal(forkCall2.reasoningEffort, "high");
-      assert.equal(forkCall2.tools?.length, 8);
+      assert.equal(forkCall2.tools?.length, 7);
     } finally {
       await adapter2.dispose();
     }

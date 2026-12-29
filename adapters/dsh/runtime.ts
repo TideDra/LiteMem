@@ -163,7 +163,7 @@ export const DEFAULT_LITEMEM_DSH_CONFIG: LiteMemDshConfig = {
   readWatcherMaxRounds: 3,
   readWatcherMaxSelected: 3,
   readWatcherTimeoutMs: 25_000,
-  enableReminder: true,
+  enableReminder: false,
   reminderTimeoutMs: 25_000,
   reminderMaxContinuations: 2,
   writeExtractorMaxRounds: 5,
